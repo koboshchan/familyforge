@@ -184,6 +184,18 @@ struct Active4C {
     std::vector<int> wl_i, wl_k, wl_type;
 };
 
+struct CloseScratch {
+    std::vector<double> ct, st;
+    std::vector<std::array<std::pair<double, double>, 4>> rk;
+    SpatialGrid2D grid;
+    std::vector<std::vector<std::pair<int, double>>> col_rows;
+};
+
+CloseScratch& close_scratch() {
+    thread_local CloseScratch cs;
+    return cs;
+}
+
 Active4C select_active_constraints_4c(
     const Layout& p,
     double ox,
@@ -192,8 +204,13 @@ Active4C select_active_constraints_4c(
     double gap_cut = 0.09) {
     Active4C out;
     const int n = static_cast<int>(p.size());
-    std::vector<double> ct(n), st(n);
-    std::vector<std::array<std::pair<double, double>, 4>> rk(n);
+    auto& cs = close_scratch();
+    cs.ct.resize(n);
+    cs.st.resize(n);
+    cs.rk.resize(n);
+    double* __restrict ct = cs.ct.data();
+    double* __restrict st = cs.st.data();
+    auto* __restrict rk = cs.rk.data();
     for (int i = 0; i < n; ++i) {
         ct[i] = std::cos(p[i].a);
         st[i] = std::sin(p[i].a);
@@ -205,9 +222,8 @@ Active4C select_active_constraints_4c(
         }
     }
 
-    SpatialGrid2D grid;
-    grid.build(p, 1.56);
-    grid.for_each_close_pair(p, 1.56, [&](int i, int j) {
+    cs.grid.build(p, 1.56);
+    cs.grid.for_each_close_pair(p, 1.56, [&](int i, int j) {
         double dx = p[j].x - p[i].x;
         double dy = p[j].y - p[i].y;
         double opts[4][2] = {
@@ -293,8 +309,13 @@ Eval4C eval_g_J_4c(const std::vector<double>& z, int n, const Active4C& cset, bo
     const int OX = 3 * n, OY = 3 * n + 1, DF = 3 * n + 2;
     const double ox = z[OX], oy = z[OY], side = z[DF];
 
-    std::vector<double> ct(n), st(n);
-    std::vector<std::array<std::pair<double, double>, 4>> rk(n);
+    auto& cs = close_scratch();
+    cs.ct.resize(n);
+    cs.st.resize(n);
+    cs.rk.resize(n);
+    double* __restrict ct = cs.ct.data();
+    double* __restrict st = cs.st.data();
+    auto* __restrict rk = cs.rk.data();
     for (int i = 0; i < n; ++i) {
         double a = z[3 * i + 2];
         ct[i] = std::cos(a);
@@ -388,13 +409,23 @@ double eval_d_H_d_4c(
     const int mw = static_cast<int>(cset.wl_i.size());
     double quad = 0.0;
 
+    auto& cs = close_scratch();
+    cs.ct.resize(n);
+    cs.st.resize(n);
+    double* __restrict ct = cs.ct.data();
+    double* __restrict st = cs.st.data();
+    for (int i = 0; i < n; ++i) {
+        ct[i] = std::cos(z[3 * i + 2]);
+        st[i] = std::sin(z[3 * i + 2]);
+    }
+
     for (int m = 0; m < mp; ++m) {
         double lp = lam[m];
         if (std::abs(lp) < 1e-18) continue;
         int w = cset.pw_w[m], o = cset.pw_o[m], ax = cset.pw_ax[m], k = cset.pw_k[m];
         double sgn = cset.pw_sgn[m];
-        double cw = std::cos(z[3 * w + 2]), sw = std::sin(z[3 * w + 2]);
-        double co = std::cos(z[3 * o + 2]), so = std::sin(z[3 * o + 2]);
+        double cw = ct[w], sw = st[w];
+        double co = ct[o], so = st[o];
         double nx = sgn * (ax == 0 ? cw : -sw);
         double ny = sgn * (ax == 0 ? sw : cw);
         double apx = -ny, apy = nx;
@@ -417,7 +448,7 @@ double eval_d_H_d_4c(
         double lw = lam[mp + m];
         if (std::abs(lw) < 1e-18) continue;
         int i = cset.wl_i[m], k = cset.wl_k[m], wt = cset.wl_type[m];
-        double ci = std::cos(z[3 * i + 2]), si = std::sin(z[3 * i + 2]);
+        double ci = ct[i], si = st[i];
         double rx = ci * W_CORNERS[k][0] - si * W_CORNERS[k][1];
         double ry = si * W_CORNERS[k][0] + ci * W_CORNERS[k][1];
         double dth = d[3 * i + 2];
@@ -430,7 +461,11 @@ double eval_d_H_d_4c(
 std::pair<double, double> sat_l1_merit(const Layout& q, double ox, double oy, double side) {
     const int n = static_cast<int>(q.size());
     double total = 0.0, peak = 0.0;
-    std::vector<double> c(n), s(n);
+    auto& cs = close_scratch();
+    cs.ct.resize(n);
+    cs.st.resize(n);
+    double* __restrict c = cs.ct.data();
+    double* __restrict s = cs.st.data();
     for (int i = 0; i < n; ++i) {
         c[i] = std::cos(q[i].a);
         s[i] = std::sin(q[i].a);
@@ -441,9 +476,8 @@ std::pair<double, double> sat_l1_merit(const Layout& q, double ox, double oy, do
         total += vx0 + vx1 + vy0 + vy1;
         peak = std::max({peak, vx0, vx1, vy0, vy1});
     }
-    SpatialGrid2D grid;
-    grid.build(q, 1.45);
-    grid.for_each_close_pair(q, 1.415, [&](int i, int j) {
+    cs.grid.build(q, 1.45);
+    cs.grid.for_each_close_pair(q, 1.415, [&](int i, int j) {
         double ov = std::max(0.0, pair_sat_penetration(q[i], c[i], s[i], q[j], c[j], s[j]));
         total += ov;
         peak = std::max(peak, ov);
@@ -451,73 +485,123 @@ std::pair<double, double> sat_l1_merit(const Layout& q, double ox, double oy, do
     return {total, peak};
 }
 
-// Fast minimum-norm Newton projection (`Ja^T (Ja Ja^T + 1e-12 I)^{-1} rhs`) for `ov < 5e-4`
+// Fast active-set fixed-box minimum-norm Newton projection (`Ja^T (Ja Ja^T + 1e-12 I)^{-1} rhs`)
 std::optional<std::pair<Layout, double>> superlu_restore_step_0L_cpp(
     const Layout& q_0L, double L, double ov) {
     const int n = static_cast<int>(q_0L.size());
-    std::vector<double> z(3 * n + 3);
+    const int free_vars = 3 * n;
+    std::vector<double> z(free_vars + 3);
     for (int i = 0; i < n; ++i) {
         z[3 * i] = q_0L[i].x;
         z[3 * i + 1] = q_0L[i].y;
         z[3 * i + 2] = q_0L[i].a;
     }
-    z[3 * n] = 0.0; z[3 * n + 1] = 0.0; z[3 * n + 2] = L;
+    z[free_vars] = 0.0; z[free_vars + 1] = 0.0; z[free_vars + 2] = L;
 
-    double cut = std::max(4.0 * ov, 1e-6);
+    double cut = std::max(5.0 * ov, 2e-6);
     auto cset = select_active_constraints_4c(q_0L, 0.0, 0.0, L, cut);
     auto ev = eval_g_J_4c(z, n, cset, true);
+    const int total_rows = static_cast<int>(ev.g.size());
+    if (total_rows == 0) return std::nullopt;
 
+    const int max_kb = std::min(600, free_vars);
+    std::vector<uint8_t> in_bad(total_rows, 0);
     std::vector<int> bad;
-    double thresh = std::max(1e-13, 0.25 * ov);
-    for (int i = 0; i < static_cast<int>(ev.g.size()); ++i) {
-        if (ev.g[i] < thresh) bad.push_back(i);
+    bad.reserve(64);
+    for (int i = 0; i < total_rows; ++i) {
+        if (ev.g[i] < 2e-14) {
+            in_bad[i] = 1;
+            bad.push_back(i);
+        }
     }
-    const int kb = static_cast<int>(bad.size());
-    if (kb == 0 || kb > std::min(600, 3 * n)) return std::nullopt;
+    if (bad.empty() || static_cast<int>(bad.size()) > max_kb) return std::nullopt;
 
-    std::vector<double> rhs(kb);
-    double max_rhs = 0.0;
-    for (int r = 0; r < kb; ++r) {
-        rhs[r] = std::max(0.0, 2e-13 - ev.g[bad[r]]);
-        max_rhs = std::max(max_rhs, rhs[r]);
-    }
-    if (max_rhs <= 0.0) return std::nullopt;
+    auto& cs = close_scratch();
+    if (static_cast<int>(cs.col_rows.size()) < free_vars) cs.col_rows.resize(free_vars);
 
-    // Build M = Ja Ja^T + 1e-12 I (size kb x kb)
-    std::vector<double> M(static_cast<size_t>(kb) * kb, 0.0);
-    for (int r = 0; r < kb; ++r) M[r * kb + r] = 1e-12;
+    std::vector<double> d(free_vars, 0.0), y, M, rhs;
+    bool solved_any = false;
 
-    for (int r1 = 0; r1 < kb; ++r1) {
-        int i1 = bad[r1];
-        for (int r2 = 0; r2 <= r1; ++r2) {
-            int i2 = bad[r2];
-            double dot = 0.0;
-            for (int p1 = ev.row_ptr[i1]; p1 < ev.row_ptr[i1 + 1]; ++p1) {
-                int c1 = ev.col_idx[p1];
-                for (int p2 = ev.row_ptr[i2]; p2 < ev.row_ptr[i2 + 1]; ++p2) {
-                    if (ev.col_idx[p2] == c1) dot += ev.val[p1] * ev.val[p2];
+    for (int pass = 0; pass < 3; ++pass) {
+        const int kb = static_cast<int>(bad.size());
+        if (kb == 0 || kb > max_kb) break;
+
+        rhs.resize(kb);
+        double max_rhs = 0.0;
+        for (int r = 0; r < kb; ++r) {
+            rhs[r] = 2e-13 - ev.g[bad[r]];
+            max_rhs = std::max(max_rhs, rhs[r]);
+        }
+        if (max_rhs <= 0.0 && pass == 0) return std::nullopt;
+
+        // Build M = Ja_free * Ja_free^T + 1e-12 I via sparse column incidence (box DOFs >= 3*n frozen)
+        M.assign(static_cast<size_t>(kb) * kb, 0.0);
+        for (int r = 0; r < kb; ++r) M[static_cast<size_t>(r) * kb + r] = 1e-12;
+
+        std::vector<int> touched_cols;
+        touched_cols.reserve(kb * 4);
+        for (int r = 0; r < kb; ++r) {
+            int row = bad[r];
+            for (int p = ev.row_ptr[row]; p < ev.row_ptr[row + 1]; ++p) {
+                int c = ev.col_idx[p];
+                if (c < free_vars) {
+                    if (cs.col_rows[c].empty()) touched_cols.push_back(c);
+                    cs.col_rows[c].emplace_back(r, ev.val[p]);
                 }
             }
-            M[r1 * kb + r2] += dot;
-            if (r1 != r2) M[r2 * kb + r1] += dot;
         }
+        for (int c : touched_cols) {
+            const auto& lst = cs.col_rows[c];
+            const int sz = static_cast<int>(lst.size());
+            for (int a = 0; a < sz; ++a) {
+                const int r1 = lst[a].first;
+                const double v1 = lst[a].second;
+                double* Mr1 = M.data() + static_cast<size_t>(r1) * kb;
+                for (int b = 0; b <= a; ++b) {
+                    Mr1[lst[b].first] += v1 * lst[b].second;
+                }
+            }
+            cs.col_rows[c].clear();
+        }
+
+        if (!factor_dense_cholesky(kb, M)) break;
+        solve_factored(kb, M, rhs, y);
+
+        std::fill(d.begin(), d.end(), 0.0);
+        for (int r = 0; r < kb; ++r) {
+            int row = bad[r];
+            double yr = y[r];
+            for (int p = ev.row_ptr[row]; p < ev.row_ptr[row + 1]; ++p) {
+                int c = ev.col_idx[p];
+                if (c < free_vars) d[c] += ev.val[p] * yr;
+            }
+        }
+        solved_any = true;
+
+        // Check if any near-touching passive constraints became violated under step d
+        int added = 0;
+        for (int i = 0; i < total_rows; ++i) {
+            if (in_bad[i]) continue;
+            double pred_g = ev.g[i];
+            for (int p = ev.row_ptr[i]; p < ev.row_ptr[i + 1]; ++p) {
+                int c = ev.col_idx[p];
+                if (c < free_vars) pred_g += ev.val[p] * d[c];
+            }
+            if (pred_g < -1e-14) {
+                in_bad[i] = 1;
+                bad.push_back(i);
+                ++added;
+                if (static_cast<int>(bad.size()) > max_kb) break;
+            }
+        }
+        if (added == 0 || static_cast<int>(bad.size()) > max_kb) break;
     }
 
-    std::vector<double> y;
-    if (!factor_dense_cholesky(kb, M)) return std::nullopt;
-    solve_factored(kb, M, rhs, y);
-
-    std::vector<double> d(3 * n + 3, 0.0);
-    for (int r = 0; r < kb; ++r) {
-        int row = bad[r];
-        for (int p = ev.row_ptr[row]; p < ev.row_ptr[row + 1]; ++p) {
-            d[ev.col_idx[p]] += ev.val[p] * y[r];
-        }
-    }
+    if (!solved_any) return std::nullopt;
 
     double dmax = 0.0;
-    for (int j = 0; j < 3 * n; ++j) dmax = std::max(dmax, std::abs(d[j]));
-    if (!std::isfinite(dmax) || dmax > std::max(0.005, 8.0 * ov)) return std::nullopt;
+    for (int j = 0; j < free_vars; ++j) dmax = std::max(dmax, std::abs(d[j]));
+    if (!std::isfinite(dmax) || dmax > std::max(0.008, 10.0 * ov)) return std::nullopt;
 
     Layout qn = q_0L;
     for (int i = 0; i < n; ++i) {
@@ -526,7 +610,8 @@ std::optional<std::pair<Layout, double>> superlu_restore_step_0L_cpp(
         qn[i].a += d[3 * i + 2];
     }
     auto [qb, Lb] = box_0L(qn);
-    if (std::max(0.0, sat_max_overlap(qb)) < ov * 0.65) {
+    double new_ov = std::max(0.0, sat_max_overlap(qb));
+    if (new_ov < 2e-15 || new_ov < ov * 0.65) {
         return std::make_pair(std::move(qb), Lb);
     }
     return std::nullopt;
@@ -673,6 +758,22 @@ std::optional<Layout> contact_lp_step_cpp(const Layout& p, double trust) {
 // ---------------------------------------------------------------------------
 // Mehrotra Predictor-Corrector Primal-Dual Box-LP Interior-Point Solver
 // ---------------------------------------------------------------------------
+namespace {
+struct IpmWorkspace {
+    std::vector<uint8_t> has_ub;
+    std::vector<double> vl, vu, zl, zu;
+    std::vector<double> inv_vl, inv_vu, inv_s;
+    std::vector<double> s, rp, rd, W, Dx;
+    std::vector<double> r_sy, r_lz, r_uz, rhs;
+    std::vector<double> dx, ds, dy, dzl, dzu;
+    std::vector<double> dx_aff, ds_aff, dy_aff, dzl_aff, dzu_aff;
+};
+IpmWorkspace& ipm_workspace() {
+    thread_local IpmWorkspace ws;
+    return ws;
+}
+}  // namespace
+
 SparseLPResult solve_sparse_box_lp_ipm(
     int m,
     int nv,
@@ -688,35 +789,54 @@ SparseLPResult solve_sparse_box_lp_ipm(
     SparseLPResult out;
     if (nv <= 0 || m <= 0) return out;
 
-    std::vector<uint8_t> has_ub(nv, 0);
-    std::vector<double> x(nv), vl(nv), vu(nv, 1.0), zl(nv, 1.0), zu(nv, 0.0);
+    auto& ws = ipm_workspace();
+    ws.has_ub.resize(nv);
+    ws.vl.resize(nv); ws.vu.resize(nv); ws.zl.resize(nv); ws.zu.resize(nv);
+    ws.inv_vl.resize(nv); ws.inv_vu.resize(nv); ws.inv_s.resize(m);
+    ws.s.resize(m); ws.rp.resize(m); ws.rd.resize(nv); ws.W.resize(m); ws.Dx.resize(nv);
+    ws.r_sy.resize(m); ws.r_lz.resize(nv); ws.r_uz.resize(nv); ws.rhs.resize(nv);
+    ws.dx.resize(nv); ws.ds.resize(m); ws.dy.resize(m); ws.dzl.resize(nv); ws.dzu.resize(nv);
+    ws.dx_aff.resize(nv); ws.ds_aff.resize(m); ws.dy_aff.resize(m); ws.dzl_aff.resize(nv); ws.dzu_aff.resize(nv);
+
+    auto& has_ub = ws.has_ub;
+    auto& vl = ws.vl; auto& vu = ws.vu; auto& zl = ws.zl; auto& zu = ws.zu;
+    auto& inv_vl = ws.inv_vl; auto& inv_vu = ws.inv_vu; auto& inv_s = ws.inv_s;
+    auto& s = ws.s; auto& rp = ws.rp; auto& rd = ws.rd; auto& W = ws.W; auto& Dx = ws.Dx;
+    auto& r_sy = ws.r_sy; auto& r_lz = ws.r_lz; auto& r_uz = ws.r_uz; auto& rhs = ws.rhs;
+    auto& dx = ws.dx; auto& ds = ws.ds; auto& dy = ws.dy; auto& dzl = ws.dzl; auto& dzu = ws.dzu;
+    auto& dx_aff = ws.dx_aff; auto& ds_aff = ws.ds_aff; auto& dy_aff = ws.dy_aff;
+    auto& dzl_aff = ws.dzl_aff; auto& dzu_aff = ws.dzu_aff;
+
+    std::vector<double> x(nv), y(m, 1.0);
+    bool all_bounded = true;
     for (int j = 0; j < nv; ++j) {
-        has_ub[j] = (ub[j] < INF_BOUND) ? 1 : 0;
-        if (has_ub[j]) {
+        uint8_t hu = (ub[j] < INF_BOUND) ? 1 : 0;
+        has_ub[j] = hu;
+        if (hu) {
             x[j] = 0.5 * (lb[j] + ub[j]);
             vl[j] = std::max(1e-3, x[j] - lb[j]);
             vu[j] = std::max(1e-3, ub[j] - x[j]);
             zl[j] = 1.0;
             zu[j] = 1.0;
         } else {
+            all_bounded = false;
             x[j] = lb[j] + 1.0;
             vl[j] = 1.0;
+            vu[j] = 1.0;
             zl[j] = std::max(1.0, std::abs(c[j]));
             zu[j] = 0.0;
         }
     }
 
-    std::vector<double> s(m), y(m, 1.0);
+    const int* __restrict rp_ptr = row_ptr.data();
+    const int* __restrict ci_ptr = col_idx.data();
+    const double* __restrict vv_ptr = val.data();
+
     for (int i = 0; i < m; ++i) {
         double ax = 0.0;
-        for (int k = row_ptr[i]; k < row_ptr[i + 1]; ++k) ax += val[k] * x[col_idx[k]];
+        for (int k = rp_ptr[i]; k < rp_ptr[i + 1]; ++k) ax += vv_ptr[k] * x[ci_ptr[k]];
         s[i] = std::max(1.0, b[i] - ax + 0.5);
     }
-
-    std::vector<double> rp(m), rd(nv), W(m), Dx(nv);
-    std::vector<double> r_sy(m), r_lz(nv), r_uz(nv), rhs(nv);
-    std::vector<double> dx(nv), ds(m), dy(m), dzl(nv), dzu(nv);
-    std::vector<double> dx_aff(nv), ds_aff(m), dy_aff(m), dzl_aff(nv), dzu_aff(nv);
 
     double b_scale = 1.0, c_scale = 1.0;
     for (double bi : b) b_scale = std::max(b_scale, std::abs(bi));
@@ -732,13 +852,19 @@ SparseLPResult solve_sparse_box_lp_ipm(
                                std::vector<double>& out_dy,
                                std::vector<double>& out_dzl,
                                std::vector<double>& out_dzu) -> bool {
-        for (int j = 0; j < nv; ++j) {
-            rhs[j] = rd[j] + rlz[j] / vl[j] - (has_ub[j] ? (ruz[j] / vu[j]) : 0.0);
+        if (all_bounded) {
+            for (int j = 0; j < nv; ++j) {
+                rhs[j] = rd[j] + rlz[j] * inv_vl[j] - ruz[j] * inv_vu[j];
+            }
+        } else {
+            for (int j = 0; j < nv; ++j) {
+                rhs[j] = rd[j] + rlz[j] * inv_vl[j] - ruz[j] * inv_vu[j];
+            }
         }
         for (int i = 0; i < m; ++i) {
-            double t = (rsy[i] - y[i] * rp[i]) / s[i];
-            for (int k = row_ptr[i]; k < row_ptr[i + 1]; ++k) {
-                rhs[col_idx[k]] -= val[k] * t;
+            double t = (rsy[i] - y[i] * rp[i]) * inv_s[i];
+            for (int k = rp_ptr[i]; k < rp_ptr[i + 1]; ++k) {
+                rhs[ci_ptr[k]] -= vv_ptr[k] * t;
             }
         }
         if (factored) {
@@ -747,15 +873,24 @@ SparseLPResult solve_sparse_box_lp_ipm(
             return false;
         }
 
+        const double* __restrict odx = out_dx.data();
         for (int i = 0; i < m; ++i) {
             double adx = 0.0;
-            for (int k = row_ptr[i]; k < row_ptr[i + 1]; ++k) adx += val[k] * out_dx[col_idx[k]];
-            out_ds[i] = rp[i] - adx;
-            out_dy[i] = (rsy[i] - y[i] * out_ds[i]) / s[i];
+            for (int k = rp_ptr[i]; k < rp_ptr[i + 1]; ++k) adx += vv_ptr[k] * odx[ci_ptr[k]];
+            double dsi = rp[i] - adx;
+            out_ds[i] = dsi;
+            out_dy[i] = (rsy[i] - y[i] * dsi) * inv_s[i];
         }
-        for (int j = 0; j < nv; ++j) {
-            out_dzl[j] = (rlz[j] - zl[j] * out_dx[j]) / vl[j];
-            out_dzu[j] = has_ub[j] ? ((ruz[j] + zu[j] * out_dx[j]) / vu[j]) : 0.0;
+        if (all_bounded) {
+            for (int j = 0; j < nv; ++j) {
+                out_dzl[j] = (rlz[j] - zl[j] * odx[j]) * inv_vl[j];
+                out_dzu[j] = (ruz[j] + zu[j] * odx[j]) * inv_vu[j];
+            }
+        } else {
+            for (int j = 0; j < nv; ++j) {
+                out_dzl[j] = (rlz[j] - zl[j] * odx[j]) * inv_vl[j];
+                out_dzu[j] = has_ub[j] ? ((ruz[j] + zu[j] * odx[j]) * inv_vu[j]) : 0.0;
+            }
         }
         return true;
     };
@@ -771,36 +906,53 @@ SparseLPResult solve_sparse_box_lp_ipm(
             if (d_s[i] < 0.0) ap = std::min(ap, -tau * s[i] / d_s[i]);
             if (d_y[i] < 0.0) ad = std::min(ad, -tau * y[i] / d_y[i]);
         }
-        for (int j = 0; j < nv; ++j) {
-            if (d_x[j] < 0.0) ap = std::min(ap, -tau * vl[j] / d_x[j]);
-            if (has_ub[j] && d_x[j] > 0.0) ap = std::min(ap, tau * vu[j] / d_x[j]);
-            if (d_zl[j] < 0.0) ad = std::min(ad, -tau * zl[j] / d_zl[j]);
-            if (has_ub[j] && d_zu[j] < 0.0) ad = std::min(ad, -tau * zu[j] / d_zu[j]);
+        if (all_bounded) {
+            for (int j = 0; j < nv; ++j) {
+                if (d_x[j] < 0.0) ap = std::min(ap, -tau * vl[j] / d_x[j]);
+                else if (d_x[j] > 0.0) ap = std::min(ap, tau * vu[j] / d_x[j]);
+                if (d_zl[j] < 0.0) ad = std::min(ad, -tau * zl[j] / d_zl[j]);
+                if (d_zu[j] < 0.0) ad = std::min(ad, -tau * zu[j] / d_zu[j]);
+            }
+        } else {
+            for (int j = 0; j < nv; ++j) {
+                if (d_x[j] < 0.0) ap = std::min(ap, -tau * vl[j] / d_x[j]);
+                if (has_ub[j] && d_x[j] > 0.0) ap = std::min(ap, tau * vu[j] / d_x[j]);
+                if (d_zl[j] < 0.0) ad = std::min(ad, -tau * zl[j] / d_zl[j]);
+                if (has_ub[j] && d_zu[j] < 0.0) ad = std::min(ad, -tau * zu[j] / d_zu[j]);
+            }
         }
         return {std::clamp(ap, 0.0, 1.0), std::clamp(ad, 0.0, 1.0)};
     };
 
     for (int iter = 0; iter < max_iters; ++iter) {
         double max_rp = 0.0, max_rd = 0.0, comp_sum = 0.0;
-        int n_comp = m + nv;
+        int n_comp = m + (all_bounded ? 2 * nv : nv);
 
-        std::copy(c.begin(), c.end(), rd.begin());
-        for (double& v : rd) v = -v;
-        for (int j = 0; j < nv; ++j) {
-            rd[j] += zl[j] - (has_ub[j] ? zu[j] : 0.0);
-            comp_sum += vl[j] * zl[j];
-            if (has_ub[j]) { comp_sum += vu[j] * zu[j]; ++n_comp; }
+        if (all_bounded) {
+            for (int j = 0; j < nv; ++j) {
+                rd[j] = -c[j] + zl[j] - zu[j];
+                comp_sum += vl[j] * zl[j] + vu[j] * zu[j];
+            }
+        } else {
+            for (int j = 0; j < nv; ++j) {
+                rd[j] = -c[j] + zl[j] - (has_ub[j] ? zu[j] : 0.0);
+                comp_sum += vl[j] * zl[j];
+                if (has_ub[j]) { comp_sum += vu[j] * zu[j]; ++n_comp; }
+            }
         }
         for (int i = 0; i < m; ++i) {
             double ax = 0.0;
-            for (int k = row_ptr[i]; k < row_ptr[i + 1]; ++k) {
-                int col = col_idx[k];
-                ax += val[k] * x[col];
-                rd[col] -= val[k] * y[i];
+            const double yi = y[i];
+            for (int k = rp_ptr[i]; k < rp_ptr[i + 1]; ++k) {
+                int col = ci_ptr[k];
+                double vk = vv_ptr[k];
+                ax += vk * x[col];
+                rd[col] -= vk * yi;
             }
-            rp[i] = b[i] - ax - s[i];
-            max_rp = std::max(max_rp, std::abs(rp[i]));
-            comp_sum += s[i] * y[i];
+            double rpi = b[i] - ax - s[i];
+            rp[i] = rpi;
+            max_rp = std::max(max_rp, std::abs(rpi));
+            comp_sum += s[i] * yi;
         }
         for (int j = 0; j < nv; ++j) max_rd = std::max(max_rd, std::abs(rd[j]));
 
@@ -815,28 +967,58 @@ SparseLPResult solve_sparse_box_lp_ipm(
             break;
         }
 
-        for (int i = 0; i < m; ++i) W[i] = std::clamp(y[i] / std::max(1e-18, s[i]), 1e-14, 1e14);
-        for (int j = 0; j < nv; ++j) {
-            double d = zl[j] / std::max(1e-18, vl[j]) +
-                       (has_ub[j] ? (zu[j] / std::max(1e-18, vu[j])) : 0.0) + 1e-11;
-            Dx[j] = std::clamp(d, 1e-12, 1e14);
+        for (int i = 0; i < m; ++i) {
+            double is = 1.0 / s[i];
+            inv_s[i] = is;
+            W[i] = std::clamp(y[i] * is, 1e-14, 1e14);
+        }
+        if (all_bounded) {
+            for (int j = 0; j < nv; ++j) {
+                double ivl = 1.0 / vl[j];
+                double ivu = 1.0 / vu[j];
+                inv_vl[j] = ivl;
+                inv_vu[j] = ivu;
+                Dx[j] = std::clamp(zl[j] * ivl + zu[j] * ivu + 1e-11, 1e-12, 1e14);
+            }
+        } else {
+            for (int j = 0; j < nv; ++j) {
+                double ivl = 1.0 / vl[j];
+                double ivu = has_ub[j] ? (1.0 / vu[j]) : 0.0;
+                inv_vl[j] = ivl;
+                inv_vu[j] = ivu;
+                Dx[j] = std::clamp(zl[j] * ivl + zu[j] * ivu + 1e-11, 1e-12, 1e14);
+            }
         }
 
         factored = factor.factor(row_ptr, val, W, Dx);
         // Predictor (affine scaling, sigma = 0)
         for (int i = 0; i < m; ++i) r_sy[i] = -s[i] * y[i];
-        for (int j = 0; j < nv; ++j) {
-            r_lz[j] = -vl[j] * zl[j];
-            r_uz[j] = has_ub[j] ? (-vu[j] * zu[j]) : 0.0;
+        if (all_bounded) {
+            for (int j = 0; j < nv; ++j) {
+                r_lz[j] = -vl[j] * zl[j];
+                r_uz[j] = -vu[j] * zu[j];
+            }
+        } else {
+            for (int j = 0; j < nv; ++j) {
+                r_lz[j] = -vl[j] * zl[j];
+                r_uz[j] = has_ub[j] ? (-vu[j] * zu[j]) : 0.0;
+            }
         }
         if (!build_and_solve(r_sy, r_lz, r_uz, dx_aff, ds_aff, dy_aff, dzl_aff, dzu_aff)) break;
 
         auto [ap_aff, ad_aff] = max_step(dx_aff, ds_aff, dy_aff, dzl_aff, dzu_aff, 1.0);
         double mu_aff = 0.0;
         for (int i = 0; i < m; ++i) mu_aff += (s[i] + ap_aff * ds_aff[i]) * (y[i] + ad_aff * dy_aff[i]);
-        for (int j = 0; j < nv; ++j) {
-            mu_aff += (vl[j] + ap_aff * dx_aff[j]) * (zl[j] + ad_aff * dzl_aff[j]);
-            if (has_ub[j]) mu_aff += (vu[j] - ap_aff * dx_aff[j]) * (zu[j] + ad_aff * dzu_aff[j]);
+        if (all_bounded) {
+            for (int j = 0; j < nv; ++j) {
+                mu_aff += (vl[j] + ap_aff * dx_aff[j]) * (zl[j] + ad_aff * dzl_aff[j]) +
+                          (vu[j] - ap_aff * dx_aff[j]) * (zu[j] + ad_aff * dzu_aff[j]);
+            }
+        } else {
+            for (int j = 0; j < nv; ++j) {
+                mu_aff += (vl[j] + ap_aff * dx_aff[j]) * (zl[j] + ad_aff * dzl_aff[j]);
+                if (has_ub[j]) mu_aff += (vu[j] - ap_aff * dx_aff[j]) * (zu[j] + ad_aff * dzu_aff[j]);
+            }
         }
         mu_aff /= std::max(1, n_comp);
         double ratio = std::clamp(mu_aff / std::max(1e-20, mu), 0.0, 1.0);
@@ -845,9 +1027,16 @@ SparseLPResult solve_sparse_box_lp_ipm(
 
         // Corrector
         for (int i = 0; i < m; ++i) r_sy[i] = target - s[i] * y[i] - ds_aff[i] * dy_aff[i];
-        for (int j = 0; j < nv; ++j) {
-            r_lz[j] = target - vl[j] * zl[j] - dx_aff[j] * dzl_aff[j];
-            r_uz[j] = has_ub[j] ? (target - vu[j] * zu[j] + dx_aff[j] * dzu_aff[j]) : 0.0;
+        if (all_bounded) {
+            for (int j = 0; j < nv; ++j) {
+                r_lz[j] = target - vl[j] * zl[j] - dx_aff[j] * dzl_aff[j];
+                r_uz[j] = target - vu[j] * zu[j] + dx_aff[j] * dzu_aff[j];
+            }
+        } else {
+            for (int j = 0; j < nv; ++j) {
+                r_lz[j] = target - vl[j] * zl[j] - dx_aff[j] * dzl_aff[j];
+                r_uz[j] = has_ub[j] ? (target - vu[j] * zu[j] + dx_aff[j] * dzu_aff[j]) : 0.0;
+            }
         }
         if (!build_and_solve(r_sy, r_lz, r_uz, dx, ds, dy, dzl, dzu)) break;
 
@@ -858,17 +1047,28 @@ SparseLPResult solve_sparse_box_lp_ipm(
             s[i] = std::max(1e-16, s[i] + ap * ds[i]);
             y[i] = std::max(1e-16, y[i] + ad * dy[i]);
         }
-        for (int j = 0; j < nv; ++j) {
-            x[j] += ap * dx[j];
-            if (has_ub[j]) {
-                x[j] = std::clamp(x[j], lb[j] + 1e-15, ub[j] - 1e-15);
-                vu[j] = std::max(1e-16, ub[j] - x[j]);
+        if (all_bounded) {
+            for (int j = 0; j < nv; ++j) {
+                double xj = std::clamp(x[j] + ap * dx[j], lb[j] + 1e-15, ub[j] - 1e-15);
+                x[j] = xj;
+                vu[j] = std::max(1e-16, ub[j] - xj);
                 zu[j] = std::max(1e-16, zu[j] + ad * dzu[j]);
-            } else {
-                x[j] = std::max(lb[j] + 1e-15, x[j]);
+                vl[j] = std::max(1e-16, xj - lb[j]);
+                zl[j] = std::max(1e-16, zl[j] + ad * dzl[j]);
             }
-            vl[j] = std::max(1e-16, x[j] - lb[j]);
-            zl[j] = std::max(1e-16, zl[j] + ad * dzl[j]);
+        } else {
+            for (int j = 0; j < nv; ++j) {
+                x[j] += ap * dx[j];
+                if (has_ub[j]) {
+                    x[j] = std::clamp(x[j], lb[j] + 1e-15, ub[j] - 1e-15);
+                    vu[j] = std::max(1e-16, ub[j] - x[j]);
+                    zu[j] = std::max(1e-16, zu[j] + ad * dzu[j]);
+                } else {
+                    x[j] = std::max(lb[j] + 1e-15, x[j]);
+                }
+                vl[j] = std::max(1e-16, x[j] - lb[j]);
+                zl[j] = std::max(1e-16, zl[j] + ad * dzl[j]);
+            }
         }
     }
 
@@ -876,7 +1076,7 @@ SparseLPResult solve_sparse_box_lp_ipm(
     double max_viol = 0.0;
     for (int i = 0; i < m; ++i) {
         double ax = 0.0;
-        for (int k = row_ptr[i]; k < row_ptr[i + 1]; ++k) ax += val[k] * x[col_idx[k]];
+        for (int k = rp_ptr[i]; k < rp_ptr[i + 1]; ++k) ax += vv_ptr[k] * x[ci_ptr[k]];
         max_viol = std::max(max_viol, ax - b[i]);
     }
     if (max_viol <= std::max(1e-7, tol * 50.0 * b_scale)) {
@@ -974,6 +1174,7 @@ std::optional<Layout> phr_alm_prepolish_cpp(
                 int ii = pr.i, jj = pr.j;
                 double dx = zv[3 * ii] - zv[3 * jj];
                 double dy = zv[3 * ii + 1] - zv[3 * jj + 1];
+                if (pr.lam == 0.0 && dx * dx + dy * dy > 2.9142136) continue;
                 double ci = C_v[ii], si = S_v[ii], cj = C_v[jj], sj = S_v[jj];
                 double co = ci * cj + si * sj;
                 double so = si * cj - ci * sj;
@@ -1189,14 +1390,16 @@ std::optional<Layout> infeasible_corner_sqp_cpp(
         }
         if (rows.empty()) break;
 
-        // Map raw_ids to dense group indices
-        std::map<int64_t, int> id_map;
+        // Map raw_ids to dense group indices without Red-Black tree allocations
+        std::vector<int64_t> uniq_ids = raw_ids;
+        std::sort(uniq_ids.begin(), uniq_ids.end());
+        uniq_ids.erase(std::unique(uniq_ids.begin(), uniq_ids.end()), uniq_ids.end());
         std::vector<int> grp_idx(rows.size());
         for (size_t i = 0; i < rows.size(); ++i) {
-            auto [it, _ins] = id_map.emplace(raw_ids[i], static_cast<int>(id_map.size()));
-            grp_idx[i] = it->second;
+            grp_idx[i] = static_cast<int>(
+                std::lower_bound(uniq_ids.begin(), uniq_ids.end(), raw_ids[i]) - uniq_ids.begin());
         }
-        int num_grps = static_cast<int>(id_map.size());
+        int num_grps = static_cast<int>(uniq_ids.size());
 
         auto solve_elastic = [&](const std::vector<double>& rhs_vec)
             -> std::optional<std::tuple<std::vector<double>, double, std::vector<double>>> {
@@ -1422,7 +1625,7 @@ std::optional<Layout> sparse_corner_soc_cpp(
                 for (int rs = 0; rs < 5; ++rs) {
                     double ov = std::max(0.0, sat_max_overlap(q));
                     if (ov < 2e-15 || elapsed() >= budget_sec || ov >= 0.1) break;
-                    if (ov < 5e-4) {
+                    if (ov < 2.5e-3) {
                         if (auto slu = superlu_restore_step_0L_cpp(q, L, ov)) {
                             q = std::move(slu->first);
                             L = slu->second;

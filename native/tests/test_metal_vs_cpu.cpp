@@ -567,7 +567,7 @@ Stage2CudaOutput relax_stage2_cpu_ref_f64(
                 std::fill(R.begin(), R.end(), 0.0);
                 double f = eval_fg(z, g);
                 int head = 0;
-                double alphas[LBFGS_HIST];
+                double alphas[8] = {};
                 for (int it = 0; it < inner_iters; ++it) {
                     double g2s = 0.0;
                     for (int j = 0; j < D; ++j) { q[j] = g[j]; g2s += g[j] * g[j]; }

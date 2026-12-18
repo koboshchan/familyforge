@@ -128,39 +128,71 @@ __device__ __forceinline__ float2 rand_normal2(uint64_t& st) {
 }
 
 template <typename T>
-__device__ __forceinline__ void block_reduce_sum2(T v0, T v1, T sh[2][BLOCK_THREADS], T& out0, T& out1) {
-    int tid = threadIdx.x;
-    sh[0][tid] = v0;
-    sh[1][tid] = v1;
-    __syncthreads();
-    for (int s = BLOCK_THREADS / 2; s > 0; s >>= 1) {
-        if (tid < s) {
-            sh[0][tid] += sh[0][tid + s];
-            sh[1][tid] += sh[1][tid + s];
-        }
-        __syncthreads();
+__device__ __forceinline__ void block_reduce_sum2(T v0, T v1, T sh[2][16], T& out0, T& out1) {
+    constexpr int NUM_WARPS = BLOCK_THREADS / 32;
+    const int tid = threadIdx.x;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v0 += __shfl_down_sync(0xffffffffu, v0, off);
+        v1 += __shfl_down_sync(0xffffffffu, v1, off);
     }
-    out0 = sh[0][0];
-    out1 = sh[1][0];
+    if ((tid & 31) == 0) {
+        sh[0][tid >> 5] = v0;
+        sh[1][tid >> 5] = v1;
+    }
     __syncthreads();
+    if (tid < 32) {
+        T w0 = (tid < NUM_WARPS) ? sh[0][tid] : static_cast<T>(0);
+        T w1 = (tid < NUM_WARPS) ? sh[1][tid] : static_cast<T>(0);
+        #pragma unroll
+        for (int off = NUM_WARPS / 2; off > 0; off >>= 1) {
+            w0 += __shfl_down_sync(0xffffffffu, w0, off);
+            w1 += __shfl_down_sync(0xffffffffu, w1, off);
+        }
+        if (tid == 0) {
+            sh[0][NUM_WARPS] = w0;
+            sh[1][NUM_WARPS] = w1;
+        }
+    }
+    __syncthreads();
+    out0 = sh[0][NUM_WARPS];
+    out1 = sh[1][NUM_WARPS];
 }
 
 template <typename T>
-__device__ __forceinline__ void block_reduce_minmax(T vmin, T vmax, T sh[2][BLOCK_THREADS], T& out_min, T& out_max) {
-    int tid = threadIdx.x;
-    sh[0][tid] = vmin;
-    sh[1][tid] = vmax;
-    __syncthreads();
-    for (int s = BLOCK_THREADS / 2; s > 0; s >>= 1) {
-        if (tid < s) {
-            if (sh[0][tid + s] < sh[0][tid]) sh[0][tid] = sh[0][tid + s];
-            if (sh[1][tid + s] > sh[1][tid]) sh[1][tid] = sh[1][tid + s];
-        }
-        __syncthreads();
+__device__ __forceinline__ void block_reduce_minmax(T vmin, T vmax, T sh[2][16], T& out_min, T& out_max) {
+    constexpr int NUM_WARPS = BLOCK_THREADS / 32;
+    const int tid = threadIdx.x;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        T omin = __shfl_down_sync(0xffffffffu, vmin, off);
+        T omax = __shfl_down_sync(0xffffffffu, vmax, off);
+        if (omin < vmin) vmin = omin;
+        if (omax > vmax) vmax = omax;
     }
-    out_min = sh[0][0];
-    out_max = sh[1][0];
+    if ((tid & 31) == 0) {
+        sh[0][tid >> 5] = vmin;
+        sh[1][tid >> 5] = vmax;
+    }
     __syncthreads();
+    if (tid < 32) {
+        T wmin = (tid < NUM_WARPS) ? sh[0][tid] : sh[0][0];
+        T wmax = (tid < NUM_WARPS) ? sh[1][tid] : sh[1][0];
+        #pragma unroll
+        for (int off = NUM_WARPS / 2; off > 0; off >>= 1) {
+            T omin = __shfl_down_sync(0xffffffffu, wmin, off);
+            T omax = __shfl_down_sync(0xffffffffu, wmax, off);
+            if (omin < wmin) wmin = omin;
+            if (omax > wmax) wmax = omax;
+        }
+        if (tid == 0) {
+            sh[0][NUM_WARPS] = wmin;
+            sh[1][NUM_WARPS] = wmax;
+        }
+    }
+    __syncthreads();
+    out_min = sh[0][NUM_WARPS];
+    out_max = sh[1][NUM_WARPS];
 }
 
 // ---------------------------------------------------------------------------
@@ -174,7 +206,7 @@ __global__ void k_fanout_seed_pack_f32(
     uint64_t seed,
     float* __restrict__ d_out           // [B, n, 3]
 ) {
-    __shared__ float sh_red[2][BLOCK_THREADS];
+    __shared__ float sh_red[2][16];
     const int b = blockIdx.x;
     if (b >= B) return;
     const int tid = threadIdx.x;
@@ -201,41 +233,44 @@ __global__ void k_fanout_seed_pack_f32(
     float min_x = 1e30f, max_x = -1e30f, min_y = 1e30f, max_y = -1e30f;
 
     const float* src_base = d_seeds + static_cast<size_t>(src_k) * n * 3;
-    int s = 0;
-    for (int i = tid; i < n; i += BLOCK_THREADS, ++s) {
-        float x = src_base[3 * i + 0];
-        float y = src_base[3 * i + 1];
-        float a = src_base[3 * i + 2];
+    #pragma unroll
+    for (int s = 0; s < MAX_PER_THREAD; ++s) {
+        const int i = tid + s * BLOCK_THREADS;
+        if (i < n) {
+            float x = src_base[3 * i + 0];
+            float y = src_base[3 * i + 1];
+            float a = src_base[3 * i + 2];
 
-        if (perturb) {
-            uint64_t st = seed ^ (static_cast<uint64_t>(b) * 1000003ULL + static_cast<uint64_t>(i) * 9176ULL);
-            float2 nxy = rand_normal2(st);
-            float2 na = rand_normal2(st);
-            x += nxy.x * sig_xy;
-            y += nxy.y * sig_xy;
-            a += na.x * sig_ang;
-            if (flip_x) {
-                x = -x;
-                a = -a;
+            if (perturb) {
+                uint64_t st = seed ^ (static_cast<uint64_t>(b) * 1000003ULL + static_cast<uint64_t>(i) * 9176ULL);
+                float2 nxy = rand_normal2(st);
+                float2 na = rand_normal2(st);
+                x += nxy.x * sig_xy;
+                y += nxy.y * sig_xy;
+                a += na.x * sig_ang;
+                if (flip_x) {
+                    x = -x;
+                    a = -a;
+                }
+                if (rot90) {
+                    float xo = x;
+                    x = -y;
+                    y = xo;
+                    a += 1.5707963267948966f;
+                }
             }
-            if (rot90) {
-                float xo = x;
-                x = -y;
-                y = xo;
-                a += 1.5707963267948966f;
-            }
+            rx[s] = x;
+            ry[s] = y;
+            ra[s] = a;
+
+            float sn, cs;
+            sincosf(a, &sn, &cs);
+            float h = 0.5f * (fabsf(cs) + fabsf(sn));
+            min_x = fminf(min_x, x - h);
+            max_x = fmaxf(max_x, x + h);
+            min_y = fminf(min_y, y - h);
+            max_y = fmaxf(max_y, y + h);
         }
-        rx[s] = x;
-        ry[s] = y;
-        ra[s] = a;
-
-        float sn, cs;
-        sincosf(a, &sn, &cs);
-        float h = 0.5f * (fabsf(cs) + fabsf(sn));
-        min_x = fminf(min_x, x - h);
-        max_x = fmaxf(max_x, x + h);
-        min_y = fminf(min_y, y - h);
-        max_y = fmaxf(max_y, y + h);
     }
 
     float gx_min, gx_max, gy_min, gy_max;
@@ -245,16 +280,19 @@ __global__ void k_fanout_seed_pack_f32(
     float cy = 0.5f * (gy_min + gy_max);
 
     float* dst_base = d_out + static_cast<size_t>(b) * n * 3;
-    s = 0;
-    for (int i = tid; i < n; i += BLOCK_THREADS, ++s) {
-        dst_base[3 * i + 0] = rx[s] - cx;
-        dst_base[3 * i + 1] = ry[s] - cy;
-        dst_base[3 * i + 2] = ra[s];
+    #pragma unroll
+    for (int s = 0; s < MAX_PER_THREAD; ++s) {
+        const int i = tid + s * BLOCK_THREADS;
+        if (i < n) {
+            dst_base[3 * i + 0] = rx[s] - cx;
+            dst_base[3 * i + 1] = ry[s] - cy;
+            dst_base[3 * i + 2] = ra[s];
+        }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 2: Shared-Memory Coalesced Verlet Top-K Builder (Zero (B,n,n) VRAM!)
+// Kernel 2: Shared-Memory Spatial-Grid Verlet Builder (Zero stack spills, -1 sentinel)
 // Stores d_nbr in [B, K, n] layout so thread i reads d_nbr[(b*K + k)*n + i] coalesced.
 // ---------------------------------------------------------------------------
 template <typename T>
@@ -264,71 +302,171 @@ __global__ void k_build_verlet_neighbors(
     int B,
     int n,
     int K,
+    float cut_r,
     int16_t* __restrict__ d_nbr         // [B, K, n]
 ) {
     extern __shared__ float sh_xy_buf[];
     float* sh_x = sh_xy_buf;
     float* sh_y = sh_xy_buf + n;
+    __shared__ float sh_red[2][16];
+    __shared__ int16_t sh_head[256];
+    __shared__ int16_t sh_next[MAX_N_SHARED];
+    __shared__ uint8_t sh_cell[MAX_N_SHARED];
 
     const int b = blockIdx.x;
     if (b >= B || K <= 0) return;
     const int tid = threadIdx.x;
 
     const T* p_base = d_p + static_cast<size_t>(b) * stride_elems;
+    float min_x = 1e30f, max_x = -1e30f, min_y = 1e30f, max_y = -1e30f;
     for (int i = tid; i < n; i += BLOCK_THREADS) {
-        sh_x[i] = static_cast<float>(p_base[3 * i + 0]);
-        sh_y[i] = static_cast<float>(p_base[3 * i + 1]);
+        float x = static_cast<float>(p_base[3 * i + 0]);
+        float y = static_cast<float>(p_base[3 * i + 1]);
+        sh_x[i] = x;
+        sh_y[i] = y;
+        min_x = fminf(min_x, x);
+        max_x = fmaxf(max_x, x);
+        min_y = fminf(min_y, y);
+        max_y = fmaxf(max_y, y);
     }
-    __syncthreads();
 
     int16_t* nbr_base = d_nbr + static_cast<size_t>(b) * K * n;
+    const float cut2 = cut_r * cut_r;
 
-    if (n <= K + 1) {
+    if (n <= 64) {
+        __syncthreads();
         for (int i = tid; i < n; i += BLOCK_THREADS) {
-            int slot = 0;
+            float xi = sh_x[i], yi = sh_y[i];
+            int cnt = 0;
+            float worst_d2 = cut2;
+            int worst_k = -1;
             for (int j = 0; j < n; ++j) {
-                if (j != i && slot < K) {
-                    nbr_base[static_cast<size_t>(slot) * n + i] = static_cast<int16_t>(j);
-                    ++slot;
+                if (j == i) continue;
+                float dx = xi - sh_x[j];
+                float dy = yi - sh_y[j];
+                float d2 = dx * dx + dy * dy;
+                if (d2 < worst_d2) {
+                    if (cnt < K) {
+                        nbr_base[static_cast<size_t>(cnt) * n + i] = static_cast<int16_t>(j);
+                        ++cnt;
+                    } else {
+                        if (worst_k < 0) {
+                            worst_d2 = -1.0f;
+                            worst_k = 0;
+                            for (int m = 0; m < K; ++m) {
+                                int jm = nbr_base[static_cast<size_t>(m) * n + i];
+                                float dxm = xi - sh_x[jm], dym = yi - sh_y[jm];
+                                float dm2 = dxm * dxm + dym * dym;
+                                if (dm2 > worst_d2) { worst_d2 = dm2; worst_k = m; }
+                            }
+                        }
+                        if (d2 < worst_d2) {
+                            nbr_base[static_cast<size_t>(worst_k) * n + i] = static_cast<int16_t>(j);
+                            worst_d2 = -1.0f;
+                            worst_k = 0;
+                            for (int m = 0; m < K; ++m) {
+                                int jm = nbr_base[static_cast<size_t>(m) * n + i];
+                                float dxm = xi - sh_x[jm], dym = yi - sh_y[jm];
+                                float dm2 = dxm * dxm + dym * dym;
+                                if (dm2 > worst_d2) { worst_d2 = dm2; worst_k = m; }
+                            }
+                        }
+                    }
                 }
+            }
+            if (cnt < K) {
+                nbr_base[static_cast<size_t>(cnt) * n + i] = static_cast<int16_t>(-1);
             }
         }
         return;
     }
 
-    float best_d2[MAX_K_NBR];
-    int16_t best_j[MAX_K_NBR];
+    float gx0, gx1, gy0, gy1;
+    block_reduce_minmax(min_x, max_x, sh_red, gx0, gx1);
+    block_reduce_minmax(min_y, max_y, sh_red, gy0, gy1);
+
+    float span = fmaxf(gx1 - gx0, gy1 - gy0);
+    if (!(span >= 0.0f && span < 1e15f)) span = 0.0f;
+    const float cs = fmaxf(cut_r, span * (1.0f / 15.0f) + 1e-3f);
+    const float inv_cs = 1.0f / cs;
 
     for (int i = tid; i < n; i += BLOCK_THREADS) {
-        float xi = sh_x[i];
-        float yi = sh_y[i];
-        for (int k = 0; k < K; ++k) {
-            best_d2[k] = 1e30f;
-            best_j[k] = 0;
-        }
-        int worst_k = 0;
-        float worst_d2 = 1e30f;
+        float u = (sh_x[i] - gx0) * inv_cs;
+        float v = (sh_y[i] - gy0) * inv_cs;
+        int cx = (u >= 0.0f) ? ((u < 15.0f) ? static_cast<int>(u) : 15) : 0;
+        int cy = (v >= 0.0f) ? ((v < 15.0f) ? static_cast<int>(v) : 15) : 0;
+        sh_cell[i] = static_cast<uint8_t>((cy << 4) | cx);
+    }
+    __syncthreads();
 
-        for (int j = 0; j < n; ++j) {
-            if (j == i) continue;
-            float dx = xi - sh_x[j];
-            float dy = yi - sh_y[j];
-            float d2 = dx * dx + dy * dy;
-            if (d2 < worst_d2) {
-                best_d2[worst_k] = d2;
-                best_j[worst_k] = static_cast<int16_t>(j);
-                worst_d2 = best_d2[0];
-                worst_k = 0;
-                for (int k = 1; k < K; ++k) {
-                    if (best_d2[k] > worst_d2) {
-                        worst_d2 = best_d2[k];
-                        worst_k = k;
+    // Deterministic parallel cell linking: thread tid (0..255) owns cell tid via broadcast reads.
+    int16_t head = -1;
+    for (int i = n - 1; i >= 0; --i) {
+        if (sh_cell[i] == static_cast<uint8_t>(tid)) {
+            sh_next[i] = head;
+            head = static_cast<int16_t>(i);
+        }
+    }
+    sh_head[tid] = head;
+    __syncthreads();
+
+    for (int i = tid; i < n; i += BLOCK_THREADS) {
+        const float xi = sh_x[i];
+        const float yi = sh_y[i];
+        const uint8_t ci_pack = sh_cell[i];
+        const int cxi = ci_pack & 15;
+        const int cyi = ci_pack >> 4;
+
+        const int cy_lo = (cyi > 0) ? (cyi - 1) : 0;
+        const int cy_hi = (cyi < 15) ? (cyi + 1) : 15;
+        const int cx_lo = (cxi > 0) ? (cxi - 1) : 0;
+        const int cx_hi = (cxi < 15) ? (cxi + 1) : 15;
+
+        int cnt = 0;
+        float worst_d2 = cut2;
+        int worst_k = -1;
+
+        for (int cy = cy_lo; cy <= cy_hi; ++cy) {
+            const int row_off = cy << 4;
+            for (int cx = cx_lo; cx <= cx_hi; ++cx) {
+                for (int j = sh_head[row_off | cx]; j >= 0; j = sh_next[j]) {
+                    if (j == i) continue;
+                    float dx = xi - sh_x[j];
+                    float dy = yi - sh_y[j];
+                    float d2 = dx * dx + dy * dy;
+                    if (d2 < worst_d2) {
+                        if (cnt < K) {
+                            nbr_base[static_cast<size_t>(cnt) * n + i] = static_cast<int16_t>(j);
+                            ++cnt;
+                        } else {
+                            if (worst_k < 0) {
+                                worst_d2 = -1.0f;
+                                worst_k = 0;
+                                for (int m = 0; m < K; ++m) {
+                                    int jm = nbr_base[static_cast<size_t>(m) * n + i];
+                                    float dxm = xi - sh_x[jm], dym = yi - sh_y[jm];
+                                    float dm2 = dxm * dxm + dym * dym;
+                                    if (dm2 > worst_d2) { worst_d2 = dm2; worst_k = m; }
+                                }
+                            }
+                            if (d2 < worst_d2) {
+                                nbr_base[static_cast<size_t>(worst_k) * n + i] = static_cast<int16_t>(j);
+                                worst_d2 = -1.0f;
+                                worst_k = 0;
+                                for (int m = 0; m < K; ++m) {
+                                    int jm = nbr_base[static_cast<size_t>(m) * n + i];
+                                    float dxm = xi - sh_x[jm], dym = yi - sh_y[jm];
+                                    float dm2 = dxm * dxm + dym * dym;
+                                    if (dm2 > worst_d2) { worst_d2 = dm2; worst_k = m; }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-        for (int k = 0; k < K; ++k) {
-            nbr_base[static_cast<size_t>(k) * n + i] = best_j[k];
+        if (cnt < K) {
+            nbr_base[static_cast<size_t>(cnt) * n + i] = static_cast<int16_t>(-1);
         }
     }
 }
@@ -347,7 +485,7 @@ __global__ void k_init_stage1_f32(
     float* __restrict__ d_L_start,
     float* __restrict__ d_L_tgt
 ) {
-    __shared__ float sh_red[2][BLOCK_THREADS];
+    __shared__ float sh_red[2][16];
     const int b = blockIdx.x;
     if (b >= B) return;
     const int tid = threadIdx.x;
@@ -414,7 +552,7 @@ __global__ void k_stage1_sat_adam_fused_f32(
     float* sh_y = sh_x + n;
     float* sh_c = sh_y + n;
     float* sh_s = sh_c + n;
-    __shared__ float sh_red[2][BLOCK_THREADS];
+    __shared__ float sh_red[2][16];
 
     const int b = blockIdx.x;
     if (b >= B) return;
@@ -479,10 +617,12 @@ __global__ void k_stage1_sat_adam_fused_f32(
             float xi = rx[s], yi = ry[s];
             float ci = sh_c[i], si = sh_s[i];
 
-            float sc = sqrtf(ci * ci + eps2_wall);
-            float ss = sqrtf(si * si + eps2_wall);
-            float h = 0.5f * (sc + ss);
-            float dh_da = 0.5f * ci * si * (1.0f / ss - 1.0f / sc);
+            float c2w = ci * ci + eps2_wall;
+            float s2w = si * si + eps2_wall;
+            float inv_sc = rsqrtf(c2w);
+            float inv_ss = rsqrtf(s2w);
+            float h = 0.5f * (c2w * inv_sc + s2w * inv_ss);
+            float dh_da = 0.5f * ci * si * (inv_ss - inv_sc);
 
             float wx = fmaxf(fabsf(xi) + h - half_L, 0.0f);
             float wy = fmaxf(fabsf(yi) + h - half_L, 0.0f);
@@ -493,16 +633,12 @@ __global__ void k_stage1_sat_adam_fused_f32(
 
             for (int k = 0; k < K; ++k) {
                 int j = nbr_base[static_cast<size_t>(k) * n + i];
+                if (j < 0) break;
                 float dx = xi - sh_x[j];
                 float dy = yi - sh_y[j];
+                if (dx * dx + dy * dy > 2.001f) continue;
                 float cj = sh_c[j];
                 float sj = sh_s[j];
-
-                float co = ci * cj + si * sj;
-                float so = si * cj - ci * sj;
-                float sco = sqrtf(co * co + eps2_pair);
-                float sso = sqrtf(so * so + eps2_pair);
-                float r = 0.5f * (1.0f + sco + sso);
 
                 float u = dx * ci + dy * si;
                 float v = -dx * si + dy * ci;
@@ -511,6 +647,15 @@ __global__ void k_stage1_sat_adam_fused_f32(
 
                 float au = fabsf(u), av = fabsf(v), aw = fabsf(w), az = fabsf(zz);
                 float m = fmaxf(fmaxf(au, av), fmaxf(aw, az));
+
+                float co = ci * cj + si * sj;
+                float so = si * cj - ci * sj;
+                float c2e = co * co + eps2_pair;
+                float s2e = so * so + eps2_pair;
+                float inv_sco = rsqrtf(c2e);
+                float inv_sso = rsqrtf(s2e);
+                float r = 0.5f * (1.0f + c2e * inv_sco + s2e * inv_sso);
+
                 float ov = r - m;
                 if (ov > 0.0f) {
                     bool is_u = (au >= m);
@@ -530,7 +675,7 @@ __global__ void k_stage1_sat_adam_fused_f32(
                         float sg = (zz >= 0.0f) ? 1.0f : -1.0f;
                         nx = -sj * sg; ny = cj * sg;
                     }
-                    float dr_da = 0.5f * co * so * (1.0f / sso - 1.0f / sco);
+                    float dr_da = 0.5f * co * so * (inv_sso - inv_sco);
                     float dm_da = (is_u || is_v) ? (dy * nx - dx * ny) : 0.0f;
                     gx -= nx * ov;
                     gy -= ny * ov;
@@ -626,7 +771,7 @@ __global__ void k_stage1_final_metrics_f32(
     float* sh_y = sh_x + n;
     float* sh_c = sh_y + n;
     float* sh_s = sh_c + n;
-    __shared__ float sh_red[2][BLOCK_THREADS];
+    __shared__ float sh_red[2][16];
 
     const int b = blockIdx.x;
     if (b >= B) return;
@@ -667,16 +812,19 @@ __global__ void k_stage1_final_metrics_f32(
 
         for (int k = 0; k < K; ++k) {
             int j = nbr_base[static_cast<size_t>(k) * n + i];
+            if (j < 0) break;
             float dx = xi - sh_x[j], dy = yi - sh_y[j];
+            if (dx * dx + dy * dy > 2.001f) continue;
             float cj = sh_c[j], sj = sh_s[j];
-            float co = ci * cj + si * sj;
-            float so = si * cj - ci * sj;
-            float r = 0.5f * (1.0f + sqrtf(co * co + 1e-10f) + sqrtf(so * so + 1e-10f));
             float u = fabsf(dx * ci + dy * si);
             float v = fabsf(-dx * si + dy * ci);
             float w = fabsf(dx * cj + dy * sj);
             float zz = fabsf(-dx * sj + dy * cj);
             float m = fmaxf(fmaxf(u, v), fmaxf(w, zz));
+            if (m >= 1.207107f) continue;
+            float co = ci * cj + si * sj;
+            float so = si * cj - ci * sj;
+            float r = 0.5f * (1.0f + sqrtf(co * co + 1e-10f) + sqrtf(so * so + 1e-10f));
             float ov = fmaxf(r - m, 0.0f);
             e_sum += 0.25f * ov * ov;
             mv_max = fmaxf(mv_max, ov);
@@ -700,6 +848,22 @@ __global__ void k_stage1_final_metrics_f32(
     }
 }
 
+__global__ void k_gather_f32_to_f64(
+    const float* __restrict__ d_p_all,
+    const int* __restrict__ d_pick,
+    int Kp,
+    int elems_per_layout,
+    double* __restrict__ d_sel_out
+) {
+    const int r = blockIdx.x;
+    if (r >= Kp) return;
+    const float* src = d_p_all + static_cast<size_t>(d_pick[r]) * elems_per_layout;
+    double* dst = d_sel_out + static_cast<size_t>(r) * elems_per_layout;
+    for (int j = threadIdx.x; j < elems_per_layout; j += BLOCK_THREADS) {
+        dst[j] = static_cast<double>(src[j]);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Kernel 6: Exact All-Pairs Float64 SAT Verification & Safety Inflation
 // ---------------------------------------------------------------------------
@@ -718,7 +882,7 @@ __global__ void k_exact_all_pairs_inflate_f64(
     double* sh_y = sh_x + n;
     double* sh_c = sh_y + n;
     double* sh_s = sh_c + n;
-    __shared__ double sh_red[2][BLOCK_THREADS];
+    __shared__ double sh_red[2][16];
 
     const int b = blockIdx.x;
     if (b >= B) return;
@@ -829,7 +993,7 @@ __global__ void k_init_stage2_z_f64(
     double* __restrict__ d_z,           // [B, 3*n + 1]
     double* __restrict__ d_rho          // [B]
 ) {
-    __shared__ double sh_red[2][BLOCK_THREADS];
+    __shared__ double sh_red[2][16];
     const int b = blockIdx.x;
     if (b >= B) return;
     const int tid = threadIdx.x;
@@ -890,17 +1054,28 @@ __global__ void k_carry_pair_multipliers_f64(
     double r_old_l[MAX_K_NBR];
 
     for (int i = tid; i < n; i += BLOCK_THREADS) {
+        int old_cnt = 0;
         for (int m = 0; m < K; ++m) {
-            r_old_j[m] = on_base[static_cast<size_t>(m) * n + i];
-            r_old_l[m] = ol_base[static_cast<size_t>(m) * n + i];
+            int16_t oj = on_base[static_cast<size_t>(m) * n + i];
+            if (oj < 0) break;
+            r_old_j[old_cnt] = oj;
+            r_old_l[old_cnt] = ol_base[static_cast<size_t>(m) * n + i];
+            ++old_cnt;
         }
+        bool ended = false;
         for (int k = 0; k < K; ++k) {
-            int16_t target_j = nn_base[static_cast<size_t>(k) * n + i];
             double carried = 0.0;
-            for (int m = 0; m < K; ++m) {
-                if (r_old_j[m] == target_j) {
-                    carried = r_old_l[m];
-                    break;
+            if (!ended) {
+                int16_t target_j = nn_base[static_cast<size_t>(k) * n + i];
+                if (target_j < 0) {
+                    ended = true;
+                } else {
+                    for (int m = 0; m < old_cnt; ++m) {
+                        if (r_old_j[m] == target_j) {
+                            carried = r_old_l[m];
+                            break;
+                        }
+                    }
                 }
             }
             nl_base[static_cast<size_t>(k) * n + i] = carried;
@@ -927,17 +1102,26 @@ __global__ void k_stage2_phr_alm_eval_f64(
     double* __restrict__ d_best_v_L,       // [B] (mode 1, 2)
     double* __restrict__ d_best_v_p,       // [B, n, 3] (mode 1, 2)
     int* __restrict__ d_need_adam,         // [1] (mode 1)
-    uint8_t* __restrict__ d_layout_adam    // [B] (mode 1)
+    uint8_t* __restrict__ d_layout_adam,   // [B] (mode 1)
+    const double* __restrict__ d_f0_skip = nullptr,
+    const double* __restrict__ d_dg_skip = nullptr,
+    const double* __restrict__ d_f1_skip = nullptr
 ) {
     extern __shared__ double sh_alm[];
     double* sh_x = sh_alm;
     double* sh_y = sh_x + n;
     double* sh_c = sh_y + n;
     double* sh_s = sh_c + n;
-    __shared__ double sh_red[2][BLOCK_THREADS];
+    __shared__ double sh_red[2][16];
 
     const int b = blockIdx.x;
     if (b >= B) return;
+    if (d_f1_skip != nullptr) {
+        double f1_prev = d_f1_skip[b];
+        if (isfinite(f1_prev) && (f1_prev <= d_f0_skip[b] + 1e-4 * d_dg_skip[b])) {
+            return;
+        }
+    }
     const int tid = threadIdx.x;
     const int D = 3 * n + 1;
 
@@ -984,7 +1168,7 @@ __global__ void k_stage2_phr_alm_eval_f64(
             double sc = sqrt(ci * ci + eps2);
             double ss = sqrt(si * si + eps2);
             double h = 0.5 * (sc + ss);
-            double dh_da = 0.5 * ci * si * (1.0 / ss - 1.0 / sc);
+            double dh_da = 0.5 * ci * si * ((sc - ss) / (sc * ss));
 
             double vx = fabs(xi) + h - half_L;
             double vy = fabs(yi) + h - half_L;
@@ -1001,24 +1185,26 @@ __global__ void k_stage2_phr_alm_eval_f64(
             for (int k = 0; k < K; ++k) {
                 size_t idx = static_cast<size_t>(k) * n + i;
                 int j = nbr_base[idx];
-                double lp = lpr[idx];
-
+                if (j < 0) break;
                 double dx = xi - sh_x[j];
                 double dy = yi - sh_y[j];
+                double lp = lpr[idx];
+                if (lp == 0.0 && dx * dx + dy * dy > 2.001) continue;
+
                 double cj = sh_c[j], sj = sh_s[j];
-
-                double co = ci * cj + si * sj;
-                double so = si * cj - ci * sj;
-                double sco = sqrt(co * co + eps2);
-                double sso = sqrt(so * so + eps2);
-                double r = 0.5 * (1.0 + sco + sso);
-
                 double u = dx * ci + dy * si;
                 double v = -dx * si + dy * ci;
                 double w = dx * cj + dy * sj;
                 double zz = -dx * sj + dy * cj;
                 double au = fabs(u), av = fabs(v), aw = fabs(w), az = fabs(zz);
                 double m = fmax(fmax(au, av), fmax(aw, az));
+                if (lp == 0.0 && m >= 1.2071067812) continue;
+
+                double co = ci * cj + si * sj;
+                double so = si * cj - ci * sj;
+                double sco = sqrt(co * co + eps2);
+                double sso = sqrt(so * so + eps2);
+                double r = 0.5 * (1.0 + sco + sso);
                 double ov_signed = r - m;
 
                 double sp = fmax(lp + rho * ov_signed, 0.0);
@@ -1041,7 +1227,7 @@ __global__ void k_stage2_phr_alm_eval_f64(
                         double sg = (zz >= 0.0) ? 1.0 : -1.0;
                         nx = -sj * sg; ny = cj * sg;
                     }
-                    double dr_da = 0.5 * co * so * (1.0 / sso - 1.0 / sco);
+                    double dr_da = 0.5 * co * so * ((sco - sso) / (sco * sso));
                     double dm_da = (is_u || is_v) ? (dy * nx - dx * ny) : 0.0;
                     gx -= nx * sp;
                     gy -= ny * sp;
@@ -1057,7 +1243,7 @@ __global__ void k_stage2_phr_alm_eval_f64(
         double tot_e, tot_gL;
         block_reduce_sum2(e_sum, gL_part, sh_red, tot_e, tot_gL);
         if (tid == 0) {
-            d_f[b] = Lv + tot_e;
+            if (d_f != nullptr) d_f[b] = Lv + tot_e;
             g_base[3 * n] = 1.0 + tot_gL;
         }
         return;
@@ -1078,20 +1264,24 @@ __global__ void k_stage2_phr_alm_eval_f64(
         for (int k = 0; k < K; ++k) {
             size_t idx = static_cast<size_t>(k) * n + i;
             int j = nbr_base[idx];
+            if (j < 0) break;
             double dx = xi - sh_x[j], dy = yi - sh_y[j];
+            double lp = (mode == 2) ? lpr[idx] : 0.0;
+            if (lp == 0.0 && dx * dx + dy * dy > 2.001) continue;
             double cj = sh_c[j], sj = sh_s[j];
-            double co = ci * cj + si * sj;
-            double so = si * cj - ci * sj;
-            double r = 0.5 * (1.0 + sqrt(co * co + eps2) + sqrt(so * so + eps2));
             double u = fabs(dx * ci + dy * si);
             double v = fabs(-dx * si + dy * ci);
             double w = fabs(dx * cj + dy * sj);
             double zz = fabs(-dx * sj + dy * cj);
             double m = fmax(fmax(u, v), fmax(w, zz));
+            if (lp == 0.0 && m >= 1.2071067812) continue;
+            double co = ci * cj + si * sj;
+            double so = si * cj - ci * sj;
+            double r = 0.5 * (1.0 + sqrt(co * co + eps2) + sqrt(so * so + eps2));
             double ov_signed = r - m;
             if (ov_signed > local_max_ov) local_max_ov = ov_signed;
             if (mode == 2) {
-                lpr[idx] = fmin(1e6, fmax(0.0, lpr[idx] + rho * ov_signed));
+                lpr[idx] = fmin(1e6, fmax(0.0, lp + rho * ov_signed));
             }
         }
     }
@@ -1138,6 +1328,199 @@ __global__ void k_stage2_phr_alm_eval_f64(
             z_base[3 * i + 0] -= cx;
             z_base[3 * i + 1] -= cy;
         }
+    }
+}
+
+// Multi-SM Split Mode-0 Evaluation for small B (e.g. squeeze_refine B=16 across 56 SMs)
+__global__ void k_stage2_phr_alm_eval_m0_split_f64(
+    const double* __restrict__ d_z,        // [B, 3*n + 1]
+    const int16_t* __restrict__ d_nbr,     // [B, K, n]
+    const double* __restrict__ d_lam_wx,   // [B, n]
+    const double* __restrict__ d_lam_wy,   // [B, n]
+    const double* __restrict__ d_lam_pair, // [B, K, n]
+    const double* __restrict__ d_rho,      // [B]
+    int B,
+    int n,
+    int K,
+    int G,
+    double* __restrict__ d_g,              // [B, 3*n + 1]
+    double* __restrict__ d_part_e,         // [B * G]
+    double* __restrict__ d_part_gL,        // [B * G]
+    const double* __restrict__ d_f0_skip = nullptr,
+    const double* __restrict__ d_dg_skip = nullptr,
+    const double* __restrict__ d_f1_skip = nullptr
+) {
+    extern __shared__ double sh_alm[];
+    double* sh_x = sh_alm;
+    double* sh_y = sh_x + n;
+    double* sh_c = sh_y + n;
+    double* sh_s = sh_c + n;
+    __shared__ double sh_red[2][16];
+
+    const int b = blockIdx.x;
+    const int sub = blockIdx.y;
+    if (b >= B || sub >= G) return;
+    if (d_f1_skip != nullptr) {
+        double f1_prev = d_f1_skip[b];
+        if (isfinite(f1_prev) && (f1_prev <= d_f0_skip[b] + 1e-4 * d_dg_skip[b])) {
+            return;
+        }
+    }
+    const int tid = threadIdx.x;
+    const int D = 3 * n + 1;
+
+    const double* z_base = d_z + static_cast<size_t>(b) * D;
+    const int16_t* nbr_base = d_nbr + static_cast<size_t>(b) * K * n;
+    const double* lwx = d_lam_wx + static_cast<size_t>(b) * n;
+    const double* lwy = d_lam_wy + static_cast<size_t>(b) * n;
+    const double* lpr = d_lam_pair + static_cast<size_t>(b) * K * n;
+
+    const double Lv = z_base[3 * n];
+    const double half_L = 0.5 * Lv;
+    const double rho = d_rho[b];
+    const double inv_rho = 1.0 / rho;
+    constexpr double eps2 = 1e-18;
+
+    for (int i = tid; i < n; i += BLOCK_THREADS) {
+        double x = z_base[3 * i + 0];
+        double y = z_base[3 * i + 1];
+        double a = z_base[3 * i + 2];
+        double sn, cs;
+        sincos(a, &sn, &cs);
+        sh_x[i] = x;
+        sh_y[i] = y;
+        sh_c[i] = cs;
+        sh_s[i] = sn;
+    }
+    __syncthreads();
+
+    double* g_base = d_g + static_cast<size_t>(b) * D;
+    double e_sum = 0.0;
+    double gL_part = 0.0;
+
+    // Warp-aligned balanced chunk [i_begin, i_end) for sub-block `sub`
+    const int chunk = (((n + G - 1) / G) + 31) & ~31;
+    const int i_begin = sub * chunk;
+    const int i_end = (i_begin + chunk < n) ? (i_begin + chunk) : n;
+
+    for (int i = i_begin + tid; i < i_end; i += BLOCK_THREADS) {
+        double xi = sh_x[i], yi = sh_y[i], ci = sh_c[i], si = sh_s[i];
+        double sc = sqrt(ci * ci + eps2);
+        double ss = sqrt(si * si + eps2);
+        double h = 0.5 * (sc + ss);
+        double dh_da = 0.5 * ci * si * ((sc - ss) / (sc * ss));
+
+        double vx = fabs(xi) + h - half_L;
+        double vy = fabs(yi) + h - half_L;
+        double lw_x = lwx[i], lw_y = lwy[i];
+        double sx = fmax(lw_x + rho * vx, 0.0);
+        double sy = fmax(lw_y + rho * vy, 0.0);
+
+        e_sum += 0.5 * inv_rho * (sx * sx - lw_x * lw_x + sy * sy - lw_y * lw_y);
+        double gx = ((xi > 0.0) ? 1.0 : ((xi < 0.0) ? -1.0 : 0.0)) * sx;
+        double gy = ((yi > 0.0) ? 1.0 : ((yi < 0.0) ? -1.0 : 0.0)) * sy;
+        double ga = (sx + sy) * dh_da;
+        gL_part -= 0.5 * (sx + sy);
+
+        for (int k = 0; k < K; ++k) {
+            size_t idx = static_cast<size_t>(k) * n + i;
+            int j = nbr_base[idx];
+            if (j < 0) break;
+            double dx = xi - sh_x[j];
+            double dy = yi - sh_y[j];
+            double lp = lpr[idx];
+            if (lp == 0.0 && dx * dx + dy * dy > 2.001) continue;
+
+            double cj = sh_c[j], sj = sh_s[j];
+            double u = dx * ci + dy * si;
+            double v = -dx * si + dy * ci;
+            double w = dx * cj + dy * sj;
+            double zz = -dx * sj + dy * cj;
+            double au = fabs(u), av = fabs(v), aw = fabs(w), az = fabs(zz);
+            double m = fmax(fmax(au, av), fmax(aw, az));
+            if (lp == 0.0 && m >= 1.2071067812) continue;
+
+            double co = ci * cj + si * sj;
+            double so = si * cj - ci * sj;
+            double sco = sqrt(co * co + eps2);
+            double sso = sqrt(so * so + eps2);
+            double r = 0.5 * (1.0 + sco + sso);
+            double ov_signed = r - m;
+
+            double sp = fmax(lp + rho * ov_signed, 0.0);
+            e_sum += 0.25 * inv_rho * (sp * sp - lp * lp);
+            if (sp > 0.0) {
+                bool is_u = (au >= m);
+                bool is_v = (!is_u) && (av >= m);
+                bool is_w = (!is_u) && (!is_v) && (aw >= m);
+                double nx, ny;
+                if (is_u) {
+                    double sg = (u >= 0.0) ? 1.0 : -1.0;
+                    nx = ci * sg; ny = si * sg;
+                } else if (is_v) {
+                    double sg = (v >= 0.0) ? 1.0 : -1.0;
+                    nx = -si * sg; ny = ci * sg;
+                } else if (is_w) {
+                    double sg = (w >= 0.0) ? 1.0 : -1.0;
+                    nx = cj * sg; ny = sj * sg;
+                } else {
+                    double sg = (zz >= 0.0) ? 1.0 : -1.0;
+                    nx = -sj * sg; ny = cj * sg;
+                }
+                double dr_da = 0.5 * co * so * ((sco - sso) / (sco * sso));
+                double dm_da = (is_u || is_v) ? (dy * nx - dx * ny) : 0.0;
+                gx -= nx * sp;
+                gy -= ny * sp;
+                ga += (dr_da - dm_da) * sp;
+            }
+        }
+
+        g_base[3 * i + 0] = gx;
+        g_base[3 * i + 1] = gy;
+        g_base[3 * i + 2] = ga;
+    }
+
+    double tot_e, tot_gL;
+    block_reduce_sum2(e_sum, gL_part, sh_red, tot_e, tot_gL);
+    if (tid == 0) {
+        d_part_e[b * G + sub] = tot_e;
+        d_part_gL[b * G + sub] = tot_gL;
+    }
+}
+
+__global__ void k_stage2_reduce_partials_f64(
+    const double* __restrict__ d_z,
+    const double* __restrict__ d_part_e,
+    const double* __restrict__ d_part_gL,
+    int B,
+    int D,
+    int G,
+    double* __restrict__ d_f,
+    double* __restrict__ d_g,
+    const double* __restrict__ d_f0_skip = nullptr,
+    const double* __restrict__ d_dg_skip = nullptr,
+    const double* __restrict__ d_f1_skip = nullptr
+) {
+    for (int b = blockIdx.x * blockDim.x + threadIdx.x; b < B; b += gridDim.x * blockDim.x) {
+        if (d_f1_skip != nullptr) {
+            double f1_prev = d_f1_skip[b];
+            if (isfinite(f1_prev) && (f1_prev <= d_f0_skip[b] + 1e-4 * d_dg_skip[b])) {
+                continue;
+            }
+        }
+        double tot_e = 0.0;
+        double tot_gL = 0.0;
+        const int base = b * G;
+        for (int s = 0; s < G; ++s) {
+            tot_e += d_part_e[base + s];
+            tot_gL += d_part_gL[base + s];
+        }
+        const size_t off = static_cast<size_t>(b) * D;
+        const int idx_L = D - 1;
+        if (d_f != nullptr) {
+            d_f[b] = d_z[off + idx_L] + tot_e;
+        }
+        d_g[off + idx_L] = 1.0 + tot_gL;
     }
 }
 
@@ -1201,7 +1584,7 @@ __global__ void k_lbfgs_direction_f64(
     double* __restrict__ d_z1,          // [B, D]
     double* __restrict__ d_z2           // [B, D]
 ) {
-    __shared__ double sh_red[2][BLOCK_THREADS];
+    __shared__ double sh_red[2][16];
     __shared__ double sh_alpha[LBFGS_HIST];
 
     const int b = blockIdx.x;
@@ -1216,11 +1599,14 @@ __global__ void k_lbfgs_direction_f64(
 
     double q_reg[MAX_D_PER_THREAD];
     double g2_local = 0.0;
-    int s = 0;
-    for (int j = tid; j < D; j += BLOCK_THREADS, ++s) {
-        double gj = g[j];
-        q_reg[s] = gj;
-        g2_local += gj * gj;
+    #pragma unroll
+    for (int s = 0; s < MAX_D_PER_THREAD; ++s) {
+        const int j = tid + s * BLOCK_THREADS;
+        if (j < D) {
+            double gj = g[j];
+            q_reg[s] = gj;
+            g2_local += gj * gj;
+        }
     }
 
     double g2_sum, dummy;
@@ -1235,17 +1621,19 @@ __global__ void k_lbfgs_direction_f64(
         const double* s_k = S + static_cast<size_t>(slot) * D;
         const double* y_k = Y + static_cast<size_t>(slot) * D;
         double dot_local = 0.0;
-        s = 0;
-        for (int j = tid; j < D; j += BLOCK_THREADS, ++s) {
-            dot_local += s_k[j] * q_reg[s];
+        #pragma unroll
+        for (int s = 0; s < MAX_D_PER_THREAD; ++s) {
+            const int j = tid + s * BLOCK_THREADS;
+            if (j < D) dot_local += s_k[j] * q_reg[s];
         }
         double dot_sum, d2;
         block_reduce_sum2(dot_local, 0.0, sh_red, dot_sum, d2);
         double a_k = R[slot] * dot_sum;
         if (tid == 0) sh_alpha[k] = a_k;
-        s = 0;
-        for (int j = tid; j < D; j += BLOCK_THREADS, ++s) {
-            q_reg[s] -= a_k * y_k[j];
+        #pragma unroll
+        for (int s = 0; s < MAX_D_PER_THREAD; ++s) {
+            const int j = tid + s * BLOCK_THREADS;
+            if (j < D) q_reg[s] -= a_k * y_k[j];
         }
     }
     __syncthreads();
@@ -1270,9 +1658,10 @@ __global__ void k_lbfgs_direction_f64(
         gamma = 0.05 / fmax(1.0, gnorm);
     }
 
-    s = 0;
-    for (int j = tid; j < D; j += BLOCK_THREADS, ++s) {
-        q_reg[s] *= gamma;
+    #pragma unroll
+    for (int s = 0; s < MAX_D_PER_THREAD; ++s) {
+        const int j = tid + s * BLOCK_THREADS;
+        if (j < D) q_reg[s] *= gamma;
     }
 
     // Loop 2: Oldest to newest
@@ -1281,26 +1670,31 @@ __global__ void k_lbfgs_direction_f64(
         const double* s_k = S + static_cast<size_t>(slot) * D;
         const double* y_k = Y + static_cast<size_t>(slot) * D;
         double dot_local = 0.0;
-        s = 0;
-        for (int j = tid; j < D; j += BLOCK_THREADS, ++s) {
-            dot_local += y_k[j] * q_reg[s];
+        #pragma unroll
+        for (int s = 0; s < MAX_D_PER_THREAD; ++s) {
+            const int j = tid + s * BLOCK_THREADS;
+            if (j < D) dot_local += y_k[j] * q_reg[s];
         }
         double dot_sum, d2;
         block_reduce_sum2(dot_local, 0.0, sh_red, dot_sum, d2);
         double b_k = R[slot] * dot_sum;
         double diff = sh_alpha[k] - b_k;
-        s = 0;
-        for (int j = tid; j < D; j += BLOCK_THREADS, ++s) {
-            q_reg[s] += diff * s_k[j];
+        #pragma unroll
+        for (int s = 0; s < MAX_D_PER_THREAD; ++s) {
+            const int j = tid + s * BLOCK_THREADS;
+            if (j < D) q_reg[s] += diff * s_k[j];
         }
     }
 
     // direction = -q_reg; check descent dg < -1e-20
     double dg_local = 0.0;
-    s = 0;
-    for (int j = tid; j < D; j += BLOCK_THREADS, ++s) {
-        q_reg[s] = -q_reg[s];
-        dg_local += q_reg[s] * g[j];
+    #pragma unroll
+    for (int s = 0; s < MAX_D_PER_THREAD; ++s) {
+        const int j = tid + s * BLOCK_THREADS;
+        if (j < D) {
+            q_reg[s] = -q_reg[s];
+            dg_local += q_reg[s] * g[j];
+        }
     }
     double dg_sum, d3;
     block_reduce_sum2(dg_local, 0.0, sh_red, dg_sum, d3);
@@ -1308,19 +1702,23 @@ __global__ void k_lbfgs_direction_f64(
     if (dg_sum >= -1e-20) {
         double inv_gn = -1.0 / fmax(1.0, gnorm);
         dg_local = 0.0;
-        s = 0;
-        for (int j = tid; j < D; j += BLOCK_THREADS, ++s) {
-            double sd = g[j] * inv_gn;
-            q_reg[s] = sd;
-            dg_local += sd * g[j];
+        #pragma unroll
+        for (int s = 0; s < MAX_D_PER_THREAD; ++s) {
+            const int j = tid + s * BLOCK_THREADS;
+            if (j < D) {
+                double sd = g[j] * inv_gn;
+                q_reg[s] = sd;
+                dg_local += sd * g[j];
+            }
         }
         block_reduce_sum2(dg_local, 0.0, sh_red, dg_sum, d3);
     }
 
     // Cap single-step coordinate displacement (j < D - 1) to 0.20
     double max_c_local = 0.0;
-    s = 0;
-    for (int j = tid; j < D; j += BLOCK_THREADS, ++s) {
+    #pragma unroll
+    for (int s = 0; s < MAX_D_PER_THREAD; ++s) {
+        const int j = tid + s * BLOCK_THREADS;
         if (j + 1 < D) {
             max_c_local = fmax(max_c_local, fabs(q_reg[s]));
         }
@@ -1333,13 +1731,16 @@ __global__ void k_lbfgs_direction_f64(
     double* z1_out = d_z1 + static_cast<size_t>(b) * D;
     double* z2_out = d_z2 + static_cast<size_t>(b) * D;
 
-    s = 0;
-    for (int j = tid; j < D; j += BLOCK_THREADS, ++s) {
-        double dj = q_reg[s] * cap;
-        double zj = z[j];
-        dir_out[j] = dj;
-        z1_out[j] = zj + dj;
-        z2_out[j] = zj + 0.25 * dj;
+    #pragma unroll
+    for (int s = 0; s < MAX_D_PER_THREAD; ++s) {
+        const int j = tid + s * BLOCK_THREADS;
+        if (j < D) {
+            double dj = q_reg[s] * cap;
+            double zj = z[j];
+            dir_out[j] = dj;
+            z1_out[j] = zj + dj;
+            z2_out[j] = zj + 0.25 * dj;
+        }
     }
     if (tid == 0) {
         d_dg[b] = dg_sum * cap;
@@ -1365,7 +1766,7 @@ __global__ void k_lbfgs_accept_f64(
     int D,
     int head
 ) {
-    __shared__ double sh_red[2][BLOCK_THREADS];
+    __shared__ double sh_red[2][16];
     const int b = blockIdx.x;
     if (b >= B) return;
     const int tid = threadIdx.x;
@@ -1516,41 +1917,6 @@ CudaGPUProfile detect_cuda_profile_native(int n, int device_id, int batch_overri
     bool use_bf16 = (props.major >= 8);
     auto [fp64_tf, fp32_tf] = estimate_cuda_tflops(props.name, props.major, props.minor);
 
-    int b1 = 2048, b2 = 128, k = std::min(28, std::max(1, n - 1));
-    int steps1 = 280, outer2 = 6, iters2 = 24;
-
-    if (vram_gb >= 36.0) {
-        if (n <= 120) { b1 = 8192; b2 = 384; k = std::min(28, std::max(1, n - 1)); }
-        else if (n <= 300) { b1 = 4096; b2 = 256; k = std::min(28, std::max(1, n - 1)); }
-        else if (n <= 600) { b1 = 3072; b2 = 192; k = 32; }
-        else { b1 = 2048; b2 = 128; k = 32; }
-        steps1 = 300; outer2 = 7; iters2 = 30;
-    } else if (vram_gb >= 20.0) {
-        if (n <= 150) { b1 = 4096; b2 = 192; k = std::min(28, std::max(1, n - 1)); }
-        else if (n <= 500) { b1 = 2048; b2 = 128; k = 32; }
-        else { b1 = 1024; b2 = 96; k = 32; }
-        steps1 = 280; outer2 = 7; iters2 = 28;
-    } else if (use_bf16 && vram_gb >= 11.0) {
-        if (n <= 150) { b1 = 3072; b2 = 96; k = std::min(28, std::max(1, n - 1)); }
-        else if (n <= 500) { b1 = 1536; b2 = 64; k = 32; }
-        else { b1 = 768; b2 = 48; k = 32; }
-        steps1 = 280; outer2 = 6; iters2 = 24;
-    } else {
-        if (n <= 150) { b1 = 2048; b2 = 128; k = std::min(28, std::max(1, n - 1)); }
-        else if (n <= 500) { b1 = 1024; b2 = 96; k = 32; }
-        else { b1 = 512; b2 = 64; k = 32; }
-        steps1 = 260; outer2 = 6; iters2 = 24;
-    }
-
-    // Live free-VRAM safety guard if sharing the GPU with another running process
-    if (free_gb > 0.0 && free_gb < 1.5) {
-        b1 = std::min(b1, 1024);
-        b2 = std::min(b2, 48);
-    }
-    if (batch_override > 0) {
-        b1 = batch_override;
-    }
-
     prof.name = props.name;
     prof.backend = "cuda";
     prof.device_id = device_id;
@@ -1562,15 +1928,9 @@ CudaGPUProfile detect_cuda_profile_native(int n, int device_id, int batch_overri
     prof.cc_major = props.major;
     prof.cc_minor = props.minor;
     prof.sm_count = props.multiProcessorCount;
-    prof.k_neighbors = std::min(MAX_K_NBR, k);
-    prof.stage1_batch = b1;
-    prof.stage2_batch = b2;
-    prof.stage1_steps = steps1;
-    prof.stage2_alm_outer = outer2;
-    prof.stage2_lbfgs_iters = iters2;
     prof.fp64_tflops = fp64_tf;
     prof.fp32_tflops = fp32_tf;
-    return prof;
+    return derive_cuda_profile_for_n(std::move(prof), n, batch_override);
 }
 
 Stage1CudaOutput relax_stage1_only_cuda(
@@ -1643,14 +2003,14 @@ Stage1CudaOutput relax_stage1_only_cuda(
     for (int t_start = 1; t_start <= steps; t_start += rebuild_every) {
         int t_end = std::min(steps, t_start + rebuild_every - 1);
         if (K > 0) {
-            k_build_verlet_neighbors<float><<<B, BLOCK_THREADS, sh_verlet>>>(d_p, 3 * n, B, n, K, d_nbr);
+            k_build_verlet_neighbors<float><<<B, BLOCK_THREADS, sh_verlet>>>(d_p, 3 * n, B, n, K, 2.55f, d_nbr);
         }
         k_stage1_sat_adam_fused_f32<<<B, BLOCK_THREADS, sh_s1>>>(
             d_p, d_m1, d_v2, d_nbr, d_Ls, d_Lt, B, n, K, t_start, t_end, steps, ramp_steps);
     }
 
     if (K > 0) {
-        k_build_verlet_neighbors<float><<<B, BLOCK_THREADS, sh_verlet>>>(d_p, 3 * n, B, n, K, d_nbr);
+        k_build_verlet_neighbors<float><<<B, BLOCK_THREADS, sh_verlet>>>(d_p, 3 * n, B, n, K, 1.50f, d_nbr);
     }
     k_stage1_final_metrics_f32<<<B, BLOCK_THREADS, sh_s1>>>(d_p, d_nbr, d_Lt, B, n, K, d_eng, d_mv, d_ext);
     FF_CUDA_CHECK(cudaDeviceSynchronize());
@@ -1690,31 +2050,22 @@ Stage1CudaOutput relax_stage1_only_cuda(
     }
     const int Kp = static_cast<int>(pick.size());
 
-    // Gather picked layouts in float64 and run exact all-pairs float64 verification on GPU
-    std::vector<float> h_p_all(static_cast<size_t>(B) * n * 3);
-    FF_CUDA_CHECK(cudaMemcpy(h_p_all.data(), d_p, h_p_all.size() * sizeof(float), cudaMemcpyDeviceToHost));
-
-    std::vector<double> h_sel(static_cast<size_t>(Kp) * n * 3);
-    for (int r = 0; r < Kp; ++r) {
-        int src_b = pick[r];
-        for (int j = 0; j < 3 * n; ++j) {
-            h_sel[static_cast<size_t>(r) * 3 * n + j] =
-                static_cast<double>(h_p_all[static_cast<size_t>(src_b) * 3 * n + j]);
-        }
-    }
-
-    double* d_sel_in  = pool.get<double>(11, h_sel.size());
-    double* d_sel_out = pool.get<double>(12, h_sel.size());
+    // Gather picked layouts directly on GPU into float64 and run exact all-pairs float64 verification
+    const size_t sel_elems = static_cast<size_t>(Kp) * n * 3;
+    int* d_pick       = pool.get<int>(15, Kp);
+    double* d_sel_in  = pool.get<double>(11, sel_elems);
+    double* d_sel_out = pool.get<double>(12, sel_elems);
     double* d_L_inf   = pool.get<double>(13, Kp);
     double* d_gap_inf = pool.get<double>(14, Kp);
 
-    FF_CUDA_CHECK(cudaMemcpy(d_sel_in, h_sel.data(), h_sel.size() * sizeof(double), cudaMemcpyHostToDevice));
+    FF_CUDA_CHECK(cudaMemcpy(d_pick, pick.data(), Kp * sizeof(int), cudaMemcpyHostToDevice));
+    k_gather_f32_to_f64<<<Kp, BLOCK_THREADS>>>(d_p, d_pick, Kp, 3 * n, d_sel_in);
     const size_t sh_f64 = static_cast<size_t>(4 * n) * sizeof(double);
     k_exact_all_pairs_inflate_f64<<<Kp, BLOCK_THREADS, sh_f64>>>(
         d_sel_in, Kp, n, 1e-12, true, d_sel_out, d_L_inf, d_gap_inf);
     FF_CUDA_CHECK(cudaDeviceSynchronize());
 
-    std::vector<double> h_out_p(h_sel.size()), h_L(Kp), h_gap(Kp);
+    std::vector<double> h_out_p(sel_elems), h_L(Kp), h_gap(Kp);
     FF_CUDA_CHECK(cudaMemcpy(h_out_p.data(), d_sel_out, h_out_p.size() * sizeof(double), cudaMemcpyDeviceToHost));
     FF_CUDA_CHECK(cudaMemcpy(h_L.data(), d_L_inf, Kp * sizeof(double), cudaMemcpyDeviceToHost));
     FF_CUDA_CHECK(cudaMemcpy(h_gap.data(), d_gap_inf, Kp * sizeof(double), cudaMemcpyDeviceToHost));
@@ -1807,6 +2158,13 @@ Stage2CudaOutput relax_stage2_only_cuda(
     double* d_f2       = pool.get<double>(43, B);
     double* d_g2       = pool.get<double>(44, static_cast<size_t>(B) * D);
 
+    const int max_g_sm = std::clamp(std::max(1, profile.sm_count) / std::max(1, B), 1, 4);
+    const int max_g_n  = std::clamp((n + 63) / 64, 1, 4);
+    const int G_m0     = std::min(max_g_sm, max_g_n);
+
+    double* d_part_e   = (G_m0 > 1) ? pool.get<double>(55, static_cast<size_t>(B) * G_m0) : nullptr;
+    double* d_part_gL  = (G_m0 > 1) ? pool.get<double>(56, static_cast<size_t>(B) * G_m0) : nullptr;
+
     FF_CUDA_CHECK(cudaMemcpy(d_p_in, h_in.data(), h_in.size() * sizeof(double), cudaMemcpyHostToDevice));
 
     auto t0 = std::chrono::steady_clock::now();
@@ -1821,8 +2179,24 @@ Stage2CudaOutput relax_stage2_only_cuda(
     const size_t sh_verlet = static_cast<size_t>(2 * n) * sizeof(float);
     const size_t sh_alm = static_cast<size_t>(4 * n) * sizeof(double);
 
+    auto launch_eval_m0 = [&](double* z_ev, double* f_ev, double* g_ev,
+                              const double* f0_sk = nullptr, const double* dg_sk = nullptr,
+                              const double* f1_sk = nullptr) {
+        if (G_m0 <= 1) {
+            k_stage2_phr_alm_eval_f64<<<B, BLOCK_THREADS, sh_alm>>>(
+                z_ev, d_nbr, d_lwx, d_lwy, d_lpr, d_rho, B, n, K, 0,
+                f_ev, g_ev, nullptr, nullptr, nullptr, nullptr, f0_sk, dg_sk, f1_sk);
+        } else {
+            k_stage2_phr_alm_eval_m0_split_f64<<<dim3(B, G_m0), BLOCK_THREADS, sh_alm>>>(
+                z_ev, d_nbr, d_lwx, d_lwy, d_lpr, d_rho, B, n, K, G_m0,
+                g_ev, d_part_e, d_part_gL, f0_sk, dg_sk, f1_sk);
+            k_stage2_reduce_partials_f64<<<(B + BLOCK_THREADS - 1) / BLOCK_THREADS, BLOCK_THREADS>>>(
+                z_ev, d_part_e, d_part_gL, B, D, G_m0, f_ev, g_ev, f0_sk, dg_sk, f1_sk);
+        }
+    };
+
     if (K > 0) {
-        k_build_verlet_neighbors<double><<<B, BLOCK_THREADS, sh_verlet>>>(d_z, D, B, n, K, d_nbr);
+        k_build_verlet_neighbors<double><<<B, BLOCK_THREADS, sh_verlet>>>(d_z, D, B, n, K, 2.40f, d_nbr);
     }
 
     // Mode 1: Record initial Verlet-inflated quality BEFORE step 1 & check if Adam warmup is needed
@@ -1841,9 +2215,7 @@ Stage2CudaOutput relax_stage2_only_cuda(
             FF_CUDA_CHECK(cudaMemsetAsync(d_z1, 0, static_cast<size_t>(B) * D * sizeof(double)));
             FF_CUDA_CHECK(cudaMemsetAsync(d_z2, 0, static_cast<size_t>(B) * D * sizeof(double)));
             for (int t = 1; t <= adam_steps; ++t) {
-                k_stage2_phr_alm_eval_f64<<<B, BLOCK_THREADS, sh_alm>>>(
-                    d_z, d_nbr, d_lwx, d_lwy, d_lpr, d_rho, B, n, K, 0,
-                    d_f, d_g, nullptr, nullptr, nullptr, nullptr);
+                launch_eval_m0(d_z, d_f, d_g);
                 k_stage2_adam_step_f64<<<B, BLOCK_THREADS>>>(d_z, d_g, d_z1, d_z2, d_lay_adm, B, n, t, adam_steps);
             }
         } else {
@@ -1851,20 +2223,15 @@ Stage2CudaOutput relax_stage2_only_cuda(
             FF_CUDA_CHECK(cudaMemsetAsync(d_Y, 0, static_cast<size_t>(B) * LBFGS_HIST * D * sizeof(double)));
             FF_CUDA_CHECK(cudaMemsetAsync(d_R, 0, static_cast<size_t>(B) * LBFGS_HIST * sizeof(double)));
 
-            k_stage2_phr_alm_eval_f64<<<B, BLOCK_THREADS, sh_alm>>>(
-                d_z, d_nbr, d_lwx, d_lwy, d_lpr, d_rho, B, n, K, 0,
-                d_f, d_g, nullptr, nullptr, nullptr, nullptr);
+            launch_eval_m0(d_z, d_f, d_g);
 
             int head = 0;
             for (int it = 0; it < inner_iters; ++it) {
                 k_lbfgs_direction_f64<<<B, BLOCK_THREADS>>>(
                     d_z, d_g, d_S, d_Y, d_R, B, D, it, head, d_dir, d_dg, d_z1, d_z2);
-                k_stage2_phr_alm_eval_f64<<<B, BLOCK_THREADS, sh_alm>>>(
-                    d_z1, d_nbr, d_lwx, d_lwy, d_lpr, d_rho, B, n, K, 0,
-                    d_f1, d_g1, nullptr, nullptr, nullptr, nullptr);
-                k_stage2_phr_alm_eval_f64<<<B, BLOCK_THREADS, sh_alm>>>(
-                    d_z2, d_nbr, d_lwx, d_lwy, d_lpr, d_rho, B, n, K, 0,
-                    d_f2, d_g2, nullptr, nullptr, nullptr, nullptr);
+                launch_eval_m0(d_z1, d_f1, d_g1);
+                // Skip z2 evaluation for blocks whose unit step z1 already satisfied Armijo!
+                launch_eval_m0(d_z2, d_f2, d_g2, d_f, d_dg, d_f1);
                 k_lbfgs_accept_f64<<<B, BLOCK_THREADS>>>(
                     d_z, d_f, d_g, d_dg, d_z1, d_f1, d_g1, d_z2, d_f2, d_g2,
                     d_S, d_Y, d_R, B, D, head);
@@ -1879,7 +2246,7 @@ Stage2CudaOutput relax_stage2_only_cuda(
 
         if (outer + 1 < outer_iters) {
             if (K > 0) {
-                k_build_verlet_neighbors<double><<<B, BLOCK_THREADS, sh_verlet>>>(d_z, D, B, n, K, d_new_nbr);
+                k_build_verlet_neighbors<double><<<B, BLOCK_THREADS, sh_verlet>>>(d_z, D, B, n, K, 2.40f, d_new_nbr);
                 k_carry_pair_multipliers_f64<<<B, BLOCK_THREADS>>>(d_nbr, d_lpr, d_new_nbr, B, n, K, d_new_lpr);
                 std::swap(d_nbr, d_new_nbr);
                 std::swap(d_lpr, d_new_lpr);

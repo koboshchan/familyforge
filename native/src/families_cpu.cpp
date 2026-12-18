@@ -384,17 +384,43 @@ std::pair<std::vector<Layout>, std::vector<std::string>> gen_literature_lattice_
         std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.sc > b.sc; });
         Layout lay;
         lay.reserve(n);
+        constexpr int G_DIM = 96;
+        constexpr double G_INV = 1.0 / 0.56;
+        const double g_ox = -0.6 * L_ref - 2.0;
+        const double g_oy = -0.6 * L_ref - 2.0;
+        std::array<int32_t, G_DIM * G_DIM> g_head;
+        g_head.fill(-1);
+        std::vector<int32_t> g_next;
+        g_next.reserve(n);
         for (const auto& c : cands) {
             if (static_cast<int>(lay.size()) >= n) break;
-            // Avoid direct center superposition (< 0.55)
+            // Avoid direct center superposition (< sqrt(0.30) ~ 0.548) in O(1) via 2D grid
+            int cx = std::clamp(static_cast<int>((c.p.x - g_ox) * G_INV), 0, G_DIM - 1);
+            int cy = std::clamp(static_cast<int>((c.p.y - g_oy) * G_INV), 0, G_DIM - 1);
             bool clash = false;
-            for (const auto& e : lay) {
-                if ((c.p.x - e.x) * (c.p.x - e.x) + (c.p.y - e.y) * (c.p.y - e.y) < 0.30) {
-                    clash = true;
-                    break;
+            for (int dy = -1; dy <= 1 && !clash; ++dy) {
+                int ny = cy + dy;
+                if (ny < 0 || ny >= G_DIM) continue;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    int nx = cx + dx;
+                    if (nx < 0 || nx >= G_DIM) continue;
+                    for (int j = g_head[ny * G_DIM + nx]; j >= 0; j = g_next[j]) {
+                        const auto& e = lay[j];
+                        if ((c.p.x - e.x) * (c.p.x - e.x) + (c.p.y - e.y) * (c.p.y - e.y) < 0.30) {
+                            clash = true;
+                            break;
+                        }
+                    }
+                    if (clash) break;
                 }
             }
-            if (!clash) lay.push_back(c.p);
+            if (!clash) {
+                int idx = static_cast<int>(lay.size());
+                lay.push_back(c.p);
+                int cell = cy * G_DIM + cx;
+                g_next.push_back(g_head[cell]);
+                g_head[cell] = idx;
+            }
         }
         while (static_cast<int>(lay.size()) < n) {
             lay.push_back({(u01(rng) - 0.5) * (L_ref - 1.0), (u01(rng) - 0.5) * (L_ref - 1.0), th1});

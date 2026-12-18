@@ -210,12 +210,15 @@ inline bool write_layouts(HANDLE h, const std::vector<Layout>& vec) {
     uint32_t n = count > 0 ? static_cast<uint32_t>(vec[0].size()) : 0;
     if (!write_exact(h, &count, sizeof(count)) || !write_exact(h, &n, sizeof(n))) return false;
     if (count == 0 || n == 0) return true;
-    std::vector<double> flat(static_cast<size_t>(count) * n * 3);
+    thread_local std::vector<double> flat;
+    flat.resize(static_cast<size_t>(count) * n * 3);
     for (uint32_t b = 0; b < count; ++b) {
+        const auto& lay = vec[b];
+        double* dst = flat.data() + static_cast<size_t>(b) * n * 3;
         for (uint32_t i = 0; i < n; ++i) {
-            flat[(static_cast<size_t>(b) * n + i) * 3 + 0] = vec[b][i].x;
-            flat[(static_cast<size_t>(b) * n + i) * 3 + 1] = vec[b][i].y;
-            flat[(static_cast<size_t>(b) * n + i) * 3 + 2] = vec[b][i].a;
+            dst[i * 3 + 0] = lay[i].x;
+            dst[i * 3 + 1] = lay[i].y;
+            dst[i * 3 + 2] = lay[i].a;
         }
     }
     return write_exact(h, flat.data(), flat.size() * sizeof(double));
@@ -227,15 +230,54 @@ inline bool read_layouts(HANDLE h, std::vector<Layout>& vec) {
     if (count > 16384 || n > 2048) return false;
     vec.assign(count, Layout(n));
     if (count == 0 || n == 0) return true;
-    std::vector<double> flat(static_cast<size_t>(count) * n * 3);
+    thread_local std::vector<double> flat;
+    flat.resize(static_cast<size_t>(count) * n * 3);
     if (!read_exact(h, flat.data(), flat.size() * sizeof(double))) return false;
     for (uint32_t b = 0; b < count; ++b) {
+        auto& lay = vec[b];
+        const double* src = flat.data() + static_cast<size_t>(b) * n * 3;
         for (uint32_t i = 0; i < n; ++i) {
-            vec[b][i] = {
-                flat[(static_cast<size_t>(b) * n + i) * 3 + 0],
-                flat[(static_cast<size_t>(b) * n + i) * 3 + 1],
-                flat[(static_cast<size_t>(b) * n + i) * 3 + 2]
-            };
+            lay[i] = {src[i * 3 + 0], src[i * 3 + 1], src[i * 3 + 2]};
+        }
+    }
+    return true;
+}
+
+inline bool write_layouts_f32(HANDLE h, const std::vector<Layout>& vec) {
+    uint32_t count = static_cast<uint32_t>(vec.size());
+    uint32_t n = count > 0 ? static_cast<uint32_t>(vec[0].size()) : 0;
+    if (!write_exact(h, &count, sizeof(count)) || !write_exact(h, &n, sizeof(n))) return false;
+    if (count == 0 || n == 0) return true;
+    thread_local std::vector<float> flat;
+    flat.resize(static_cast<size_t>(count) * n * 3);
+    for (uint32_t b = 0; b < count; ++b) {
+        const auto& lay = vec[b];
+        float* dst = flat.data() + static_cast<size_t>(b) * n * 3;
+        for (uint32_t i = 0; i < n; ++i) {
+            dst[i * 3 + 0] = static_cast<float>(lay[i].x);
+            dst[i * 3 + 1] = static_cast<float>(lay[i].y);
+            dst[i * 3 + 2] = static_cast<float>(lay[i].a);
+        }
+    }
+    return write_exact(h, flat.data(), flat.size() * sizeof(float));
+}
+
+inline bool read_layouts_f32(HANDLE h, std::vector<Layout>& vec) {
+    uint32_t count = 0, n = 0;
+    if (!read_exact(h, &count, sizeof(count)) || !read_exact(h, &n, sizeof(n))) return false;
+    if (count > 16384 || n > 2048) return false;
+    vec.assign(count, Layout(n));
+    if (count == 0 || n == 0) return true;
+    thread_local std::vector<float> flat;
+    flat.resize(static_cast<size_t>(count) * n * 3);
+    if (!read_exact(h, flat.data(), flat.size() * sizeof(float))) return false;
+    for (uint32_t b = 0; b < count; ++b) {
+        auto& lay = vec[b];
+        const float* src = flat.data() + static_cast<size_t>(b) * n * 3;
+        for (uint32_t i = 0; i < n; ++i) {
+            lay[i] = {static_cast<double>(src[i * 3 + 0]),
+                      static_cast<double>(src[i * 3 + 1]),
+                      static_cast<double>(src[i * 3 + 2])};
         }
     }
     return true;
@@ -286,7 +328,7 @@ inline int run_cuda_helper_stdio() {
                     !read_exact(hIn, &target_B, sizeof(target_B)) ||
                     !read_exact(hIn, &top_k, sizeof(top_k)) ||
                     !read_exact(hIn, &seed, sizeof(seed)) ||
-                    !read_layouts(hIn, pack)) {
+                    !read_layouts_f32(hIn, pack)) {
                     break;
                 }
                 auto res = relax_stage1_only_cuda(pack, L_ref, prof, target_B, top_k, seed);
@@ -415,7 +457,7 @@ public:
             !write_exact(to_child_, &tb, sizeof(tb)) ||
             !write_exact(to_child_, &tk, sizeof(tk)) ||
             !write_exact(to_child_, &fanout_seed, sizeof(fanout_seed)) ||
-            !write_layouts(to_child_, seed_pack)) {
+            !write_layouts_f32(to_child_, seed_pack)) {
             fail_pipe_locked("write RelaxStage1");
         }
         check_ok_locked("RelaxStage1");

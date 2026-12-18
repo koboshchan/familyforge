@@ -147,19 +147,33 @@ Layout apply_d4_centered(const Layout& p, int sym) {
     return center_box(apply_d4_raw(p, sym)).first;
 }
 
+namespace {
+struct GeomScratch {
+    std::vector<double> c, s, cb, sb;
+    SpatialGrid2D grid;
+};
+GeomScratch& geom_scratch() {
+    thread_local GeomScratch gs;
+    return gs;
+}
+}  // namespace
+
 double sat_max_overlap(const Layout& p) {
     const int n = static_cast<int>(p.size());
     if (n < 2) return -1.0;
-    std::vector<double> c(n), s(n);
+    auto& gs = geom_scratch();
+    gs.c.resize(n);
+    gs.s.resize(n);
+    double* __restrict cp = gs.c.data();
+    double* __restrict sp = gs.s.data();
     for (int i = 0; i < n; ++i) {
-        c[i] = std::cos(p[i].a);
-        s[i] = std::sin(p[i].a);
+        cp[i] = std::cos(p[i].a);
+        sp[i] = std::sin(p[i].a);
     }
-    SpatialGrid2D grid;
-    grid.build(p, 1.45);
+    gs.grid.build(p, 1.45);
     double max_ov = -1.0;
-    grid.for_each_close_pair(p, 1.415, [&](int i, int j) {
-        double ov = pair_sat_penetration(p[i], c[i], s[i], p[j], c[j], s[j]);
+    gs.grid.for_each_close_pair(p, 1.415, [&](int i, int j) {
+        double ov = pair_sat_penetration(p[i], cp[i], sp[i], p[j], cp[j], sp[j]);
         if (ov > max_ov) max_ov = ov;
     });
     return max_ov;
@@ -169,15 +183,18 @@ StressStats pair_stress_stats(const Layout& p) {
     StressStats st;
     const int n = static_cast<int>(p.size());
     if (n < 2) return st;
-    std::vector<double> c(n), s(n);
+    auto& gs = geom_scratch();
+    gs.c.resize(n);
+    gs.s.resize(n);
+    double* __restrict cp = gs.c.data();
+    double* __restrict sp = gs.s.data();
     for (int i = 0; i < n; ++i) {
-        c[i] = std::cos(p[i].a);
-        s[i] = std::sin(p[i].a);
+        cp[i] = std::cos(p[i].a);
+        sp[i] = std::sin(p[i].a);
     }
-    SpatialGrid2D grid;
-    grid.build(p, 1.45);
-    grid.for_each_close_pair(p, 1.4142136, [&](int i, int j) {
-        double ov = pair_sat_penetration(p[i], c[i], s[i], p[j], c[j], s[j]);
+    gs.grid.build(p, 1.45);
+    gs.grid.for_each_close_pair(p, 1.4142136, [&](int i, int j) {
+        double ov = pair_sat_penetration(p[i], cp[i], sp[i], p[j], cp[j], sp[j]);
         if (ov > 0.0) {
             if (ov > st.max_ov) st.max_ov = ov;
             st.sum_ov += ov;
@@ -192,15 +209,16 @@ std::vector<ConflictEdge> sat_bipartite_conflicts(const Layout& a, const Layout&
     if (a.empty() || b.empty()) return out;
     const int na = static_cast<int>(a.size());
     const int nb = static_cast<int>(b.size());
-    std::vector<double> ca(na), sa(na), cb(nb), sb(nb);
-    for (int i = 0; i < na; ++i) { ca[i] = std::cos(a[i].a); sa[i] = std::sin(a[i].a); }
-    for (int j = 0; j < nb; ++j) { cb[j] = std::cos(b[j].a); sb[j] = std::sin(b[j].a); }
+    auto& gs = geom_scratch();
+    gs.c.resize(na); gs.s.resize(na);
+    gs.cb.resize(nb); gs.sb.resize(nb);
+    for (int i = 0; i < na; ++i) { gs.c[i] = std::cos(a[i].a); gs.s[i] = std::sin(a[i].a); }
+    for (int j = 0; j < nb; ++j) { gs.cb[j] = std::cos(b[j].a); gs.sb[j] = std::sin(b[j].a); }
 
-    SpatialGrid2D grid_b;
-    grid_b.build(b, 1.45);
+    gs.grid.build(b, 1.45);
     for (int i = 0; i < na; ++i) {
-        grid_b.query_point(a[i].x, a[i].y, b, 1.4142136, [&](int j) {
-            double ov = pair_sat_penetration(a[i], ca[i], sa[i], b[j], cb[j], sb[j]);
+        gs.grid.query_point(a[i].x, a[i].y, b, 1.4142136, [&](int j) {
+            double ov = pair_sat_penetration(a[i], gs.c[i], gs.s[i], b[j], gs.cb[j], gs.sb[j]);
             if (ov > tol) {
                 out.push_back({i, j, ov});
             }

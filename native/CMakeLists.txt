@@ -53,6 +53,8 @@ function(ff_add_curl)
 endfunction()
 ff_add_curl()
 
+option(FF_NATIVE_CPU_ARCH "Enable host CPU SIMD/FMA instruction set tuning" ON)
+
 if(MSVC)
     add_compile_definitions(NOMINMAX _CRT_SECURE_NO_WARNINGS)
     add_compile_options(
@@ -60,8 +62,50 @@ if(MSVC)
         $<$<COMPILE_LANGUAGE:CXX>:/W3>
         $<$<COMPILE_LANGUAGE:CXX>:/EHsc>
         $<$<COMPILE_LANGUAGE:CXX>:/O2>
+        $<$<COMPILE_LANGUAGE:CXX>:/Oi>
         $<$<COMPILE_LANGUAGE:CUDA>:-O3>
     )
+    if(FF_NATIVE_CPU_ARCH AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X86")
+        include(CheckCXXSourceRuns)
+        check_cxx_source_runs("
+            #include <intrin.h>
+            int main() {
+                int i0[4] = {}, i1[4] = {}, i7[4] = {};
+                __cpuid(i0, 0);
+                if (i0[0] < 7) return 1;
+                __cpuid(i1, 1);
+                if (!(i1[2] & (1 << 27))) return 1; // OSXSAVE
+                unsigned long long xcr0 = _xgetbv(0);
+                if ((xcr0 & 0xE6ULL) != 0xE6ULL) return 1; // XMM+YMM+ZMM state
+                __cpuidex(i7, 7, 0);
+                // AVX512F (16), AVX512DQ (17), AVX512BW (30), AVX512VL (31)
+                const int need = (1 << 16) | (1 << 17) | (1 << 30) | (1 << 31);
+                return ((i7[1] & need) == need) ? 0 : 1;
+            }
+        " FF_HOST_HAS_AVX512)
+        if(FF_HOST_HAS_AVX512)
+            message(STATUS "FamilyForge Native: Enabling MSVC /arch:AVX512 for host CPU")
+            add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/arch:AVX512>)
+        else()
+            check_cxx_source_runs("
+                #include <intrin.h>
+                int main() {
+                    int i0[4] = {}, i1[4] = {}, i7[4] = {};
+                    __cpuid(i0, 0);
+                    if (i0[0] < 7) return 1;
+                    __cpuid(i1, 1);
+                    if (!(i1[2] & (1 << 27)) || !(i1[2] & (1 << 12))) return 1; // OSXSAVE + FMA
+                    if ((_xgetbv(0) & 0x6ULL) != 0x6ULL) return 1;
+                    __cpuidex(i7, 7, 0);
+                    return (i7[1] & (1 << 5)) ? 0 : 1; // AVX2
+                }
+            " FF_HOST_HAS_AVX2)
+            if(FF_HOST_HAS_AVX2)
+                message(STATUS "FamilyForge Native: Enabling MSVC /arch:AVX2 for host CPU")
+                add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/arch:AVX2>)
+            endif()
+        endif()
+    endif()
 else()
     add_compile_options(
         $<$<COMPILE_LANGUAGE:CXX>:-Wall>
@@ -69,6 +113,18 @@ else()
         $<$<COMPILE_LANGUAGE:CXX>:-O3>
         $<$<COMPILE_LANGUAGE:CUDA>:-O3>
     )
+    if(FF_NATIVE_CPU_ARCH)
+        include(CheckCXXCompilerFlag)
+        check_cxx_compiler_flag("-march=native" FF_HAS_MARCH_NATIVE)
+        if(FF_HAS_MARCH_NATIVE)
+            add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-march=native>)
+        else()
+            check_cxx_compiler_flag("-mcpu=native" FF_HAS_MCPU_NATIVE)
+            if(FF_HAS_MCPU_NATIVE)
+                add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-mcpu=native>)
+            endif()
+        endif()
+    endif()
 endif()
 
 option(FF_ENABLE_CUDA "Build pure CUDA C++ GPU Stage 1 & Stage 2 relaxer" ON)

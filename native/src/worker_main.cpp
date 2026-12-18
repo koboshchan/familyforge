@@ -456,6 +456,8 @@ private:
         std::vector<Layout> refine_inputs;
         std::vector<JsonValue> refine_items;
         std::vector<Layout> seed_pack;
+        std::vector<std::string> seed_genomes;
+        int parent_count = 0;
         std::vector<Layout> parents;
     };
 
@@ -595,6 +597,23 @@ private:
                     out.seed_pack = decode_f32_pack(raw.data(), raw.size(), n);
                 } else {
                     out.parents = gather_parents(n, resp);
+                    out.parent_count = static_cast<int>(out.parents.size());
+                    std::string fam = job["family"].as_string();
+                    if (fam.empty()) fam = "mixed_all";
+                    std::string gen_fam = (fam == "cross_elite_graft") ? "motif_param_evolve" : fam;
+                    uint64_t seed = static_cast<uint64_t>(std::max<int64_t>(1, job["seed"].as_int(1)));
+                    double L_main = get_main_L(n, job);
+                    double L_ref = client_.mirror().get_best_L(n, L_main);
+                    CudaGPUProfile prof_est = derive_cuda_profile_for_n(plan_.gpu_profile, n, args_.batch_size);
+                    int job_B = static_cast<int>(job["batch_size"].as_int(0));
+                    int B = (args_.batch_size > 0) ? args_.batch_size : ((job_B > 0) ? job_B : prof_est.stage1_batch);
+                    int K_init = std::min(B, 64);
+                    auto [gen_p, gen_g] = generate_family_batch_cpu(
+                        gen_fam, n, L_ref, K_init, seed, out.parents,
+                        bank_.layouts.empty() ? nullptr : &bank_);
+                    out.seed_pack = std::move(gen_p);
+                    out.seed_genomes = std::move(gen_g);
+                    out.parents.clear();
                 }
             }
         } catch (...) {
@@ -712,13 +731,7 @@ private:
                 bool hb_dead = false;
 
                 try {
-#ifdef _WIN32
-                    CudaGPUProfile prof = use_out_of_process_cuda(args_.ui_mode)
-                        ? cuda_ipc::global_cuda_helper().detect_profile(n, plan_.gpu_profile.device_id, args_.batch_size)
-                        : detect_cuda_profile_native(n, plan_.gpu_profile.device_id, args_.batch_size);
-#else
-                    CudaGPUProfile prof = detect_cuda_profile_native(n, plan_.gpu_profile.device_id, args_.batch_size);
-#endif
+                    CudaGPUProfile prof = derive_cuda_profile_for_n(plan_.gpu_profile, n, args_.batch_size);
                     V3LeaseHeartbeater hb(
                         &client_, lease_id, n,
                         std::min(60.0, std::max(20.0, args_.lease_ttl_sec / 4.0)),
@@ -761,7 +774,7 @@ private:
                         int B = (args_.batch_size > 0) ? args_.batch_size : ((job_B > 0) ? job_B : prof.stage1_batch);
                         std::vector<Layout> pack;
                         std::vector<std::string> pack_genomes;
-                        if (!fetched->seed_pack.empty()) {
+                        if (!fetched->seed_pack.empty() && fetched->seed_genomes.empty()) {
                             pack = std::move(fetched->seed_pack);
                             std::string sbh = job["seed_blob_hash"].as_string();
                             src_note = "seed_pack=" + sbh.substr(0, std::min<size_t>(10, sbh.size())) +
@@ -769,6 +782,11 @@ private:
                             for (size_t i = 0; i < pack.size(); ++i) {
                                 pack_genomes.push_back("pack;" + fam + ";i=" + std::to_string(i));
                             }
+                        } else if (!fetched->seed_pack.empty()) {
+                            pack = std::move(fetched->seed_pack);
+                            pack_genomes = std::move(fetched->seed_genomes);
+                            src_note = "parents=" + std::to_string(fetched->parent_count) +
+                                       "(bg_pack=" + std::to_string(pack.size()) + "->" + std::to_string(B) + ")";
                         } else {
                             std::string gen_fam = (fam == "cross_elite_graft") ? "motif_param_evolve" : fam;
                             int K_init = std::min(B, 64);
@@ -901,15 +919,25 @@ private:
                     pending_upload.get();
                 }
 #ifdef _WIN32
-                // Keep a brief WDDM breathing gap between continuous WebSocket-prefetched GPU bursts
-                // (~82-86% GPU utilization) so desktop compositor / high-boost WDDM cards remain stable.
+                // Adaptive residual WDDM breathing gap after the CUDA burst (`done`):
+                // short bursts (<=60ms) already yield 3-5ms during IPC + post-processing, avoiding
+                // 15.6ms Windows timer-quantum sleeps while honoring explicit FAMILYFORGE_GPU_PACE_MS.
                 {
-                    static const int pace_ms = []() {
-                        std::string env_p = get_env_str("FAMILYFORGE_GPU_PACE_MS", "22");
-                        try { return std::clamp(std::stoi(env_p), 0, 500); } catch (...) { return 22; }
+                    static const int env_pace = []() {
+                        std::string env_p = get_env_str("FAMILYFORGE_GPU_PACE_MS", "-1");
+                        try { return std::clamp(std::stoi(env_p), -1, 500); }
+                        catch (...) { return -1; }
                     }();
-                    if (pace_ms > 0) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(pace_ms));
+                    const double burst_ms = (done > launch) ? ((done - launch) * 1000.0) : 0.0;
+                    const double pace_ms = (env_pace >= 0)
+                        ? static_cast<double>(env_pace)
+                        : ((burst_ms > 60.0) ? std::min(12.0, burst_ms * 0.08) : 2.5);
+                    if (pace_ms > 0.0 && done > 0.0) {
+                        double elapsed_gap_ms = (tick() - done) * 1000.0;
+                        if (elapsed_gap_ms < pace_ms) {
+                            std::this_thread::sleep_for(
+                                std::chrono::duration<double, std::milli>(pace_ms - elapsed_gap_ms));
+                        }
                     }
                 }
 #endif
