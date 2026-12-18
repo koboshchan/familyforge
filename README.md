@@ -110,8 +110,8 @@ export FAMILYFORGE_TOKEN="<your-shared-token>"
 ./native/build/familyforge_v3_native --role gpu --checkpoint-dir ./forge_ckpt
 ./native/build/familyforge_v3_native --role cpu --cpu-workers 16 --checkpoint-dir ./forge_ckpt
 
-# Native Windows GUI (DPAPI-encrypted token login, live score/stats/recent targets, Start/Stop)
-# Accepts all CLI worker flags (CLI args override saved settings; --autostart starts running immediately)
+# Native Windows GUI (DPAPI-encrypted token login, live score/stats/recent targets, live CPU threads slider, Start/Stop)
+# Accepts all CLI worker flags (CLI args override saved settings; --cpu-workers sets initial slider position; --autostart starts running immediately)
 .\native\build\familyforge_v3_gui.exe --role hybrid --cpu-workers 16 --autostart
 # or from console build:
 .\native\build\familyforge_v3_native.exe --ui --role hybrid --autostart

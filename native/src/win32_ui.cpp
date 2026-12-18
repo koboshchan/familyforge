@@ -61,12 +61,16 @@ WorkerTelemetry::WorkerTelemetry()
 
 void WorkerTelemetry::configure_hardware(
     int cpu_threads,
+    int max_cpu_threads,
     const std::string& role_label,
     bool has_gpu,
     int gpu_device_id,
     double initial_main_score) {
     std::lock_guard<std::mutex> lk(mu_);
-    cpu_threads_ = cpu_threads;
+    max_cpu_threads_ = std::max(1, max_cpu_threads);
+    int clamped = std::clamp(cpu_threads > 0 ? cpu_threads : 1, 1, max_cpu_threads_);
+    cpu_threads_ = clamped;
+    target_cpu_threads_.store(clamped);
     role_label_ = role_label;
     has_gpu_ = has_gpu;
     gpu_device_id_ = gpu_device_id;
@@ -74,6 +78,30 @@ void WorkerTelemetry::configure_hardware(
         main_score_ = initial_main_score;
         current_score_ = initial_main_score;
     }
+}
+
+void WorkerTelemetry::set_target_cpu_threads(int threads) {
+    int max_t = 1;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        max_t = std::max(1, max_cpu_threads_);
+        int clamped = std::clamp(threads, 1, max_t);
+        cpu_threads_ = clamped;
+        target_cpu_threads_.store(clamped);
+    }
+    pause_cv_.notify_all();
+}
+
+bool WorkerTelemetry::wait_until_cpu_slot_active(int slot_id, const std::atomic<bool>& stop_flag) {
+    if (!paused_.load() && slot_id < target_cpu_threads_.load()) {
+        return !stop_flag.load() && !quit_requested_.load() && !logout_requested_.load();
+    }
+    std::unique_lock<std::mutex> lk(pause_mu_);
+    pause_cv_.wait(lk, [&]() {
+        return (!paused_.load() && slot_id < target_cpu_threads_.load()) ||
+               stop_flag.load() || quit_requested_.load() || logout_requested_.load();
+    });
+    return !stop_flag.load() && !quit_requested_.load() && !logout_requested_.load();
 }
 
 void WorkerTelemetry::set_paused(bool p) {
@@ -356,7 +384,8 @@ TelemetrySnapshot WorkerTelemetry::snapshot() const {
     out.active_main_L = active_main_L_;
     out.throughput_per_sec = rate;
     out.jobs_done = jobs_done_;
-    out.cpu_threads = cpu_threads_;
+    out.cpu_threads = target_cpu_threads_.load();
+    out.max_cpu_threads = max_cpu_threads_;
     out.role_label = role_label_;
     out.has_gpu = has_gpu_;
     out.gpu_device_id = gpu_device_id_;
@@ -818,6 +847,7 @@ bool run_token_login_window(HINSTANCE hInst, const UiFonts& F, const Win32UiAppH
 // =============================================================================
 constexpr int IDC_BTN_TOGGLE = 2001;
 constexpr int IDC_BTN_LOGOUT = 2002;
+constexpr int IDC_SLIDER_CPU = 2003;
 constexpr UINT_PTR IDT_UI_REFRESH = 1;
 
 struct MainWindowCtx {
@@ -841,6 +871,8 @@ struct MainWindowCtx {
     HWND hGpuUsage = nullptr;
     HWND hJobsDone = nullptr;
     HWND hCpuRole = nullptr;
+    HWND hCpuSlider = nullptr;
+    HWND hCpuSliderVal = nullptr;
 
     HWND hListView = nullptr;
     HWND hStatusText = nullptr;
@@ -850,7 +882,7 @@ struct MainWindowCtx {
     // Cached strings to guarantee zero-flicker SetWindowTextW updates
     std::wstring cScoreVal, cMainRef, cProgText;
     std::wstring cActiveTarget, cWorkerBestL, cMainBestL, cGapText;
-    std::wstring cThroughput, cGpuUsage, cJobsDone, cCpuRole;
+    std::wstring cThroughput, cGpuUsage, cJobsDone, cCpuRole, cCpuSliderVal;
     std::wstring cStatusText, cBtnToggle;
     int cProgPermille = -1;
     std::vector<std::vector<std::wstring>> cRows;
@@ -979,8 +1011,14 @@ void refresh_main_window(MainWindowCtx& ctx) {
     set_text_if_changed(ctx.hJobsDone, ctx.cJobsDone, jobs_str);
 
     std::wstring wrole = utf8_to_wide(snap.role_label);
-    swprintf_s(buf, L"%d threads (%s)", snap.cpu_threads, wrole.c_str());
-    set_text_if_changed(ctx.hCpuRole, ctx.cCpuRole, buf);
+    set_text_if_changed(ctx.hCpuRole, ctx.cCpuRole, wrole);
+
+    if (ctx.hooks && !ctx.hooks->cpu_slider_enabled) {
+        set_text_if_changed(ctx.hCpuSliderVal, ctx.cCpuSliderVal, L"0 (GPU-only)");
+    } else {
+        swprintf_s(buf, L"%d / %d", snap.cpu_threads, snap.max_cpu_threads);
+        set_text_if_changed(ctx.hCpuSliderVal, ctx.cCpuSliderVal, buf);
+    }
 
     // 4. Recent Targets ListView (Layout 3 table underneath stacked groups)
     std::vector<std::vector<std::wstring>> nextRows;
@@ -1093,6 +1131,22 @@ LRESULT CALLBACK MainWorkerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
         }
+        case WM_HSCROLL: {
+            if (ctx && ctx->telemetry && ctx->hCpuSlider &&
+                reinterpret_cast<HWND>(lp) == ctx->hCpuSlider) {
+                int pos = static_cast<int>(SendMessageW(ctx->hCpuSlider, TBM_GETPOS, 0, 0));
+                int max_t = std::max(1, ctx->telemetry->max_cpu_threads());
+                pos = std::clamp(pos, 1, max_t);
+                ctx->telemetry->set_target_cpu_threads(pos);
+                refresh_main_window(*ctx);
+                WORD code = LOWORD(wp);
+                if (code != TB_THUMBTRACK && ctx->hooks && ctx->hooks->on_cpu_threads_changed) {
+                    ctx->hooks->on_cpu_threads_changed(pos);
+                }
+                return 0;
+            }
+            break;
+        }
         case WM_COMMAND: {
             if (!ctx || !ctx->telemetry) break;
             if (LOWORD(wp) == IDC_BTN_TOGGLE && HIWORD(wp) == BN_CLICKED) {
@@ -1140,6 +1194,7 @@ bool run_main_worker_window(
     auto telemetry = std::make_shared<WorkerTelemetry>();
     telemetry->configure_hardware(
         hooks.cpu_threads,
+        hooks.max_cpu_threads,
         hooks.role_label,
         hooks.has_gpu,
         hooks.gpu_device_id,
@@ -1156,7 +1211,7 @@ bool run_main_worker_window(
     ctx.fonts = &F;
     ctx.telemetry = telemetry.get();
 
-    HWND w = create_centered_dialog_window(hInst, L"FFWorkerMainWnd", L"FamilyForge Worker", F, 560, 550, &ctx);
+    HWND w = create_centered_dialog_window(hInst, L"FFWorkerMainWnd", L"FamilyForge Worker", F, 560, 582, &ctx);
     ctx.hwnd = w;
 
     // Group 1: Overall Score & Progress
@@ -1182,8 +1237,8 @@ bool run_main_worker_window(
     add_child_ctrl(w, F, WC_STATICW, L"Main Best L:", 0, 26, 196, 100, 18, F.normal);
     ctx.hMainBestL   = add_child_ctrl(w, F, WC_STATICW, L"—", 0, 130, 196, 150, 18, F.mono);
 
-    // Group 3: Worker Statistics
-    add_child_ctrl(w, F, WC_BUTTONW, L"Worker Statistics", BS_GROUPBOX, 12, 236, 536, 74, F.normal);
+    // Group 3: Worker Statistics + Live CPU Threads Trackbar
+    add_child_ctrl(w, F, WC_BUTTONW, L"Worker Statistics", BS_GROUPBOX, 12, 236, 536, 106, F.normal);
     add_child_ctrl(w, F, WC_STATICW, L"Throughput:", 0, 26, 258, 82, 18, F.normal);
     ctx.hThroughput = add_child_ctrl(w, F, WC_STATICW, L"0 layouts/s", 0, 110, 258, 165, 18, F.bold);
     add_child_ctrl(w, F, WC_STATICW, L"GPU Usage:", 0, 290, 258, 78, 18, F.normal);
@@ -1191,15 +1246,32 @@ bool run_main_worker_window(
 
     add_child_ctrl(w, F, WC_STATICW, L"Jobs Done:", 0, 26, 282, 82, 18, F.normal);
     ctx.hJobsDone   = add_child_ctrl(w, F, WC_STATICW, L"0 leases", 0, 110, 282, 165, 18, F.normal);
-    add_child_ctrl(w, F, WC_STATICW, L"CPU Role:", 0, 290, 282, 78, 18, F.normal);
+    add_child_ctrl(w, F, WC_STATICW, L"Worker Role:", 0, 290, 282, 78, 18, F.normal);
     ctx.hCpuRole    = add_child_ctrl(w, F, WC_STATICW, L"—", 0, 372, 282, 160, 18, F.normal);
 
+    add_child_ctrl(w, F, WC_STATICW, L"CPU Threads:", 0, 26, 310, 82, 18, F.normal);
+    int max_t = std::max(1, hooks.max_cpu_threads);
+    int init_t = std::clamp(hooks.cpu_threads > 0 ? hooks.cpu_threads : 1, 1, max_t);
+    ctx.hCpuSlider = add_child_ctrl(
+        w, F, TRACKBAR_CLASSW, L"",
+        WS_TABSTOP | TBS_HORZ | TBS_AUTOTICKS,
+        108, 305, 330, 26, nullptr, IDC_SLIDER_CPU);
+    SendMessageW(ctx.hCpuSlider, TBM_SETRANGEMIN, FALSE, 1);
+    SendMessageW(ctx.hCpuSlider, TBM_SETRANGEMAX, FALSE, max_t);
+    SendMessageW(ctx.hCpuSlider, TBM_SETTICFREQ, std::max(1, max_t / 8), 0);
+    SendMessageW(ctx.hCpuSlider, TBM_SETPAGESIZE, 0, std::max(1, max_t / 8));
+    SendMessageW(ctx.hCpuSlider, TBM_SETPOS, TRUE, init_t);
+    if (!hooks.cpu_slider_enabled) {
+        EnableWindow(ctx.hCpuSlider, FALSE);
+    }
+    ctx.hCpuSliderVal = add_child_ctrl(w, F, WC_STATICW, L"1 / 1", SS_RIGHT, 442, 310, 90, 18, F.bold);
+
     // Group 4: Recent Targets (Layout 3 SysListView32 table underneath stacked GroupBoxes)
-    add_child_ctrl(w, F, WC_BUTTONW, L"Recent Targets", BS_GROUPBOX, 12, 318, 536, 184, F.normal);
+    add_child_ctrl(w, F, WC_BUTTONW, L"Recent Targets", BS_GROUPBOX, 12, 350, 536, 184, F.normal);
     ctx.hListView = add_child_ctrl(
         w, F, WC_LISTVIEWW, L"",
         LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER,
-        24, 340, 512, 150, F.normal, 0, WS_EX_CLIENTEDGE);
+        24, 372, 512, 150, F.normal, 0, WS_EX_CLIENTEDGE);
     ListView_SetExtendedListViewStyle(
         ctx.hListView,
         LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
@@ -1223,9 +1295,9 @@ bool run_main_worker_window(
     }
 
     // Bottom status + Log Out + Stop/Start buttons
-    ctx.hStatusText = add_child_ctrl(w, F, WC_STATICW, L"Status: Running  (Uptime 00:00:00)", 0, 14, 516, 314, 20, F.normal);
-    ctx.hBtnLogout  = add_child_ctrl(w, F, WC_BUTTONW, L"Log Out", WS_TABSTOP | BS_PUSHBUTTON, 336, 510, 92, 28, F.normal, IDC_BTN_LOGOUT);
-    ctx.hBtnToggle  = add_child_ctrl(w, F, WC_BUTTONW, L"Stop Worker", WS_TABSTOP | BS_DEFPUSHBUTTON, 436, 510, 112, 28, F.normal, IDC_BTN_TOGGLE);
+    ctx.hStatusText = add_child_ctrl(w, F, WC_STATICW, L"Status: Running  (Uptime 00:00:00)", 0, 14, 548, 314, 20, F.normal);
+    ctx.hBtnLogout  = add_child_ctrl(w, F, WC_BUTTONW, L"Log Out", WS_TABSTOP | BS_PUSHBUTTON, 336, 542, 92, 28, F.normal, IDC_BTN_LOGOUT);
+    ctx.hBtnToggle  = add_child_ctrl(w, F, WC_BUTTONW, L"Stop Worker", WS_TABSTOP | BS_DEFPUSHBUTTON, 436, 542, 112, 28, F.normal, IDC_BTN_TOGGLE);
 
     refresh_main_window(ctx);
     ShowWindow(w, SW_SHOW);
@@ -1279,7 +1351,7 @@ int run_win32_worker_ui(const Win32UiAppHooks& hooks) {
 
     INITCOMMONCONTROLSEX icc = {
         sizeof(icc),
-        ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS | ICC_LISTVIEW_CLASSES
+        ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES
     };
     InitCommonControlsEx(&icc);
 

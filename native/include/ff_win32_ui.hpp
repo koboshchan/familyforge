@@ -44,7 +44,8 @@ struct TelemetrySnapshot {
 
     double throughput_per_sec = 0.0;
     int jobs_done = 0;
-    int cpu_threads = 0;
+    int cpu_threads = 1;
+    int max_cpu_threads = 1;
     std::string role_label;
     bool has_gpu = false;
     int gpu_device_id = 0;
@@ -56,7 +57,19 @@ class WorkerTelemetry {
 public:
     WorkerTelemetry();
 
-    void configure_hardware(int cpu_threads, const std::string& role_label, bool has_gpu, int gpu_device_id, double initial_main_score);
+    void configure_hardware(
+        int cpu_threads,
+        int max_cpu_threads,
+        const std::string& role_label,
+        bool has_gpu,
+        int gpu_device_id,
+        double initial_main_score);
+
+    int target_cpu_threads() const { return target_cpu_threads_.load(); }
+    int max_cpu_threads() const { return max_cpu_threads_; }
+    void set_target_cpu_threads(int threads);
+    bool is_cpu_slot_active(int slot_id) const { return slot_id < target_cpu_threads_.load(); }
+    bool wait_until_cpu_slot_active(int slot_id, const std::atomic<bool>& stop_flag);
 
     bool is_paused() const { return paused_.load(); }
     void set_paused(bool p);
@@ -80,6 +93,8 @@ private:
     std::atomic<bool> paused_{false};
     std::atomic<bool> quit_requested_{false};
     std::atomic<bool> logout_requested_{false};
+    std::atomic<int> target_cpu_threads_{1};
+    int max_cpu_threads_ = 1;
     mutable std::mutex pause_mu_;
     std::condition_variable pause_cv_;
 
@@ -144,11 +159,16 @@ struct Win32UiAppHooks {
     std::string server_url;
     std::string initial_token;  // non-empty if --auth-token or env token was supplied
     bool autostart = false;     // if true, begins running immediately; otherwise waits for Start click
-    int cpu_threads = 0;
+    int cpu_threads = 1;
+    int max_cpu_threads = 1;
+    bool cpu_slider_enabled = true;
     std::string role_label;
     bool has_gpu = false;
     int gpu_device_id = 0;
     double initial_main_score = 22.06121074;
+
+    // Optional callback invoked when user adjusts the CPU threads trackbar.
+    std::function<void(int new_threads)> on_cpu_threads_changed;
 
     // Validates token against server; returns empty string on success, or human error message on failure.
     std::function<std::string(const std::string& token, JsonValue* initial_stats_out)> verify_token;

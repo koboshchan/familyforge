@@ -364,7 +364,11 @@ public:
         if (!plan_.gpu_roles.empty() && plan_.has_gpu) {
             threads.emplace_back([this]() { run_gpu_loop(); });
         }
-        for (int slot = 0; slot < plan_.cpu_workers; ++slot) {
+        int cpu_pool_slots = plan_.cpu_workers;
+        if (telemetry_ && !plan_.cpu_roles.empty()) {
+            cpu_pool_slots = std::max(plan_.cpu_workers, plan_.total_cores);
+        }
+        for (int slot = 0; slot < cpu_pool_slots; ++slot) {
             threads.emplace_back([this, slot]() { run_cpu_slot(slot); });
         }
 
@@ -861,12 +865,17 @@ private:
         auto fast_closer = make_fast_konig_sqp_closer();
 
         while (!should_stop()) {
-            if (telemetry_ && !telemetry_->wait_if_paused(stop_)) break;
+            if (telemetry_ && !telemetry_->wait_until_cpu_slot_active(slot_id, stop_)) break;
             if (!try_claim_job_slot()) break;
+
+            JsonValue cpu_caps_req = plan_.cpu_caps;
+            if (telemetry_) {
+                cpu_caps_req["cpu_cores"] = telemetry_->target_cpu_threads();
+            }
 
             JsonValue resp;
             try {
-                resp = client_.lease_job(plan_.cpu_caps, args_.families, args_.lease_ttl_sec, args_.allow_auto_wave);
+                resp = client_.lease_job(cpu_caps_req, args_.families, args_.lease_ttl_sec, args_.allow_auto_wave);
             } catch (const std::exception& exc) {
                 refund_job_slot();
                 std::fprintf(stderr, "[cpu-%d] lease retry (%s)\n", slot_id, exc.what());
@@ -913,7 +922,8 @@ private:
                         n_inputs = static_cast<int>(items.size());
 
                         for (const auto& it : items) {
-                            if (should_stop() || (telemetry_ && telemetry_->is_paused()) ||
+                            if (should_stop() ||
+                                (telemetry_ && (telemetry_->is_paused() || !telemetry_->is_cpu_slot_active(slot_id))) ||
                                 hb.is_canceled() || hb.is_expired()) break;
                             std::string in_hash = it["graph_hash"].as_string();
                             auto raw_b = client_.get_blob(it["blob_hash"].as_string());
@@ -982,7 +992,8 @@ private:
                         refund_job_slot();
                         continue;
                     }
-                    if ((hb.is_canceled() || should_stop() || (telemetry_ && telemetry_->is_paused())) &&
+                    if ((hb.is_canceled() || should_stop() ||
+                         (telemetry_ && (telemetry_->is_paused() || !telemetry_->is_cpu_slot_active(slot_id)))) &&
                         cands_out.arr_val.empty()) {
                         client_.release_lease(lease_id);
                         if (telemetry_) telemetry_->on_job_aborted(n, stage);
@@ -1034,7 +1045,8 @@ private:
                         bank_.layouts.empty() ? nullptr : &bank_,
                         2, 20, fast_closer);
 
-                    if (hb.is_expired() || hb.is_canceled() || should_stop() || (telemetry_ && telemetry_->is_paused())) {
+                    if (hb.is_expired() || hb.is_canceled() || should_stop() ||
+                        (telemetry_ && (telemetry_->is_paused() || !telemetry_->is_cpu_slot_active(slot_id)))) {
                         if (!hb.is_expired()) client_.release_lease(lease_id);
                         if (telemetry_) telemetry_->on_job_aborted(n, stage);
                         untrack_lease(lease_id);
@@ -1503,6 +1515,10 @@ int entry_main(int argc, char** argv) {
 
 #ifdef _WIN32
         if (args.ui_mode) {
+            if (!plan.cpu_roles.empty()) {
+                plan.cpu_workers = std::clamp(plan.cpu_workers > 0 ? plan.cpu_workers : 1, 1, std::max(1, plan.total_cores));
+                plan.cpu_caps["cpu_cores"] = plan.cpu_workers;
+            }
             std::string eff_role = (!plan.gpu_roles.empty() && !plan.cpu_roles.empty())
                 ? "hybrid"
                 : (!plan.gpu_roles.empty() ? "gpu" : "cpu");
@@ -1511,11 +1527,18 @@ int entry_main(int argc, char** argv) {
             hooks.server_url = args.server_url;
             hooks.initial_token = args.logout_saved_token ? "" : args.auth_token;
             hooks.autostart = args.autostart;
-            hooks.cpu_threads = plan.cpu_workers;
+            hooks.cpu_threads = std::max(1, plan.cpu_workers);
+            hooks.max_cpu_threads = std::max(1, plan.total_cores);
+            hooks.cpu_slider_enabled = !plan.cpu_roles.empty();
             hooks.role_label = eff_role;
             hooks.has_gpu = plan.has_gpu && !plan.gpu_roles.empty();
             hooks.gpu_device_id = plan.gpu_profile.device_id;
             hooks.initial_main_score = (bank.official_score > 0.1) ? bank.official_score : 22.06121074;
+            hooks.on_cpu_threads_changed = [](int new_threads) {
+                SavedUiSettings s = load_ui_settings();
+                s.cpu_workers = new_threads;
+                save_ui_settings(s);
+            };
 
             hooks.verify_token = [&](const std::string& tok, JsonValue* st_out) -> std::string {
                 try {

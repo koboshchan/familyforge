@@ -125,9 +125,15 @@ int main() {
                     s1.gpu_layouts_per_sec, s2.gpu_layouts_per_sec, prof.name.c_str());
     }
 
-    // 10. WorkerTelemetry snapshot + Windows DPAPI encrypted token roundtrip
+    // 10. WorkerTelemetry snapshot + live CPU slider thread scaling + Windows DPAPI encrypted token roundtrip
     WorkerTelemetry tel;
-    tel.configure_hardware(16, "hybrid", true, 0, 22.06121074);
+    tel.configure_hardware(16, 32, "hybrid", true, 0, 22.06121074);
+    FF_CHECK(tel.target_cpu_threads() == 16 && tel.max_cpu_threads() == 32);
+    FF_CHECK(tel.is_cpu_slot_active(15) && !tel.is_cpu_slot_active(16));
+    tel.set_target_cpu_threads(24);
+    FF_CHECK(tel.target_cpu_threads() == 24 && tel.is_cpu_slot_active(23) && !tel.is_cpu_slot_active(24));
+    tel.set_target_cpu_threads(4);
+    FF_CHECK(tel.target_cpu_threads() == 4 && tel.is_cpu_slot_active(3) && !tel.is_cpu_slot_active(4));
     tel.on_job_started(266, "close_certify", 16.82302875, 16.82302923);
     tel.on_job_finished(266, "close_certify", 16.82302923, 16.82302875, 4, 1.0, 0);
     auto snap = tel.snapshot();
