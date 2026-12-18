@@ -1,0 +1,129 @@
+#include "ff_cert.hpp"
+#include "ff_close_cpu.hpp"
+#include "ff_cuda.hpp"
+#include "ff_families.hpp"
+#include "ff_geometry.hpp"
+#include "ff_gzip.hpp"
+#include "ff_json.hpp"
+#include "ff_sha256.hpp"
+#include "ff_v3_client.hpp"
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <string>
+
+#define FF_CHECK(cond) \
+    do { \
+        if (!(cond)) { \
+            std::fprintf(stderr, "[FF_CHECK FAILED] %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            std::fflush(stderr); \
+            std::exit(1); \
+        } \
+    } while (0)
+
+namespace {
+ff::Layout make_tilted_fixture(int n, double spacing = 1.03, double tilt = 0.08) {
+    int k = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(n))));
+    ff::Layout p(n);
+    for (int i = 0; i < n; ++i) {
+        double x = ((i % k) - 0.5 * (k - 1)) * spacing;
+        double y = ((i / k) - 0.5 * (k - 1)) * spacing;
+        double a = ((i % 3) == 0) ? tilt : 0.0;
+        p[i] = {x, y, a};
+    }
+    return ff::inflated_layout(p, 1e-6).p;
+}
+}  // namespace
+
+int main() {
+    using namespace ff;
+
+    // 1. SHA-256 test vectors
+    FF_CHECK(sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    FF_CHECK(sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    // 2. RFC-1952 Gzip roundtrip
+    std::string sample;
+    for (int i = 0; i < 600; ++i) sample += "FamilyForgeV3NativeBlob_" + std::to_string(i % 17) + "|";
+    auto gz = gzip_compress(reinterpret_cast<const uint8_t*>(sample.data()), sample.size());
+    FF_CHECK(is_gzip_bytes(gz.data(), gz.size()));
+    FF_CHECK(gz.size() < sample.size() / 2);
+    auto unz = gzip_decompress(gz.data(), gz.size());
+    std::string roundtrip(reinterpret_cast<const char*>(unz.data()), unz.size());
+    FF_CHECK(roundtrip == sample);
+
+    // 3. JSON parse + dump roundtrip
+    auto j = JsonValue::parse(R"({"worker_id":"native-1","n":39,"roles":["squeeze_broad","close_certify"],"ok":true})");
+    FF_CHECK(j["worker_id"].as_string() == "native-1");
+    FF_CHECK(j["n"].as_int() == 39);
+    FF_CHECK(j["roles"].arr_val.size() == 2);
+    FF_CHECK(j["ok"].as_bool() == true);
+
+    // 4. Canonical integer-wall basin hash collapse
+    Layout grid15(15);
+    for (int i = 0; i < 15; ++i) grid15[i] = {(i % 4) - 1.5, (i / 4) - 1.5, 0.0};
+    Layout grid15_rattler = grid15;
+    grid15_rattler[14].x += 0.23;
+    FF_CHECK(layout_basin_hash(grid15) == "axis_wall_n0015_k04");
+    FF_CHECK(layout_basin_hash(grid15_rattler) == "axis_wall_n0015_k04");
+
+    // 5. 106-bit certifier & CSV formatter on synthetic feasible packing
+    Layout p26 = make_tilted_fixture(26, 1.05, 0.12);
+    double L26_init = bounding_extent(p26);
+    auto rep26 = certify_single_candidate_native(26, p26, L26_init + 0.01);
+    FF_CHECK(rep26.certified && rep26.beats_main && !rep26.csv_text.empty());
+
+    // 6. Content-addressed LocalBlobCache
+    auto tmp_cache = std::filesystem::temp_directory_path() / "ff_public_test_cache";
+    LocalBlobCache cache(tmp_cache);
+    auto raw26 = encode_f64_layout(p26);
+    std::string h26 = cache.put(raw26);
+    auto got26 = cache.get(h26);
+    FF_CHECK(got26.has_value() && got26->size() == raw26.size());
+
+    // 7. 2D sweep-line lazy segment-tree compact_k_subset & Hopcroft-Karp König MIS
+    Layout core3x3;
+    for (int i = 0; i < 9; ++i) core3x3.push_back({0.5 + (i % 3), 0.5 + (i / 3), 0.0});
+    Layout with_outliers = core3x3;
+    with_outliers.push_back({7.5, 7.5, 0.0});
+    with_outliers.push_back({8.5, 1.5, 0.2});
+    auto comp9 = compact_k_subset(with_outliers, 9);
+    FF_CHECK(comp9.has_value() && comp9->first.size() == 9 && std::abs(comp9->second - 3.0) < 1e-5);
+
+    auto ab_m = konig_mis_merge(core3x3, with_outliers, 0.015);
+    FF_CHECK(ab_m.size() >= 9);
+
+    // 8. Mehrotra IPM Box-LP, Infeasible Corner-SQP, Sparse Corner-SOC, and Hybrid Closer
+    std::vector<int> rp = {0, 2, 4}, ci = {0, 1, 0, 1};
+    std::vector<double> vv = {1.0, 1.0, 2.0, 1.0}, b = {4.0, 6.0}, c = {-2.0, -3.0}, lb = {0.0, 0.0}, ub = {3.0, 3.0};
+    auto lp = solve_sparse_box_lp_ipm(2, 2, rp, ci, vv, b, c, lb, ub);
+    FF_CHECK(lp.success && std::abs(lp.obj - (-11.0)) < 1e-6);
+
+    auto cl26 = hybrid_close_candidate_cpp(p26, L26_init, 0.020, 14, 6, 80, 4.0);
+    FF_CHECK(cl26.L_best < L26_init - 1e-3);
+    FF_CHECK(certify_single_candidate_native(26, cl26.p_best, L26_init).certified);
+    std::printf("[test_native_core] CPU closer shrank synthetic n=26: %.6f -> %.6f\n", L26_init, cl26.L_best);
+
+    // 9. CPU family_search + Pure CUDA Stage-1 & Stage-2 (when CUDA GPU is present)
+    std::vector<Layout> parents39 = {make_tilted_fixture(39), make_tilted_fixture(40), make_tilted_fixture(52)};
+    double L39_ref = bounding_extent(parents39[0]);
+    auto fs39 = run_cpu_family_search_cpp(39, "dual_axis_konig", L39_ref, L39_ref, 42, 32, parents39, {}, nullptr);
+    FF_CHECK(fs39.pack.size() == 32);
+
+    if (cuda_is_available_native()) {
+        auto prof = detect_cuda_profile_native(39, 0);
+        auto s1 = relax_stage1_only_cuda(fs39.pack, L39_ref, prof, 256, 16, 42ULL);
+        FF_CHECK(s1.batch_size == 256 && s1.top_k == 16);
+        auto s2 = relax_stage2_only_cuda(s1.p_top, L39_ref, prof);
+        FF_CHECK(s2.batch_size == 16 && sat_max_overlap(s2.p_top[0]) <= 0.0);
+        std::printf("[test_native_core] CUDA Stage-1 (%.0f/s) + Stage-2 FP64 (%.0f/s) verified on %s\n",
+                    s1.gpu_layouts_per_sec, s2.gpu_layouts_per_sec, prof.name.c_str());
+    }
+
+    std::cout << "[test_native_core] ALL TESTS PASSED\n";
+    return 0;
+}

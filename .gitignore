@@ -1,0 +1,41 @@
+# Build outputs
+build/
+build-*/
+native/build/
+native/build-*/
+*.exe
+*.obj
+*.o
+*.lib
+*.a
+*.pdb
+*.ilk
+*.exp
+*.so
+*.dylib
+*.dll
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+
+# Secrets, runtime data, packing CSVs & checkpoints (never commit)
+.env
+*.env
+*secret*
+*.csv
+*.f64
+*.f32
+*.bin
+*.db
+*.wal
+*.jsonl
+hall.json
+forge_v2_state.json
+forge_ckpt/
+*_ckpt*/
+blobs/

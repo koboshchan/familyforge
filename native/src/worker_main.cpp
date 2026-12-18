@@ -1,0 +1,1327 @@
+#include "ff_cert.hpp"
+#include "ff_close_cpu.hpp"
+#include "ff_cuda.hpp"
+#include "ff_families.hpp"
+#include "ff_geometry.hpp"
+#include "ff_json.hpp"
+#include "ff_v3_client.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unordered_set>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <winsock2.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace ff {
+namespace {
+
+constexpr const char* STAGE_FAMILY_SEARCH  = "family_search";
+constexpr const char* STAGE_SQUEEZE_BROAD  = "squeeze_broad";
+constexpr const char* STAGE_SQUEEZE_REFINE = "squeeze_refine";
+constexpr const char* STAGE_CLOSE_CERTIFY  = "close_certify";
+
+std::atomic<bool> g_signal_stop{false};
+
+void on_posix_signal(int sig) {
+    std::fprintf(stderr, "\n[v3-native] Signal %d received; stopping cleanly & releasing active leases...\n", sig);
+    std::fflush(stderr);
+    g_signal_stop.store(true);
+}
+
+#ifdef _WIN32
+BOOL WINAPI on_win_ctrl(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT ||
+        ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+        std::fprintf(stderr, "\n[v3-native] Console stop event (%lu); releasing active leases...\n",
+                     static_cast<unsigned long>(ctrl_type));
+        std::fflush(stderr);
+        g_signal_stop.store(true);
+        return TRUE;
+    }
+    return FALSE;
+}
+#endif
+
+std::string get_env_str(const char* name, const std::string& fallback = "") {
+    const char* v = std::getenv(name);
+    return (v && *v) ? std::string(v) : fallback;
+}
+
+std::string get_hostname_str() {
+#ifdef _WIN32
+    char buf[256] = {0};
+    DWORD sz = sizeof(buf);
+    if (GetComputerNameA(buf, &sz) && sz > 0) return std::string(buf, sz);
+    return "win-host";
+#else
+    char buf[256] = {0};
+    if (gethostname(buf, sizeof(buf) - 1) == 0 && buf[0]) return std::string(buf);
+    return "unix-host";
+#endif
+}
+
+std::vector<std::string> split_csv_list(const std::string& s) {
+    std::vector<std::string> out;
+    std::stringstream ss(s);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        size_t a = item.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) continue;
+        size_t b = item.find_last_not_of(" \t\r\n");
+        out.push_back(item.substr(a, b - a + 1));
+    }
+    return out;
+}
+
+bool is_known_stage(const std::string& s) {
+    return s == STAGE_FAMILY_SEARCH || s == STAGE_SQUEEZE_BROAD ||
+           s == STAGE_SQUEEZE_REFINE || s == STAGE_CLOSE_CERTIFY;
+}
+
+int parse_cuda_device_id(const std::string& dev) {
+    if (dev.rfind("cuda:", 0) == 0 && dev.size() > 5) {
+        try { return std::max(0, std::stoi(dev.substr(5))); } catch (...) {}
+    }
+    return 0;
+}
+
+struct WorkerArgs {
+    std::string server_url = get_env_str("FAMILYFORGE_URL", "http://127.0.0.1:18379");
+    std::string auth_token = get_env_str("FAMILYFORGE_TOKEN", get_env_str("AUTH_TOKEN", ""));
+    std::filesystem::path checkpoint_dir = "./forge_ckpt";
+    std::string worker_id;
+    std::string role = "auto";
+    int cpu_workers = -1;  // -1 = auto
+    std::string device_str;
+    std::filesystem::path merged_csv = "baseline.csv";
+    std::vector<std::string> families;
+    int batch_size = 0;
+    int lease_ttl_sec = 600;
+    double cpu_close_budget_sec = 32.0;
+    int max_jobs = 0;
+    bool allow_auto_wave = true;
+    bool seed_targets_if_empty = true;
+    std::string self_bench_out;
+};
+
+struct WorkerPlan {
+    std::string device_label;
+    CudaGPUProfile gpu_profile;
+    bool has_gpu = false;
+    std::vector<std::string> gpu_roles;
+    JsonValue gpu_caps = JsonValue::object();
+    std::vector<std::string> cpu_roles;
+    JsonValue cpu_caps = JsonValue::object();
+    int cpu_workers = 0;
+    int total_cores = 2;
+};
+
+WorkerPlan resolve_worker_plan_native(const WorkerArgs& args) {
+    WorkerPlan plan;
+    plan.total_cores = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+
+    bool want_cpu_device = (args.device_str == "cpu");
+    int dev_id = parse_cuda_device_id(args.device_str);
+    if (!want_cpu_device && cuda_is_available_native()) {
+        plan.gpu_profile = detect_cuda_profile_native(200, dev_id, args.batch_size);
+        plan.has_gpu = plan.gpu_profile.available;
+    }
+
+    std::string role_norm = args.role;
+    for (char& c : role_norm) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    auto parts = split_csv_list(role_norm);
+    std::vector<std::string> explicit_stages;
+    for (const auto& p : parts) {
+        if (is_known_stage(p)) explicit_stages.push_back(p);
+    }
+
+    if (!explicit_stages.empty()) {
+        for (const auto& st : explicit_stages) {
+            if (st == STAGE_SQUEEZE_BROAD || st == STAGE_SQUEEZE_REFINE) {
+                if (!plan.has_gpu) {
+                    throw std::runtime_error("GPU stage '" + st + "' requested, but no CUDA GPU is available.");
+                }
+                plan.gpu_roles.push_back(st);
+            } else {
+                plan.cpu_roles.push_back(st);
+            }
+        }
+    } else if (role_norm == "gpu") {
+        if (!plan.has_gpu) {
+            throw std::runtime_error("--role gpu requested, but no CUDA GPU detected.");
+        }
+        if (plan.gpu_profile.fp64_tflops >= 2.5) {
+            plan.gpu_roles = {STAGE_SQUEEZE_REFINE, STAGE_SQUEEZE_BROAD};
+        } else {
+            plan.gpu_roles = {STAGE_SQUEEZE_BROAD, STAGE_SQUEEZE_REFINE};
+        }
+    } else if (role_norm == "cpu") {
+        plan.has_gpu = false;
+        plan.cpu_roles = {STAGE_CLOSE_CERTIFY, STAGE_FAMILY_SEARCH};
+    } else if (role_norm == "hybrid") {
+        if (!plan.has_gpu) {
+            throw std::runtime_error("--role hybrid requested, but no CUDA GPU detected (use --role cpu or --role auto).");
+        }
+        if (plan.gpu_profile.fp64_tflops >= 2.5) {
+            plan.gpu_roles = {STAGE_SQUEEZE_REFINE, STAGE_SQUEEZE_BROAD};
+        } else {
+            plan.gpu_roles = {STAGE_SQUEEZE_BROAD, STAGE_SQUEEZE_REFINE};
+        }
+        plan.cpu_roles = {STAGE_CLOSE_CERTIFY, STAGE_FAMILY_SEARCH};
+    } else {  // "auto"
+        if (plan.has_gpu) {
+            if (plan.gpu_profile.fp64_tflops >= 2.5) {
+                plan.gpu_roles = {STAGE_SQUEEZE_REFINE, STAGE_SQUEEZE_BROAD};
+            } else {
+                plan.gpu_roles = {STAGE_SQUEEZE_BROAD, STAGE_SQUEEZE_REFINE};
+            }
+        }
+        plan.cpu_roles = {STAGE_CLOSE_CERTIFY, STAGE_FAMILY_SEARCH};
+    }
+
+    if (args.cpu_workers >= 0) {
+        plan.cpu_workers = args.cpu_workers;
+    } else if (plan.cpu_roles.empty()) {
+        plan.cpu_workers = 0;
+    } else if (!plan.gpu_roles.empty()) {
+        if (plan.total_cores >= 12) plan.cpu_workers = std::max(2, plan.total_cores - 4);
+        else if (plan.total_cores >= 4) plan.cpu_workers = std::max(1, std::min(2, plan.total_cores / 2));
+        else plan.cpu_workers = 1;
+    } else {
+        plan.cpu_workers = (plan.total_cores >= 6) ? std::max(1, plan.total_cores - 2) : std::max(1, plan.total_cores);
+    }
+
+    if (plan.cpu_workers <= 0) {
+        plan.cpu_workers = 0;
+        plan.cpu_roles.clear();
+    }
+
+    if (plan.has_gpu && !plan.gpu_roles.empty()) {
+        std::string lbl = plan.gpu_profile.name;
+        for (char& c : lbl) if (c == ' ') c = '_';
+        plan.device_label = lbl;
+
+        JsonValue roles_arr = JsonValue::array();
+        for (const auto& r : plan.gpu_roles) roles_arr.push_back(r);
+
+        JsonValue pref = JsonValue::object();
+        pref[STAGE_SQUEEZE_BROAD] = plan.gpu_profile.stage1_batch;
+        pref[STAGE_SQUEEZE_REFINE] = plan.gpu_profile.stage2_batch;
+
+        plan.gpu_caps = JsonValue::object();
+        plan.gpu_caps["roles"] = std::move(roles_arr);
+        plan.gpu_caps["backend"] = "cuda";
+        plan.gpu_caps["device_name"] = plan.gpu_profile.name;
+        plan.gpu_caps["vram_gb"] = plan.gpu_profile.vram_gb;
+        plan.gpu_caps["fp64_tflops"] = plan.gpu_profile.fp64_tflops;
+        plan.gpu_caps["fp32_tflops"] = plan.gpu_profile.fp32_tflops;
+        plan.gpu_caps["supports_fp64"] = true;
+        plan.gpu_caps["cpu_cores"] = plan.total_cores;
+        plan.gpu_caps["min_n"] = 1;
+        plan.gpu_caps["max_n"] = 1000;
+        plan.gpu_caps["preferred_batch"] = std::move(pref);
+    } else {
+        plan.device_label = "Native_CPU_" + std::to_string(plan.total_cores) + "t";
+    }
+
+    if (!plan.cpu_roles.empty() && plan.cpu_workers > 0) {
+        JsonValue roles_arr = JsonValue::array();
+        for (const auto& r : plan.cpu_roles) roles_arr.push_back(r);
+
+        JsonValue pref = JsonValue::object();
+        pref[STAGE_FAMILY_SEARCH] = 64;
+
+        plan.cpu_caps = JsonValue::object();
+        plan.cpu_caps["roles"] = std::move(roles_arr);
+        plan.cpu_caps["backend"] = "cpu";
+        plan.cpu_caps["device_name"] = "Native_CPU_" + std::to_string(plan.total_cores) + "t";
+        plan.cpu_caps["vram_gb"] = 0.0;
+        plan.cpu_caps["fp64_tflops"] = 0.25;
+        plan.cpu_caps["fp32_tflops"] = 1.0;
+        plan.cpu_caps["supports_fp64"] = true;
+        plan.cpu_caps["cpu_cores"] = plan.cpu_workers;
+        plan.cpu_caps["min_n"] = 1;
+        plan.cpu_caps["max_n"] = 1000;
+        plan.cpu_caps["preferred_batch"] = std::move(pref);
+    }
+
+    return plan;
+}
+
+std::filesystem::path resolve_merged_csv_path(const std::filesystem::path& p) {
+    return p;
+}
+
+void seed_server_targets_if_needed(
+    FamilyForgeV3Client& client,
+    const MainBank& bank,
+    int max_targets = 90) {
+    if (bank.layouts.empty()) return;
+    JsonValue st = client.get_stats();
+    int total_targets = static_cast<int>(st["queues"]["total_targets"].as_int(0));
+    bool has_konig_ops = false;
+    if (st.contains("operator_stats") && st["operator_stats"].is_object()) {
+        const auto& ops = st["operator_stats"].obj_val;
+        has_konig_ops = (ops.count("dual_axis_konig") > 0 || ops.count("soft_triple_konig") > 0);
+    }
+    if (total_targets > 0 && has_konig_ops) return;
+
+    auto ranked = rank_trend_anomaly_targets_cpp(bank, max_targets, 35);
+    JsonValue targets = JsonValue::array();
+    for (const auto& r : ranked) {
+        JsonValue t = JsonValue::object();
+        t["n"] = r.n;
+        t["main_L"] = r.L_main;
+        t["tier"] = r.tier;
+        t["priority"] = r.priority;
+        JsonValue fams = JsonValue::array();
+        for (const auto& f : r.families) fams.push_back(f);
+        t["families"] = std::move(fams);
+        targets.push_back(std::move(t));
+    }
+    auto res = client.seed_targets(targets, JsonValue::array(), true, true, false);
+    std::printf("[v3-native] Synced %lld Konig-splice & motif trend targets on server.\n",
+                static_cast<long long>(res["targets_upserted"].as_int(0)));
+    std::fflush(stdout);
+}
+
+// ---------------------------------------------------------------------------
+// Native Heterogeneous Worker Runner (Double-Buffered CUDA + Multi-Thread CPU)
+// ---------------------------------------------------------------------------
+class NativeWorkerRunner {
+public:
+    NativeWorkerRunner(
+        FamilyForgeV3Client& client,
+        LocalCheckpointManager& ckpt,
+        const WorkerPlan& plan,
+        const MainBank& bank,
+        const WorkerArgs& args)
+        : client_(client),
+          ckpt_(ckpt),
+          plan_(plan),
+          bank_(bank),
+          args_(args) {}
+
+    JsonValue run() {
+        client_.start_background_sync(12);
+
+        std::vector<std::thread> threads;
+        if (!plan_.gpu_roles.empty() && plan_.has_gpu) {
+            threads.emplace_back([this]() { run_gpu_loop(); });
+        }
+        for (int slot = 0; slot < plan_.cpu_workers; ++slot) {
+            threads.emplace_back([this, slot]() { run_cpu_slot(slot); });
+        }
+
+        while (true) {
+            if (g_signal_stop.load()) {
+                stop_.store(true);
+            }
+            bool any_alive = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (finished_threads_ < static_cast<int>(threads.size())) {
+                    any_alive = true;
+                }
+            }
+            if (!any_alive) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        }
+
+        stop_.store(true);
+        for (auto& t : threads) {
+            if (t.joinable()) t.join();
+        }
+
+        std::vector<std::string> remaining;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            remaining.assign(active_leases_.begin(), active_leases_.end());
+            active_leases_.clear();
+        }
+        for (const auto& lid : remaining) {
+            client_.release_lease(lid);
+        }
+        client_.stop_background_sync();
+
+        JsonValue summary = JsonValue::object();
+        summary["completed_jobs"] = completed_jobs_;
+        summary["gpu_jobs"] = gpu_jobs_;
+        summary["cpu_jobs"] = cpu_jobs_;
+        summary["certified_wins"] = certified_wins_;
+        summary["final_csv"] = ckpt_.final_csv_path().string();
+        return summary;
+    }
+
+private:
+    struct PrefetchedGpuJob {
+        JsonValue resp;
+        std::vector<Layout> refine_inputs;
+        std::vector<JsonValue> refine_items;
+        std::vector<Layout> seed_pack;
+        std::vector<Layout> parents;
+    };
+
+    bool should_stop() const {
+        return stop_.load() || g_signal_stop.load();
+    }
+
+    void sleep_interruptible(double sec) {
+        auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(sec);
+        while (!should_stop() && std::chrono::steady_clock::now() < end) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+
+    bool try_claim_job_slot() {
+        if (should_stop()) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (args_.max_jobs > 0 && claimed_jobs_ >= args_.max_jobs) return false;
+        ++claimed_jobs_;
+        return true;
+    }
+
+    void refund_job_slot() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (claimed_jobs_ > 0) --claimed_jobs_;
+    }
+
+    void track_lease(const std::string& lid) {
+        if (lid.empty()) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        active_leases_.insert(lid);
+    }
+
+    void untrack_lease(const std::string& lid) {
+        if (lid.empty()) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        active_leases_.erase(lid);
+    }
+
+    void record_done(bool is_gpu, int wins) {
+        std::lock_guard<std::mutex> lk(mu_);
+        ++completed_jobs_;
+        if (is_gpu) ++gpu_jobs_;
+        else ++cpu_jobs_;
+        certified_wins_ += wins;
+        if (args_.max_jobs > 0 && completed_jobs_ >= args_.max_jobs) {
+            stop_.store(true);
+        }
+    }
+
+    void mark_thread_finished() {
+        std::lock_guard<std::mutex> lk(mu_);
+        ++finished_threads_;
+    }
+
+    double get_main_L(int n, const JsonValue& job) const {
+        double jm = job["main_L"].as_double(0.0);
+        if (jm > 0.0) return jm;
+        auto it = bank_.sides.find(n);
+        if (it != bank_.sides.end()) return it->second;
+        return std::ceil(std::sqrt(static_cast<double>(n)));
+    }
+
+    std::vector<Layout> gather_parents(int n, const JsonValue& lease_resp) {
+        std::vector<Layout> parents = client_.fetch_parent_arrays(n, lease_resp, 8);
+        auto loc = ckpt_.load_elites(n, 2, 6);
+        for (auto& p : loc) parents.push_back(std::move(p));
+
+        int m = static_cast<int>(std::floor(std::sqrt(std::max(2, n))));
+        int s = n - m * m;
+        std::vector<int> donor_ns = {n, n + 1, n - 1, n + 2, n - 2, n + 3};
+        static constexpr int DKS[10] = {1, 2, -1, 3, 4, -2, 5, 6, -3, -4};
+        for (int dk : DKS) {
+            int mk = m + dk;
+            if (mk < 3) continue;
+            int c1 = mk * mk + s;
+            int c2 = mk * mk + static_cast<int>(std::llround(static_cast<double>(s * mk) / std::max(1, m)));
+            for (int kc : {c1, c2}) {
+                if (kc > mk * mk && kc < (mk + 1) * (mk + 1) && kc <= 1000) {
+                    donor_ns.push_back(kc);
+                }
+            }
+        }
+        std::unordered_set<int> seen;
+        for (int kid : donor_ns) {
+            if (kid >= 2 && seen.insert(kid).second) {
+                auto it = bank_.layouts.find(kid);
+                if (it != bank_.layouts.end()) {
+                    parents.push_back(it->second);
+                    if (parents.size() >= 24) break;
+                }
+            }
+        }
+        return parents;
+    }
+
+    std::optional<PrefetchedGpuJob> prefetch_gpu_lease() {
+        if (!try_claim_job_slot()) return std::nullopt;
+        JsonValue resp;
+        try {
+            resp = client_.lease_job(plan_.gpu_caps, args_.families, args_.lease_ttl_sec, args_.allow_auto_wave);
+        } catch (...) {
+            refund_job_slot();
+            throw;
+        }
+        if (!resp.contains("job") || resp["job"].is_null() || !resp["job"].is_object()) {
+            refund_job_slot();
+            return std::nullopt;
+        }
+
+        std::string lease_id = resp["lease_id"].as_string();
+        track_lease(lease_id);
+
+        const JsonValue& job = resp["job"];
+        int n = static_cast<int>(job["n"].as_int());
+        std::string stage = job["stage"].as_string();
+
+        PrefetchedGpuJob out;
+        out.resp = resp;
+        try {
+            if (stage == STAGE_SQUEEZE_REFINE) {
+                if (job.contains("input_items") && job["input_items"].is_array()) {
+                    for (const auto& it : job["input_items"].arr_val) {
+                        std::string bh = it["blob_hash"].as_string();
+                        auto raw = client_.get_blob(bh);
+                        out.refine_inputs.push_back(decode_f64_layout(raw.data(), raw.size(), n));
+                        out.refine_items.push_back(it);
+                    }
+                }
+            } else {
+                std::string seed_bh = job["seed_blob_hash"].as_string();
+                if (!seed_bh.empty()) {
+                    auto raw = client_.get_blob(seed_bh);
+                    out.seed_pack = decode_f32_pack(raw.data(), raw.size(), n);
+                } else {
+                    out.parents = gather_parents(n, resp);
+                }
+            }
+        } catch (...) {
+            client_.release_lease(lease_id);
+            untrack_lease(lease_id);
+            refund_job_slot();
+            throw;
+        }
+        return out;
+    }
+
+    void run_gpu_loop() {
+        struct ThreadExitGuard {
+            NativeWorkerRunner* self;
+            ~ThreadExitGuard() { self->mark_thread_finished(); }
+        } guard{this};
+
+        std::future<void> pending_upload;
+        std::future<std::optional<PrefetchedGpuJob>> next_future;
+        bool has_next = false;
+
+        try {
+            while (!should_stop()) {
+                std::optional<PrefetchedGpuJob> fetched;
+                try {
+                    if (has_next) {
+                        has_next = false;
+                        fetched = next_future.get();
+                    } else {
+                        fetched = prefetch_gpu_lease();
+                    }
+                } catch (const std::exception& exc) {
+                    std::fprintf(stderr, "[gpu] lease/prefetch warning: %s\n", exc.what());
+                    sleep_interruptible(2.0);
+                    continue;
+                }
+
+                if (!fetched.has_value()) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        if (args_.max_jobs > 0 && claimed_jobs_ >= args_.max_jobs) break;
+                    }
+                    if (!args_.allow_auto_wave && args_.max_jobs > 0) break;
+                    sleep_interruptible(2.0);
+                    continue;
+                }
+
+                JsonValue resp = std::move(fetched->resp);
+                const JsonValue& job = resp["job"];
+                std::string lease_id = resp["lease_id"].as_string();
+                int n = static_cast<int>(job["n"].as_int());
+                std::string fam = job["family"].as_string();
+                if (fam.empty()) fam = "mixed_all";
+                std::string stage = job["stage"].as_string();
+                uint64_t seed = static_cast<uint64_t>(std::max<int64_t>(1, job["seed"].as_int(1)));
+                double L_main = get_main_L(n, job);
+                double L_ref = client_.mirror().get_best_L(n, L_main);
+
+                bool can_prefetch = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    can_prefetch = (args_.max_jobs == 0 || claimed_jobs_ < args_.max_jobs);
+                }
+                if (can_prefetch && !should_stop()) {
+                    next_future = std::async(std::launch::async, [this]() { return prefetch_gpu_lease(); });
+                    has_next = true;
+                }
+
+                CudaGPUProfile prof = detect_cuda_profile_native(n, plan_.gpu_profile.device_id, args_.batch_size);
+                auto t0 = std::chrono::steady_clock::now();
+
+                std::vector<Layout> p_top;
+                std::vector<double> L_top, gap_top;
+                std::vector<int> orig_idx;
+                std::vector<std::string> genomes, item_fams;
+                int attempts = 0, s2_cnt = 0, max_emit = 16;
+                std::string src_note;
+                bool hb_dead = false;
+
+                {
+                    V3LeaseHeartbeater hb(
+                        &client_, lease_id, n,
+                        std::min(60.0, std::max(20.0, args_.lease_ttl_sec / 4.0)),
+                        args_.lease_ttl_sec);
+
+                    if (stage == STAGE_SQUEEZE_REFINE) {
+                        if (fetched->refine_inputs.empty()) {
+                            client_.release_lease(lease_id);
+                            untrack_lease(lease_id);
+                            refund_job_slot();
+                            continue;
+                        }
+                        auto rel = relax_stage2_only_cuda(fetched->refine_inputs, L_ref, prof);
+                        p_top = std::move(rel.p_top);
+                        L_top = std::move(rel.L_top);
+                        gap_top = std::move(rel.gap_top);
+                        orig_idx = std::move(rel.orig_indices);
+                        attempts = static_cast<int>(fetched->refine_inputs.size());
+                        s2_cnt = attempts;
+                        for (const auto& it : fetched->refine_items) {
+                            genomes.push_back(it["genome"].as_string());
+                            std::string ifam = it["family"].as_string();
+                            item_fams.push_back(ifam.empty() ? fam : ifam);
+                        }
+                        max_emit = std::min(12, static_cast<int>(L_top.size()));
+                        src_note = "agg_items=" + std::to_string(attempts);
+                    } else {
+                        int job_B = static_cast<int>(job["batch_size"].as_int(0));
+                        int B = (args_.batch_size > 0) ? args_.batch_size : ((job_B > 0) ? job_B : prof.stage1_batch);
+                        std::vector<Layout> pack;
+                        std::vector<std::string> pack_genomes;
+                        if (!fetched->seed_pack.empty()) {
+                            pack = std::move(fetched->seed_pack);
+                            std::string sbh = job["seed_blob_hash"].as_string();
+                            src_note = "seed_pack=" + sbh.substr(0, std::min<size_t>(10, sbh.size())) +
+                                       "(" + std::to_string(pack.size()) + "->" + std::to_string(B) + ")";
+                            for (size_t i = 0; i < pack.size(); ++i) {
+                                pack_genomes.push_back("pack;" + fam + ";i=" + std::to_string(i));
+                            }
+                        } else {
+                            std::string gen_fam = (fam == "cross_elite_graft") ? "motif_param_evolve" : fam;
+                            int K_init = std::min(B, 64);
+                            auto [gen_p, gen_g] = generate_family_batch_cpu(
+                                gen_fam, n, L_ref, K_init, seed, fetched->parents,
+                                bank_.layouts.empty() ? nullptr : &bank_);
+                            pack = std::move(gen_p);
+                            pack_genomes = std::move(gen_g);
+                            src_note = "parents=" + std::to_string(fetched->parents.size()) +
+                                       "(cpu_pack=" + std::to_string(pack.size()) + "->" + std::to_string(B) + ")";
+                        }
+
+                        auto rel = relax_stage1_only_cuda(pack, L_ref, prof, B, 0, seed);
+                        p_top = std::move(rel.p_top);
+                        L_top = std::move(rel.L_top);
+                        gap_top = std::move(rel.gap_top);
+                        orig_idx = std::move(rel.orig_indices);
+                        attempts = B;
+                        s2_cnt = 0;
+                        genomes.resize(B);
+                        item_fams.assign(B, fam);
+                        for (int i = 0; i < B; ++i) {
+                            genomes[i] = pack_genomes.empty() ? fam : pack_genomes[i % pack_genomes.size()];
+                        }
+                        max_emit = 16;
+                    }
+
+                    hb_dead = hb.is_expired() || hb.is_canceled();
+                }
+
+                if (hb_dead) {
+                    untrack_lease(lease_id);
+                    refund_job_slot();
+                    continue;
+                }
+
+                double wall_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                auto known_closed = client_.mirror().get_closed_basins(n);
+                std::unordered_set<std::string> seen_local;
+                std::vector<std::pair<Layout, JsonValue>> survivors;
+                int local_dedup_skip = 0;
+
+                for (size_t ri = 0; ri < L_top.size(); ++ri) {
+                    double Lv = L_top[ri];
+                    if (!std::isfinite(Lv) || Lv > 1e100) continue;
+                    std::string gh = layout_basin_hash(p_top[ri]);
+                    if (seen_local.count(gh) || known_closed.count(gh)) {
+                        if (known_closed.count(gh)) ++local_dedup_skip;
+                        continue;
+                    }
+                    seen_local.insert(gh);
+                    int oi = orig_idx[ri];
+
+                    JsonValue meta = JsonValue::object();
+                    meta["n"] = n;
+                    meta["L"] = Lv;
+                    meta["raw_L"] = Lv;
+                    meta["min_gap"] = gap_top[ri];
+                    meta["family"] = (oi >= 0 && oi < static_cast<int>(item_fams.size())) ? item_fams[oi] : fam;
+                    meta["genome"] = (oi >= 0 && oi < static_cast<int>(genomes.size())) ? genomes[oi] : "";
+                    meta["graph_hash"] = gh;
+                    meta["stage"] = stage;
+                    meta["closed"] = false;
+
+                    survivors.emplace_back(p_top[ri], std::move(meta));
+                    if (static_cast<int>(survivors.size()) >= max_emit) break;
+                }
+
+                double best_L = (!L_top.empty() && std::isfinite(L_top[0]) && L_top[0] < 1e100) ? L_top[0] : 1e300;
+                int feas_cnt = 0;
+                for (double v : L_top) if (std::isfinite(v) && v < L_main * 1.05) ++feas_cnt;
+
+                JsonValue stats = JsonValue::object();
+                stats["attempts"] = attempts;
+                stats["stage2_count"] = s2_cnt;
+                stats["cpu_closed"] = 0;
+                stats["feasible_count"] = feas_cnt;
+                stats["wall_sec"] = wall_sec;
+                stats["throughput"] = static_cast<double>(attempts) / std::max(1e-6, wall_sec);
+                stats["best_L"] = (best_L < 1e100) ? best_L : 0.0;
+                stats["best_delta_L"] = (best_L < 1e100) ? (L_main - best_L) : -999.0;
+
+                if (stage == STAGE_SQUEEZE_REFINE) {
+                    for (size_t i = 0; i < std::min<size_t>(6, survivors.size()); ++i) {
+                        ckpt_.save_elite(n, survivors[i].first, survivors[i].second["L"].as_double());
+                    }
+                }
+
+                if (pending_upload.valid()) {
+                    pending_upload.get();
+                }
+
+                pending_upload = std::async(
+                    std::launch::async,
+                    [this, lease_id, n, fam, stage, L_main, src_note, local_dedup_skip,
+                     surv = std::move(survivors), st = std::move(stats)]() mutable {
+                        try {
+                            JsonValue cands = JsonValue::array();
+                            for (auto& pr : surv) {
+                                std::string bh = client_.upload_blob(encode_f64_layout(pr.first), n, "f64", true);
+                                pr.second["blob_hash"] = bh;
+                                cands.push_back(std::move(pr.second));
+                            }
+                            auto rep = client_.report_job(lease_id, n, fam, stage, cands, st, true);
+                            std::printf("[gpu:%s] n=%d fam=%s B=%lld (%s) best_L=%.6f (vs %.6f) | %.0f/s in %.2fs sync_dedup=%d -> downstream=%lld\n",
+                                        stage.c_str(), n, fam.c_str(),
+                                        static_cast<long long>(st["attempts"].as_int()),
+                                        src_note.c_str(),
+                                        st["best_L"].as_double(), L_main,
+                                        st["throughput"].as_double(),
+                                        st["wall_sec"].as_double(),
+                                        local_dedup_skip,
+                                        static_cast<long long>(rep["enqueued_downstream"].as_int(0)));
+                            std::fflush(stdout);
+                        } catch (const std::exception& exc) {
+                            std::fprintf(stderr, "[gpu:%s] report error on n=%d: %s\n", stage.c_str(), n, exc.what());
+                            client_.release_lease(lease_id);
+                        }
+                        untrack_lease(lease_id);
+                        record_done(true, 0);
+                    });
+            }
+
+            if (pending_upload.valid()) {
+                pending_upload.get();
+            }
+        } catch (const std::exception& exc) {
+            std::fprintf(stderr, "[gpu] fatal loop exception: %s\n", exc.what());
+        }
+
+        if (has_next && next_future.valid()) {
+            try {
+                auto pref = next_future.get();
+                if (pref.has_value()) {
+                    std::string lid = pref->resp["lease_id"].as_string();
+                    client_.release_lease(lid);
+                    untrack_lease(lid);
+                }
+            } catch (...) {}
+        }
+    }
+
+    void run_cpu_slot(int slot_id) {
+        struct ThreadExitGuard {
+            NativeWorkerRunner* self;
+            ~ThreadExitGuard() { self->mark_thread_finished(); }
+        } guard{this};
+
+        auto fast_closer = make_fast_konig_sqp_closer();
+
+        while (!should_stop()) {
+            if (!try_claim_job_slot()) break;
+
+            JsonValue resp;
+            try {
+                resp = client_.lease_job(plan_.cpu_caps, args_.families, args_.lease_ttl_sec, args_.allow_auto_wave);
+            } catch (const std::exception& exc) {
+                refund_job_slot();
+                std::fprintf(stderr, "[cpu-%d] lease retry (%s)\n", slot_id, exc.what());
+                sleep_interruptible(2.5);
+                continue;
+            }
+
+            if (!resp.contains("job") || resp["job"].is_null() || !resp["job"].is_object()) {
+                refund_job_slot();
+                if (!args_.allow_auto_wave && args_.max_jobs > 0) break;
+                sleep_interruptible(1.5);
+                continue;
+            }
+
+            std::string lease_id = resp["lease_id"].as_string();
+            track_lease(lease_id);
+
+            const JsonValue& job = resp["job"];
+            int n = static_cast<int>(job["n"].as_int());
+            std::string fam = job["family"].as_string();
+            if (fam.empty()) fam = "mixed_all";
+            std::string stage = job["stage"].as_string();
+            uint64_t seed = static_cast<uint64_t>(std::max<int64_t>(1, job["seed"].as_int(1)));
+            double L_main = get_main_L(n, job);
+            auto t0 = std::chrono::steady_clock::now();
+
+            try {
+                V3LeaseHeartbeater hb(
+                    &client_, lease_id, n,
+                    std::max(25.0, args_.lease_ttl_sec / 4.0),
+                    args_.lease_ttl_sec);
+
+                if (stage == STAGE_CLOSE_CERTIFY) {
+                    JsonValue cands_out = JsonValue::array();
+                    int job_wins = 0;
+                    double best_L = 1e300;
+                    int n_inputs = 0;
+
+                    if (job.contains("input_items") && job["input_items"].is_array()) {
+                        const auto& items = job["input_items"].arr_val;
+                        n_inputs = static_cast<int>(items.size());
+
+                        for (const auto& it : items) {
+                            if (should_stop() || hb.is_canceled() || hb.is_expired()) break;
+                            std::string in_hash = it["graph_hash"].as_string();
+                            auto raw_b = client_.get_blob(it["blob_hash"].as_string());
+                            Layout p_cand = decode_f64_layout(raw_b.data(), raw_b.size(), n);
+                            double L_ref = client_.mirror().get_best_L(n, L_main);
+
+                            CloseResult cl = hybrid_close_candidate_cpp(
+                                p_cand, L_ref, 0.020, 20, 8, 105, args_.cpu_close_budget_sec);
+
+                            best_L = std::min(best_L, cl.L_best);
+                            std::string gh_out = layout_basin_hash(cl.p_best);
+                            std::string bh_out = client_.upload_blob(encode_f64_layout(cl.p_best), n, "f64", true);
+
+                            NativeCertReport cr;
+                            bool beats = false;
+                            // Always run native 106-bit certification check when competitive or beating main
+                            if (cl.L_best < L_main - 1e-10) {
+                                cr = certify_single_candidate_native(n, cl.p_best, L_main);
+                                beats = cr.certified && cr.beats_main;
+                            }
+
+                            std::string ifam = it["family"].as_string();
+                            if (ifam.empty()) ifam = fam;
+
+                            JsonValue entry = JsonValue::object();
+                            entry["n"] = n;
+                            entry["L"] = cl.L_best;
+                            entry["raw_L"] = it["L"].as_double(cl.L_best);
+                            entry["min_gap"] = cl.min_gap;
+                            entry["family"] = ifam;
+                            entry["genome"] = it["genome"].as_string();
+                            entry["graph_hash"] = gh_out;
+                            entry["blob_hash"] = bh_out;
+                            entry["stage"] = STAGE_CLOSE_CERTIFY;
+                            entry["closed"] = true;
+                            entry["certified_literal"] = cr.certified ? cr.L_literal : "";
+                            entry["certified_pandas"] = cr.certified ? cr.L_pandas : "";
+                            entry["beats_main"] = beats;
+                            entry["delta_mm"] = cr.certified ? cr.delta_mm : 0.0;
+                            entry["csv_text"] = beats ? cr.csv_text : "";
+
+                            client_.mirror().mark_basin_closed(n, in_hash);
+                            client_.mirror().mark_basin_closed(n, gh_out);
+                            ckpt_.save_elite(n, cl.p_best, cl.L_best);
+
+                            if (beats) {
+                                if (ckpt_.record_certified_win(n, cr.csv_text, cr.L_double, cr.delta_mm, ifam)) {
+                                    ++job_wins;
+                                }
+                                std::printf("  *** [cpu-%d] CERTIFIED STRICT WIN n=%d (%s): L_lit=%s delta=%.4fmm ***\n",
+                                            slot_id, n, ifam.c_str(),
+                                            cr.L_literal.substr(0, 14).c_str(), cr.delta_mm);
+                                std::fflush(stdout);
+                                JsonValue single_arr = JsonValue::array();
+                                single_arr.push_back(entry);
+                                client_.stream_candidates(lease_id, n, fam, STAGE_CLOSE_CERTIFY, single_arr);
+                            }
+                            cands_out.push_back(std::move(entry));
+                        }
+                    }
+
+                    if (hb.is_expired()) {
+                        untrack_lease(lease_id);
+                        refund_job_slot();
+                        continue;
+                    }
+                    if (hb.is_canceled() && cands_out.arr_val.empty()) {
+                        client_.release_lease(lease_id);
+                        untrack_lease(lease_id);
+                        refund_job_slot();
+                        continue;
+                    }
+
+                    double wall_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    int closed_cnt = static_cast<int>(cands_out.arr_val.size());
+                    JsonValue stats = JsonValue::object();
+                    stats["attempts"] = n_inputs;
+                    stats["stage2_count"] = 0;
+                    stats["cpu_closed"] = closed_cnt;
+                    stats["feasible_count"] = closed_cnt;
+                    stats["wall_sec"] = wall_sec;
+                    stats["throughput"] = static_cast<double>(std::max(1, closed_cnt)) / std::max(1e-6, wall_sec);
+                    stats["best_L"] = (best_L < 1e100) ? best_L : 0.0;
+                    stats["best_delta_L"] = (best_L < 1e100) ? (L_main - best_L) : -999.0;
+
+                    client_.report_job(lease_id, n, fam, STAGE_CLOSE_CERTIFY, cands_out, stats, true);
+                    std::printf("[cpu-%d:close] n=%d closed=%d best_L=%.6f (dL=%+.6f) in %.2fs\n",
+                                slot_id, n, closed_cnt,
+                                (best_L < 1e100 ? best_L : 0.0),
+                                (best_L < 1e100 ? (L_main - best_L) : 0.0),
+                                wall_sec);
+                    std::fflush(stdout);
+                    untrack_lease(lease_id);
+                    record_done(false, job_wins);
+
+                } else if (stage == STAGE_FAMILY_SEARCH) {
+                    int pack_sz = static_cast<int>(job["batch_size"].as_int(64));
+                    if (pack_sz <= 0 || pack_sz > 256) pack_sz = 64;
+                    auto parents = gather_parents(n, resp);
+                    auto known = client_.mirror().get_closed_basins(n);
+                    double best_L_live = client_.mirror().get_best_L(n, L_main);
+
+                    auto res_fs = run_cpu_family_search_cpp(
+                        n, fam, L_main, best_L_live, seed, pack_sz, parents, known,
+                        bank_.layouts.empty() ? nullptr : &bank_,
+                        2, 20, fast_closer);
+
+                    if (hb.is_expired() || hb.is_canceled() || should_stop()) {
+                        if (!hb.is_expired()) client_.release_lease(lease_id);
+                        untrack_lease(lease_id);
+                        refund_job_slot();
+                        continue;
+                    }
+
+                    auto pack_bytes = encode_f32_pack(res_fs.pack, n);
+                    std::string pack_hash = client_.upload_blob(pack_bytes, n, "f32", true);
+
+                    JsonValue fs_cands = JsonValue::array();
+                    int fs_wins = 0;
+                    for (const auto& dc : res_fs.direct_closed) {
+                        std::string bh_dc = client_.upload_blob(encode_f64_layout(dc.p_best), n, "f64", true);
+                        NativeCertReport cr_dc;
+                        bool beats_dc = false;
+                        if (dc.L_best < L_main - 1e-10) {
+                            cr_dc = certify_single_candidate_native(n, dc.p_best, L_main);
+                            beats_dc = cr_dc.certified && cr_dc.beats_main;
+                        }
+                        JsonValue entry = JsonValue::object();
+                        entry["n"] = n;
+                        entry["L"] = dc.L_best;
+                        entry["raw_L"] = dc.L_best;
+                        entry["min_gap"] = dc.min_gap;
+                        entry["family"] = fam;
+                        entry["genome"] = dc.genome;
+                        entry["graph_hash"] = dc.graph_hash;
+                        entry["blob_hash"] = bh_dc;
+                        entry["stage"] = STAGE_FAMILY_SEARCH;
+                        entry["closed"] = true;
+                        entry["certified_literal"] = cr_dc.certified ? cr_dc.L_literal : "";
+                        entry["certified_pandas"] = cr_dc.certified ? cr_dc.L_pandas : "";
+                        entry["beats_main"] = beats_dc;
+                        entry["delta_mm"] = cr_dc.certified ? cr_dc.delta_mm : 0.0;
+                        entry["csv_text"] = beats_dc ? cr_dc.csv_text : "";
+
+                        client_.mirror().mark_basin_closed(n, dc.graph_hash);
+                        ckpt_.save_elite(n, dc.p_best, dc.L_best);
+                        if (beats_dc) {
+                            if (ckpt_.record_certified_win(n, cr_dc.csv_text, cr_dc.L_double, cr_dc.delta_mm, fam)) {
+                                ++fs_wins;
+                            }
+                            std::printf("  *** [cpu-%d] CERTIFIED STRICT WIN (direct Konig+SQP) n=%d (%s): L_lit=%s delta=%.4fmm ***\n",
+                                        slot_id, n, fam.c_str(),
+                                        cr_dc.L_literal.substr(0, 14).c_str(), cr_dc.delta_mm);
+                            std::fflush(stdout);
+                        }
+                        fs_cands.push_back(std::move(entry));
+                    }
+
+                    double wall_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    int seed_count = static_cast<int>(res_fs.pack.size());
+                    JsonValue stats = JsonValue::object();
+                    stats["attempts"] = res_fs.attempts;
+                    stats["stage2_count"] = 0;
+                    stats["cpu_closed"] = static_cast<int>(fs_cands.arr_val.size());
+                    stats["feasible_count"] = seed_count;
+                    stats["wall_sec"] = wall_sec;
+                    stats["throughput"] = static_cast<double>(res_fs.attempts) / std::max(1e-6, wall_sec);
+                    stats["best_L"] = res_fs.seed_best_L;
+                    stats["best_delta_L"] = L_main - res_fs.seed_best_L;
+
+                    client_.report_job(
+                        lease_id, n, fam, STAGE_FAMILY_SEARCH, fs_cands, stats,
+                        true, pack_hash, seed_count, res_fs.seed_best_L);
+
+                    std::printf("[cpu-%d:family] n=%d fam=%s seeds=%d direct_sqp=%zu (dedup_skip=%d) est_L=%.4f in %.2fs -> queued GPU pack\n",
+                                slot_id, n, fam.c_str(), seed_count,
+                                fs_cands.arr_val.size(), res_fs.skipped_known_basins,
+                                res_fs.seed_best_L, wall_sec);
+                    std::fflush(stdout);
+                    untrack_lease(lease_id);
+                    record_done(false, fs_wins);
+                } else {
+                    client_.release_lease(lease_id);
+                    untrack_lease(lease_id);
+                    refund_job_slot();
+                }
+            } catch (const std::exception& exc) {
+                std::fprintf(stderr, "[cpu-%d] job error on n=%d (%s): %s\n",
+                             slot_id, n, stage.c_str(), exc.what());
+                client_.release_lease(lease_id);
+                untrack_lease(lease_id);
+                refund_job_slot();
+            }
+        }
+    }
+
+    FamilyForgeV3Client& client_;
+    LocalCheckpointManager& ckpt_;
+    WorkerPlan plan_;
+    const MainBank& bank_;
+    WorkerArgs args_;
+
+    std::atomic<bool> stop_{false};
+    std::mutex mu_;
+    std::set<std::string> active_leases_;
+    int claimed_jobs_ = 0;
+    int completed_jobs_ = 0;
+    int gpu_jobs_ = 0;
+    int cpu_jobs_ = 0;
+    int certified_wins_ = 0;
+    int finished_threads_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Deterministic In-Process Native Benchmark Suite (`--self-bench <out.json>`)
+// ---------------------------------------------------------------------------
+MainBank make_synthetic_bank() {
+    MainBank b;
+    for (int n = 1; n <= 200; ++n) {
+        int k = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(n))));
+        Layout p(n);
+        for (int i = 0; i < n; ++i) {
+            p[i] = {(i % k) - 0.5 * (k - 1), (i / k) - 0.5 * (k - 1), 0.0};
+        }
+        b.sides[n] = bounding_extent(p);
+        b.layouts[n] = std::move(p);
+    }
+    return b;
+}
+
+int run_self_benchmark(const WorkerArgs& args) {
+    auto csv_path = resolve_merged_csv_path(args.merged_csv);
+    auto t0 = std::chrono::steady_clock::now();
+    MainBank bank = std::filesystem::exists(csv_path)
+        ? load_main_merged_csv(csv_path.string())
+        : make_synthetic_bank();
+    double load_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+    JsonValue out = JsonValue::object();
+    out["merged_load_sec"] = load_sec;
+    out["official_score"] = bank.official_score;
+
+    // 1. CPU family_search on n=147 (64-seed pack, matched seed=101)
+    std::vector<Layout> parents147 = {
+        bank.layouts.at(147), bank.layouts.at(148), bank.layouts.at(172), bank.layouts.at(124)
+    };
+    double L147 = bank.sides.at(147);
+
+    auto fast_closer = make_fast_konig_sqp_closer();
+    auto t_dual = std::chrono::steady_clock::now();
+    auto fs_dual = run_cpu_family_search_cpp(
+        147, "dual_axis_konig", L147, L147, 101, 64, parents147, {}, &bank, 2, 20, fast_closer);
+    double dual_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dual).count();
+
+    auto t_tri = std::chrono::steady_clock::now();
+    auto fs_tri = run_cpu_family_search_cpp(
+        147, "soft_triple_konig", L147, L147, 101, 64, parents147, {}, &bank, 2, 20, fast_closer);
+    double tri_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_tri).count();
+
+    out["cpu_family_dual_axis_n147_sec"] = dual_sec;
+    out["cpu_family_dual_axis_n147_best_L"] = fs_dual.seed_best_L;
+    out["cpu_family_soft_triple_n147_sec"] = tri_sec;
+    out["cpu_family_soft_triple_n147_best_L"] = fs_tri.seed_best_L;
+
+    // 2. Pure CUDA GPU Stage 1 & Stage 2 on n=147 (matched B1=1024, steps=280; B2=64, 6x24)
+    if (cuda_is_available_native()) {
+        auto prof = detect_cuda_profile_native(147, 0);
+        prof.stage1_steps = 280;
+        prof.stage2_alm_outer = 6;
+        prof.stage2_lbfgs_iters = 24;
+
+        // Warmup CUDA context + scratch pool once
+        (void)relax_stage1_only_cuda(fs_dual.pack, L147, prof, 128, 16, 7ULL);
+        (void)relax_stage2_only_cuda({fs_dual.pack[0]}, L147, prof);
+
+        auto t_s1 = std::chrono::steady_clock::now();
+        auto s1 = relax_stage1_only_cuda(fs_dual.pack, L147, prof, 1024, 64, 101ULL);
+        double s1_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_s1).count();
+
+        auto t_s2 = std::chrono::steady_clock::now();
+        auto s2 = relax_stage2_only_cuda(s1.p_top, L147, prof);
+        double s2_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_s2).count();
+
+        out["gpu_name"] = prof.name;
+        out["gpu_stage1_n147_B1024_sec"] = s1_sec;
+        out["gpu_stage1_n147_layouts_per_sec"] = 1024.0 / std::max(1e-6, s1_sec);
+        out["gpu_stage1_n147_best_L"] = s1.L_top[0];
+        out["gpu_stage2_n147_B64_sec"] = s2_sec;
+        out["gpu_stage2_n147_layouts_per_sec"] = 64.0 / std::max(1e-6, s2_sec);
+        out["gpu_stage2_n147_best_L"] = s2.L_top[0];
+        out["gpu_stage2_n147_max_ov"] = sat_max_overlap(s2.p_top[0]);
+    }
+
+    // 3. CPU Exact Closer (`hybrid_close_candidate_cpp`) on perturbed n=26, n=39, n=147 + CSV certification
+    JsonValue close_arr = JsonValue::array();
+    for (int n_test : {26, 39, 147}) {
+        Layout pert = center_box(bank.layouts.at(n_test)).first;
+        for (auto& s : pert) { s.x *= 0.996; s.y *= 0.996; }
+        double L_m = bank.sides.at(n_test);
+        auto tc = std::chrono::steady_clock::now();
+        auto cl = hybrid_close_candidate_cpp(pert, L_m, 0.020, 20, 8, 105, 12.0);
+        double c_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc).count();
+        auto cert = certify_single_candidate_native(n_test, cl.p_best, L_m + 0.05);
+
+        JsonValue item = JsonValue::object();
+        item["n"] = n_test;
+        item["main_L"] = L_m;
+        item["closed_L"] = cl.L_best;
+        item["min_gap"] = cl.min_gap;
+        item["sec"] = c_sec;
+        item["native_certified"] = cert.certified;
+        item["L_literal"] = cert.L_literal;
+        item["csv_text"] = cert.csv_text;
+        close_arr.push_back(std::move(item));
+    }
+    out["cpu_close_cases"] = std::move(close_arr);
+
+    std::ofstream f(args.self_bench_out, std::ios::binary | std::ios::trunc);
+    std::string dumped = out.dump();
+    f.write(dumped.data(), static_cast<std::streamsize>(dumped.size()));
+    f.close();
+    std::printf("[v3-native] Self-benchmark written to %s\n", args.self_bench_out.c_str());
+    return 0;
+}
+
+void print_usage(const char* prog) {
+    std::printf(
+        "Usage: %s [options]\n"
+        "  --server-url <url>         FamilyForge v3 server URL (default: env FAMILYFORGE_URL or http://127.0.0.1:18379)\n"
+        "  --auth-token <token>       Bearer token (default: env FAMILYFORGE_TOKEN / AUTH_TOKEN)\n"
+        "  --checkpoint-dir <dir>     Local blob cache & elite checkpoint directory (default: ./forge_ckpt)\n"
+        "  --worker-id <id>           Explicit worker ID\n"
+        "  --role <role>              auto | gpu | cpu | hybrid | comma-separated stages\n"
+        "  --cpu-workers <N>          Number of native C++ CPU worker threads (default: auto)\n"
+        "  --device <dev>             cuda | cuda:0 | cpu\n"
+        "  --merged-csv <path>        Path to baseline baseline.csv\n"
+        "  --families <csv>           Optional comma-separated family filter\n"
+        "  --batch-size <B>           Stage-1 GPU batch size override\n"
+        "  --lease-ttl <sec>          Lease TTL in seconds (default: 600)\n"
+        "  --cpu-close-budget <sec>   Per-candidate CPU close budget in seconds (default: 32.0)\n"
+        "  --max-jobs <N>             Stop after N completed jobs (0 = run continuously)\n"
+        "  --no-auto-wave             Disable server UCB auto-wave synthesis when queue is empty\n"
+        "  --no-seed-targets          Skip initial target seeding check\n"
+        "  --self-bench <json_path>   Run deterministic pure-C++/CUDA benchmark suite and write JSON\n",
+        prog);
+}
+
+}  // namespace
+}  // namespace ff
+
+int main(int argc, char** argv) {
+    using namespace ff;
+
+    WorkerArgs args;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next_val = [&]() -> std::string {
+            if (i + 1 >= argc) throw std::runtime_error("Missing value for argument " + a);
+            return std::string(argv[++i]);
+        };
+        if (a == "--help" || a == "-h") {
+            print_usage(argv[0]);
+            return 0;
+        } else if (a == "--server-url") {
+            args.server_url = next_val();
+        } else if (a == "--auth-token") {
+            args.auth_token = next_val();
+        } else if (a == "--checkpoint-dir") {
+            args.checkpoint_dir = next_val();
+        } else if (a == "--worker-id") {
+            args.worker_id = next_val();
+        } else if (a == "--role") {
+            args.role = next_val();
+        } else if (a == "--cpu-workers") {
+            args.cpu_workers = std::stoi(next_val());
+        } else if (a == "--device") {
+            args.device_str = next_val();
+        } else if (a == "--merged-csv") {
+            args.merged_csv = next_val();
+        } else if (a == "--families") {
+            args.families = split_csv_list(next_val());
+        } else if (a == "--batch-size") {
+            args.batch_size = std::stoi(next_val());
+        } else if (a == "--lease-ttl") {
+            args.lease_ttl_sec = std::stoi(next_val());
+        } else if (a == "--cpu-close-budget") {
+            args.cpu_close_budget_sec = std::stod(next_val());
+        } else if (a == "--max-jobs") {
+            args.max_jobs = std::stoi(next_val());
+        } else if (a == "--no-auto-wave") {
+            args.allow_auto_wave = false;
+        } else if (a == "--no-seed-targets") {
+            args.seed_targets_if_empty = false;
+        } else if (a == "--self-bench") {
+            args.self_bench_out = next_val();
+        } else if (a == "--enable-mps") {
+            // Accepted for CLI compatibility with Python worker
+        } else if (a == "--hf-repo-id" || a == "--hf-token") {
+            (void)next_val();  // Accepted for CLI compatibility
+        } else {
+            std::fprintf(stderr, "Unknown argument: %s\n", a.c_str());
+            print_usage(argv[0]);
+            return 2;
+        }
+    }
+
+    try {
+        if (!args.self_bench_out.empty()) {
+            return run_self_benchmark(args);
+        }
+
+        if (args.auth_token.empty()) {
+            std::fprintf(stderr, "Error: --auth-token (or env FAMILYFORGE_TOKEN / AUTH_TOKEN) is required.\n");
+            return 2;
+        }
+
+        std::signal(SIGINT, on_posix_signal);
+        std::signal(SIGTERM, on_posix_signal);
+#ifdef _WIN32
+        SetConsoleCtrlHandler(on_win_ctrl, TRUE);
+#endif
+
+        WorkerPlan plan = resolve_worker_plan_native(args);
+        if (args.worker_id.empty()) {
+            auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            std::string dl = plan.device_label.substr(0, std::min<size_t>(18, plan.device_label.size()));
+            args.worker_id = get_hostname_str() + "-native-" + dl + "-" + std::to_string(now_s % 100000);
+        }
+
+        LocalCheckpointManager ckpt(args.checkpoint_dir);
+        JsonValue primary_caps = !plan.gpu_roles.empty() ? plan.gpu_caps : plan.cpu_caps;
+        FamilyForgeV3Client client(
+            args.server_url,
+            args.auth_token,
+            args.checkpoint_dir,
+            args.worker_id,
+            plan.device_label,
+            primary_caps);
+
+        if (!client.health()) {
+            throw std::runtime_error("FamilyForge v3 server health check failed: " + args.server_url);
+        }
+
+        MainBank bank;
+        auto csv_path = resolve_merged_csv_path(args.merged_csv);
+        if (std::filesystem::exists(csv_path)) {
+            bank = load_main_merged_csv(csv_path.string());
+        }
+
+        if (args.seed_targets_if_empty && !bank.layouts.empty()) {
+            seed_server_targets_if_needed(client, bank);
+        }
+
+        auto join_roles = [](const std::vector<std::string>& r) {
+            std::string s = "[";
+            for (size_t i = 0; i < r.size(); ++i) {
+                if (i) s += ", ";
+                s += r[i];
+            }
+            return s + "]";
+        };
+
+        std::printf("[v3-native] Connected to %s as %s\n"
+                    "            GPU roles=%s (%s) | CPU roles=%s (%d threads / %d cores) | main_bank=%zu\n",
+                    args.server_url.c_str(),
+                    args.worker_id.c_str(),
+                    join_roles(plan.gpu_roles).c_str(),
+                    plan.device_label.c_str(),
+                    join_roles(plan.cpu_roles).c_str(),
+                    plan.cpu_workers,
+                    plan.total_cores,
+                    bank.layouts.size());
+        std::fflush(stdout);
+
+        NativeWorkerRunner runner(client, ckpt, plan, bank, args);
+        JsonValue summary = runner.run();
+        std::printf("[v3-native] Summary: %s\n", summary.dump().c_str());
+        std::fflush(stdout);
+        return 0;
+    } catch (const std::exception& exc) {
+        std::fprintf(stderr, "[v3-native] Fatal error: %s\n", exc.what());
+        return 1;
+    }
+}

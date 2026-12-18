@@ -1,0 +1,87 @@
+cmake_minimum_required(VERSION 3.22)
+project(familyforge_v3_native LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(MSVC)
+    add_compile_definitions(NOMINMAX _CRT_SECURE_NO_WARNINGS)
+    add_compile_options(
+        $<$<COMPILE_LANGUAGE:CXX>:/W3>
+        $<$<COMPILE_LANGUAGE:CXX>:/EHsc>
+        $<$<COMPILE_LANGUAGE:CXX>:/O2>
+        $<$<COMPILE_LANGUAGE:CUDA>:-O3>
+    )
+else()
+    add_compile_options(
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall>
+        $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
+        $<$<COMPILE_LANGUAGE:CXX>:-O3>
+        $<$<COMPILE_LANGUAGE:CUDA>:-O3>
+    )
+endif()
+
+option(FF_ENABLE_CUDA "Build pure CUDA C++ GPU Stage 1 & Stage 2 relaxer" ON)
+
+if(FF_ENABLE_CUDA)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+        set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89" CACHE STRING "Target CUDA architectures")
+    endif()
+    if(MSVC AND NOT CMAKE_CUDA_FLAGS MATCHES "allow-unsupported-compiler")
+        set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -allow-unsupported-compiler -Xcompiler=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -Xcompiler=/EHsc")
+    endif()
+    include(CheckLanguage)
+    check_language(CUDA)
+    if(CMAKE_CUDA_COMPILER)
+        enable_language(CUDA)
+        set(CMAKE_CUDA_STANDARD 17)
+        set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+        if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+            set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89")
+        endif()
+        find_package(CUDAToolkit REQUIRED)
+        add_compile_definitions(FF_HAS_CUDA=1)
+        message(STATUS "FamilyForge Native: CUDA enabled (${CMAKE_CUDA_COMPILER}, archs=${CMAKE_CUDA_ARCHITECTURES})")
+    else()
+        message(WARNING "FamilyForge Native: CUDA compiler not found; building CPU-only worker.")
+        set(FF_ENABLE_CUDA OFF)
+    endif()
+endif()
+
+add_library(ff_core STATIC
+    src/sha256.cpp
+    src/gzip.cpp
+    src/json.cpp
+    src/geometry.cpp
+    src/csv_cert.cpp
+    src/http_client.cpp
+    src/v3_client.cpp
+    src/konig_splice.cpp
+    src/families_cpu.cpp
+    src/close_cpu.cpp
+)
+target_include_directories(ff_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+if(FF_ENABLE_CUDA)
+    target_sources(ff_core PRIVATE cuda/relax_cuda.cu)
+    target_link_libraries(ff_core PUBLIC CUDA::cudart_static)
+else()
+    target_sources(ff_core PRIVATE src/cuda_stub.cpp)
+endif()
+
+if(WIN32)
+    target_link_libraries(ff_core PUBLIC winhttp ws2_32)
+else()
+    find_package(CURL REQUIRED)
+    find_package(Threads REQUIRED)
+    target_link_libraries(ff_core PUBLIC CURL::libcurl Threads::Threads)
+endif()
+
+add_executable(familyforge_v3_native src/worker_main.cpp)
+target_link_libraries(familyforge_v3_native PRIVATE ff_core)
+
+enable_testing()
+add_executable(ff_native_core_tests tests/test_native_core.cpp)
+target_link_libraries(ff_native_core_tests PRIVATE ff_core)
+add_test(NAME ff_native_core_tests COMMAND ff_native_core_tests)

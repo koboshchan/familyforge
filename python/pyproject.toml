@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "familyforge"
+version = "0.3.0"
+description = "Reference Python/PyTorch worker and client for the FamilyForge v3 distributed packing solver"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.11",
+    "torch>=2.1",
+    "mpmath>=1.3",
+    "pandas>=2.0",
+]
+
+[project.scripts]
+familyforge-worker = "familyforge.worker:main"

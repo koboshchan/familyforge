@@ -1,0 +1,593 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"math"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+)
+
+func makeRawBlobF64(n int, seed float64) []byte {
+	buf := make([]byte, n*3*8)
+	for i := 0; i < n*3; i++ {
+		binary.LittleEndian.PutUint64(buf[i*8:], math.Float64bits(seed+float64(i)*0.01))
+	}
+	return buf
+}
+
+func makeRawBlobF32Batch(k, n int) []byte {
+	buf := make([]byte, k*n*3*4)
+	for i := 0; i < k*n*3; i++ {
+		binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(float32(i)*0.005))
+	}
+	return buf
+}
+
+func TestV3StagedPipelineFP64RoutingBasinDedupAndSync(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 16, 20, 0, 0, 0, time.UTC)
+	s := NewStateWithDir(map[string]string{}, "sharedTok", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, false)
+	s.Now = func() time.Time { return now }
+	mux := s.buildMux()
+
+	doJSON := func(method, path, wid string, body any) *httptest.ResponseRecorder {
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		req.Header.Set("Authorization", "Bearer sharedTok")
+		if wid != "" {
+			req.Header.Set("X-Worker-ID", wid)
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		return w
+	}
+
+	uploadBlob := func(query string, raw []byte, useGzip bool) string {
+		payload := raw
+		if useGzip {
+			var err error
+			payload, err = GzipBytes(raw)
+			if err != nil {
+				t.Fatalf("gzip failed: %v", err)
+			}
+		}
+		req := httptest.NewRequest("POST", "/api/v3/blobs?"+query, bytes.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer sharedTok")
+		if useGzip {
+			req.Header.Set("Content-Encoding", "gzip")
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if w.Code != 200 {
+			t.Fatalf("blob upload failed (%d): %s", w.Code, w.Body.String())
+		}
+		var out struct {
+			BlobHash string `json:"blob_hash"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return out.BlobHash
+	}
+
+	// 1. Seed target n=101 + one CPU family_search job
+	tr := true
+	w := doJSON("POST", "/api/v3/targets/seed", "admin", V3SeedRequest{
+		Targets: []V3TargetSeedItem{
+			{N: 101, MainL: 10.625, Tier: "k2_plus_1_bump", Priority: 120.0, Families: []string{"bui_mcclenagan_trapezoid"}},
+		},
+		Jobs: []V3JobSeedSpec{
+			{Stage: StageFamilySearch, N: 101, Family: "bui_mcclenagan_trapezoid", Seed: 1, BatchSize: 32, Priority: 120.0, MainL: 10.625},
+		},
+		EnableAutoWave: &tr,
+	})
+	if w.Code != 200 {
+		t.Fatalf("v3 seed failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 2. Mac CPU worker leases family_search, uploads gzipped f32 seed pack, and reports
+	w = doJSON("POST", "/api/v3/lease", "mac-m3", V3LeaseRequest{
+		WorkerID:   "mac-m3",
+		DeviceType: "Apple_M3_Max",
+		Capabilities: &WorkerCapabilities{
+			Roles:        []string{StageCloseCertify, StageFamilySearch},
+			Backend:      "cpu",
+			SupportsFP64: true,
+			CPUCores:     14,
+		},
+	})
+	var lMac struct {
+		Job     *V3Job `json:"job"`
+		LeaseID string `json:"lease_id"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &lMac)
+	if lMac.Job == nil || lMac.Job.Stage != StageFamilySearch || lMac.Job.N != 101 {
+		t.Fatalf("expected Mac to lease family_search n=101, got %+v", lMac.Job)
+	}
+
+	seedPackHash := uploadBlob("n=101&dtype=f32", makeRawBlobF32Batch(32, 101), true)
+	w = doJSON("POST", "/api/v3/report", "mac-m3", V3ReportRequest{
+		LeaseID:      lMac.LeaseID,
+		WorkerID:     "mac-m3",
+		N:            101,
+		Family:       "bui_mcclenagan_trapezoid",
+		Stage:        StageFamilySearch,
+		Complete:     true,
+		SeedBlobHash: seedPackHash,
+		SeedCount:    32,
+		SeedBestL:    10.71,
+		Stats:        &ReportStats{Attempts: 32, WallSec: 0.4, Throughput: 80},
+	})
+	if w.Code != 200 {
+		t.Fatalf("family_search report failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 3. Register an A100 (high FP64) AND an RTX 4070S (low FP64)
+	// First, 4070S leases -> MUST receive the CPU-generated squeeze_broad seed-pack job!
+	w = doJSON("POST", "/api/v3/lease", "desktop-4070s", V3LeaseRequest{
+		WorkerID:   "desktop-4070s",
+		DeviceType: "RTX_4070_SUPER",
+		Capabilities: &WorkerCapabilities{
+			Roles:        []string{StageSqueezeBroad, StageSqueezeRefine},
+			Backend:      "cuda",
+			VRAMGB:       12.0,
+			FP64TFLOPS:   0.55,
+			SupportsFP64: true,
+		},
+	})
+	var l4070 struct {
+		Job     *V3Job `json:"job"`
+		LeaseID string `json:"lease_id"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &l4070)
+	if l4070.Job == nil || l4070.Job.Stage != StageSqueezeBroad || l4070.Job.SeedBlobHash != seedPackHash {
+		t.Fatalf("expected 4070S to lease CPU seed-pack squeeze_broad, got %+v", l4070.Job)
+	}
+
+	// Verify gzip download of seed pack works
+	dlReq := httptest.NewRequest("GET", "/api/v3/blobs/"+seedPackHash, nil)
+	dlReq.Header.Set("Authorization", "Bearer sharedTok")
+	dlReq.Header.Set("Accept-Encoding", "gzip")
+	dlRec := httptest.NewRecorder()
+	mux.ServeHTTP(dlRec, dlReq)
+	if dlRec.Code != 200 || dlRec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected gzipped blob response, code=%d hdr=%s", dlRec.Code, dlRec.Header().Get("Content-Encoding"))
+	}
+	rawSeedBack, err := MaybeGunzip(dlRec.Body.Bytes())
+	if err != nil || len(rawSeedBack) != 32*101*12 {
+		t.Fatalf("gunzip mismatch: len=%d err=%v", len(rawSeedBack), err)
+	}
+
+	// 4070S reports 2 Stage-1 survivors (plus 1 duplicate graph_hash) -> RefineBuffer[101] gets 2 items!
+	b1 := uploadBlob("n=101&dtype=f64", makeRawBlobF64(101, 1.0), true)
+	b2 := uploadBlob("n=101&dtype=f64", makeRawBlobF64(101, 2.0), false)
+	w = doJSON("POST", "/api/v3/report", "desktop-4070s", V3ReportRequest{
+		LeaseID:  l4070.LeaseID,
+		WorkerID: "desktop-4070s",
+		N:        101,
+		Family:   "bui_mcclenagan_trapezoid",
+		Stage:    StageSqueezeBroad,
+		Complete: true,
+		Candidates: []EliteCandidate{
+			{L: 10.640, RawL: 10.640, GraphHash: "basin_101_a", BlobHash: b1, Family: "bui_mcclenagan_trapezoid"},
+			{L: 10.655, RawL: 10.655, GraphHash: "basin_101_b", BlobHash: b2, Family: "bui_mcclenagan_trapezoid"},
+		},
+		Stats: &ReportStats{Attempts: 2048, WallSec: 2.0, Throughput: 1024},
+	})
+	if w.Code != 200 {
+		t.Fatalf("squeeze_broad report failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 4. Advance clock 10s (>= DefaultRefineMaxWaitS) and bring Colab A100 online!
+	// A100 leases -> MUST receive aggregated squeeze_refine job with BOTH items!
+	now = now.Add(10 * time.Second)
+	w = doJSON("POST", "/api/v3/lease", "colab-a100", V3LeaseRequest{
+		WorkerID:   "colab-a100",
+		DeviceType: "NVIDIA_A100_40GB",
+		Capabilities: &WorkerCapabilities{
+			Roles:        []string{StageSqueezeRefine, StageSqueezeBroad},
+			Backend:      "cuda",
+			VRAMGB:       40.0,
+			FP64TFLOPS:   9.7,
+			SupportsFP64: true,
+		},
+	})
+	var lA100 struct {
+		Job     *V3Job `json:"job"`
+		LeaseID string `json:"lease_id"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &lA100)
+	if lA100.Job == nil || lA100.Job.Stage != StageSqueezeRefine || len(lA100.Job.InputItems) != 2 {
+		t.Fatalf("expected A100 to lease aggregated squeeze_refine (2 items), got %+v", lA100.Job)
+	}
+
+	// Test graceful release on SIGINT: A100 releases lease -> items return to RefineBuffer, RequeueCount stays 0!
+	w = doJSON("POST", "/api/v3/release", "colab-a100", V3ReleaseRequest{LeaseID: lA100.LeaseID, WorkerID: "colab-a100"})
+	if w.Code != 200 {
+		t.Fatalf("release failed: %d", w.Code)
+	}
+
+	// While A100 is online (high FP64 active!), 4070S asks for work -> MUST NOT steal squeeze_refine from A100; gets auto-wave squeeze_broad instead!
+	w = doJSON("POST", "/api/v3/lease", "desktop-4070s", V3LeaseRequest{
+		WorkerID:   "desktop-4070s",
+		DeviceType: "RTX_4070_SUPER",
+		Capabilities: &WorkerCapabilities{
+			Roles:        []string{StageSqueezeBroad, StageSqueezeRefine},
+			Backend:      "cuda",
+			VRAMGB:       12.0,
+			FP64TFLOPS:   0.55,
+			SupportsFP64: true,
+		},
+	})
+	var l4070Second struct {
+		Job *V3Job `json:"job"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &l4070Second)
+	if l4070Second.Job == nil || l4070Second.Job.Stage != StageSqueezeBroad {
+		t.Fatalf("expected 4070S to leave squeeze_refine for online A100 and take squeeze_broad, got %+v", l4070Second.Job)
+	}
+
+	// A100 re-leases squeeze_refine and reports Stage-2 FP64 results -> auto-enqueues close_certify!
+	w = doJSON("POST", "/api/v3/lease", "colab-a100", V3LeaseRequest{
+		WorkerID: "colab-a100",
+		Capabilities: &WorkerCapabilities{
+			Roles:        []string{StageSqueezeRefine, StageSqueezeBroad},
+			Backend:      "cuda",
+			VRAMGB:       40.0,
+			FP64TFLOPS:   9.7,
+			SupportsFP64: true,
+		},
+	})
+	_ = json.Unmarshal(w.Body.Bytes(), &lA100)
+	if lA100.Job == nil || lA100.Job.Stage != StageSqueezeRefine {
+		t.Fatalf("expected A100 to re-lease squeeze_refine, got %+v", lA100.Job)
+	}
+
+	bRef := uploadBlob("n=101&dtype=f64", makeRawBlobF64(101, 3.0), true)
+	w = doJSON("POST", "/api/v3/report", "colab-a100", V3ReportRequest{
+		LeaseID:  lA100.LeaseID,
+		WorkerID: "colab-a100",
+		N:        101,
+		Family:   "bui_mcclenagan_trapezoid",
+		Stage:    StageSqueezeRefine,
+		Complete: true,
+		Candidates: []EliteCandidate{
+			{L: 10.628, RawL: 10.640, MinGap: 1e-12, GraphHash: "basin_101_a", BlobHash: bRef, Family: "bui_mcclenagan_trapezoid"},
+		},
+		Stats: &ReportStats{Attempts: 2, Stage2Count: 2, FeasibleCount: 2, WallSec: 0.5, BestL: 10.628},
+	})
+	if w.Code != 200 {
+		t.Fatalf("squeeze_refine report failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 5. Start a background long-poll /api/v3/sync listener BEFORE Mac closes & certifies a strict win!
+	var syncWG sync.WaitGroup
+	var syncEvents []SyncEvent
+	startSeq := s.Events.CurrentSeq()
+	syncWG.Add(1)
+	go func() {
+		defer syncWG.Done()
+		req := httptest.NewRequest("GET", "/api/v3/sync?since="+itoa(int(startSeq))+"&wait=5", nil)
+		req.Header.Set("Authorization", "Bearer sharedTok")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		var out struct {
+			Events []SyncEvent `json:"events"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		syncEvents = out.Events
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	// Mac CPU leases -> MUST prioritize close_certify over family_search!
+	w = doJSON("POST", "/api/v3/lease", "mac-m3", V3LeaseRequest{
+		WorkerID: "mac-m3",
+		Capabilities: &WorkerCapabilities{
+			Roles:        []string{StageCloseCertify, StageFamilySearch},
+			Backend:      "cpu",
+			SupportsFP64: true,
+		},
+	})
+	var lClose struct {
+		Job     *V3Job `json:"job"`
+		LeaseID string `json:"lease_id"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &lClose)
+	if lClose.Job == nil || lClose.Job.Stage != StageCloseCertify || len(lClose.Job.InputItems) != 1 {
+		t.Fatalf("expected Mac to lease close_certify, got %+v", lClose.Job)
+	}
+
+	bClosed := uploadBlob("n=101&dtype=f64", makeRawBlobF64(101, 4.0), true)
+	csvWin := "id,x,y,deg\n101_0,s0.0,s0.0,s0.0\n"
+	w = doJSON("POST", "/api/v3/report", "mac-m3", V3ReportRequest{
+		LeaseID:  lClose.LeaseID,
+		WorkerID: "mac-m3",
+		N:        101,
+		Family:   "bui_mcclenagan_trapezoid",
+		Stage:    StageCloseCertify,
+		Complete: true,
+		Candidates: []EliteCandidate{
+			{
+				L:                10.621,
+				RawL:             10.628,
+				MinGap:           1e-12,
+				GraphHash:        "basin_101_a_closed",
+				BlobHash:         bClosed,
+				Family:           "bui_mcclenagan_trapezoid",
+				Closed:           true,
+				BeatsMain:        true,
+				DeltaMM:          4.0,
+				CertifiedLiteral: "10.6210000000",
+				CertifiedPandas:  "10.6210000000",
+				CSVText:          csvWin,
+			},
+		},
+		Stats: &ReportStats{Attempts: 1, CPUClosed: 1, FeasibleCount: 1, WallSec: 2.1, BestL: 10.621},
+	})
+	if w.Code != 200 {
+		t.Fatalf("close_certify report failed: %d %s", w.Code, w.Body.String())
+	}
+
+	syncWG.Wait()
+	if len(syncEvents) == 0 {
+		t.Fatalf("expected live /api/v3/sync long-poll to wake immediately on certified win!")
+	}
+
+	// 6. Basin Dedup Check: reporting basin_101_a again at worse/equal L MUST NOT enqueue another close_certify job!
+	w = doJSON("POST", "/api/v3/candidates", "colab-a100", V3StreamCandidatesRequest{
+		WorkerID: "colab-a100",
+		N:        101,
+		Family:   "bui_mcclenagan_trapezoid",
+		Stage:    StageSqueezeRefine,
+		Candidates: []EliteCandidate{
+			{L: 10.628, RawL: 10.640, GraphHash: "basin_101_a", BlobHash: bRef, Family: "bui_mcclenagan_trapezoid"},
+		},
+	})
+	var dupResp struct {
+		EnqueuedDownstream int `json:"enqueued_downstream"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &dupResp)
+	if dupResp.EnqueuedDownstream != 0 {
+		t.Fatalf("expected basin_101_a duplicate to be skipped by basin dedup, got enqueued=%d", dupResp.EnqueuedDownstream)
+	}
+
+	// 7. Legacy v2 client querying /api/v2/elites?n=101 MUST receive hydrated coords_b64 from the v3 win!
+	v2Req := httptest.NewRequest("GET", "/api/v2/elites?n=101", nil)
+	v2Req.Header.Set("Authorization", "Bearer sharedTok")
+	v2Rec := httptest.NewRecorder()
+	mux.ServeHTTP(v2Rec, v2Req)
+	var v2El struct {
+		Elites []EliteCandidate `json:"elites"`
+	}
+	_ = json.Unmarshal(v2Rec.Body.Bytes(), &v2El)
+	if len(v2El.Elites) == 0 || v2El.Elites[0].CoordsB64 == "" {
+		t.Fatalf("expected v2 elites endpoint to hydrate coords_b64 from v3 blob store")
+	}
+
+	// 8. Flush snapshot, reload from disk, and verify WAL + snapshot durability
+	if err := s.FlushSnapshot(); err != nil {
+		t.Fatalf("FlushSnapshot failed: %v", err)
+	}
+	sReload := NewStateWithDir(map[string]string{}, "sharedTok", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, false)
+	if len(sReload.V2.CertifiedWins) != 1 || sReload.V2.CertifiedWins[101].CSVText == "" {
+		t.Fatalf("reloaded v3 state missing certified win or CSVText")
+	}
+	if br := sReload.Basins[101]["basin_101_a"]; br == nil || br.Status != BasinClosed {
+		t.Fatalf("reloaded v3 state lost pre-close basin_101_a closed status: %+v", br)
+	}
+}
+
+func itoa(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(buf[i:])
+}
+
+func TestLiveProductionV2StateCopyMigration(t *testing.T) {
+	liveFile := os.Getenv("FAMILYFORGE_TEST_V2_SNAPSHOT")
+	if liveFile == "" {
+		t.Skip("FAMILYFORGE_TEST_V2_SNAPSHOT not set")
+	}
+	raw, err := os.ReadFile(liveFile)
+	if err != nil {
+		t.Skipf("live state file %s not accessible in this environment: %v", liveFile, err)
+	}
+	dir := t.TempDir()
+	v2Copy := filepath.Join(dir, "forge_v2_state.json")
+	if err := os.WriteFile(v2Copy, raw, 0600); err != nil {
+		t.Fatalf("copy failed: %v", err)
+	}
+
+	s := NewStateWithDir(map[string]string{}, "shared", filepath.Join(dir, "hall.json"), v2Copy, dir, 900, true)
+	if len(s.V2.Jobs) < 3000 {
+		t.Fatalf("expected >=3000 migrated v2 jobs, got %d", len(s.V2.Jobs))
+	}
+	if len(s.V2.Elites) < 50 {
+		t.Fatalf("expected >=50 migrated elite n-groups, got %d", len(s.V2.Elites))
+	}
+	if len(s.Targets) < 200 {
+		t.Fatalf("expected >=200 inferred structural targets, got %d", len(s.Targets))
+	}
+
+	// Verify state_meta.json is dramatically smaller than 7.17 MB forge_v2_state.json (blobs extracted!)
+	metaInfo, err := os.Stat(filepath.Join(dir, "state_meta.json"))
+	if err != nil {
+		t.Fatalf("state_meta.json not created: %v", err)
+	}
+	if metaInfo.Size() >= int64(len(raw))/2 {
+		t.Fatalf("expected compact state_meta.json (<50%% of raw v2 JSON), got %d vs %d", metaInfo.Size(), len(raw))
+	}
+
+	// Verify hydrated v2 elites roundtrip cleanly for an actual migrated group
+	for n, pool := range s.V2.Elites {
+		if len(pool) > 0 && pool[0].BlobHash != "" {
+			hyd := s.hydrateEliteLocked(pool[0])
+			if len(hyd.CoordsB64) == 0 {
+				t.Fatalf("failed to hydrate coords_b64 for migrated n=%d", n)
+			}
+			break
+		}
+	}
+}
+
+func TestV3HeartbeatCancelAndConcurrentMixedFleetStress(t *testing.T) {
+	dir := t.TempDir()
+	s := NewStateWithDir(map[string]string{}, "sharedTok", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, true)
+	s.StartFlusher(50 * time.Millisecond)
+	defer s.Close()
+	mux := s.buildMux()
+
+	doJSON := func(method, path, wid string, body any) *httptest.ResponseRecorder {
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		req.Header.Set("Authorization", "Bearer sharedTok")
+		if wid != "" {
+			req.Header.Set("X-Worker-ID", wid)
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		return w
+	}
+
+	// Seed 4 targets
+	tr := true
+	doJSON("POST", "/api/v3/targets/seed", "admin", V3SeedRequest{
+		Targets: []V3TargetSeedItem{
+			{N: 10, MainL: 3.7071, Tier: "general", Priority: 100},
+			{N: 11, MainL: 3.8770, Tier: "near_integer_wall", Priority: 110},
+			{N: 17, MainL: 4.8300, Tier: "k2_plus_1_bump", Priority: 115},
+			{N: 18, MainL: 4.9200, Tier: "general", Priority: 105},
+		},
+		EnableAutoWave: &tr,
+	})
+
+	// Test heartbeat cancel when a close_certify basin is closed via mid-job stream by another worker
+	raw10 := makeRawBlobF64(10, 0.5)
+	reqUp := httptest.NewRequest("POST", "/api/v3/blobs?n=10&dtype=f64", bytes.NewReader(raw10))
+	reqUp.Header.Set("Authorization", "Bearer sharedTok")
+	recUp := httptest.NewRecorder()
+	mux.ServeHTTP(recUp, reqUp)
+	var upOut struct {
+		BlobHash string `json:"blob_hash"`
+	}
+	_ = json.Unmarshal(recUp.Body.Bytes(), &upOut)
+
+	doJSON("POST", "/api/v3/candidates", "a100-x", V3StreamCandidatesRequest{
+		WorkerID: "a100-x",
+		N:        10,
+		Family:   "interior_grain_junction",
+		Stage:    StageSqueezeRefine,
+		Candidates: []EliteCandidate{
+			{L: 3.715, RawL: 3.720, GraphHash: "cancel_test_hash", BlobHash: upOut.BlobHash, Family: "interior_grain_junction"},
+		},
+	})
+
+	wLease := doJSON("POST", "/api/v3/lease", "cpu-slow", V3LeaseRequest{
+		WorkerID:     "cpu-slow",
+		Capabilities: &WorkerCapabilities{Roles: []string{StageCloseCertify}, Backend: "cpu", SupportsFP64: true},
+	})
+	var lSlow struct {
+		Job     *V3Job `json:"job"`
+		LeaseID string `json:"lease_id"`
+	}
+	_ = json.Unmarshal(wLease.Body.Bytes(), &lSlow)
+	if lSlow.Job == nil || lSlow.Job.Stage != StageCloseCertify {
+		t.Fatalf("expected close_certify lease, got %+v", lSlow.Job)
+	}
+
+	// Another worker closes cancel_test_hash first!
+	doJSON("POST", "/api/v3/candidates", "cpu-fast", V3StreamCandidatesRequest{
+		WorkerID: "cpu-fast",
+		N:        10,
+		Family:   "interior_grain_junction",
+		Stage:    StageCloseCertify,
+		Candidates: []EliteCandidate{
+			{L: 3.710, RawL: 3.715, GraphHash: "cancel_test_hash", BlobHash: upOut.BlobHash, Closed: true},
+		},
+	})
+
+	wHB := doJSON("POST", "/api/v3/heartbeat", "cpu-slow", HeartbeatRequest{LeaseID: lSlow.LeaseID, WorkerID: "cpu-slow"})
+	var hbOut struct {
+		Cancel bool `json:"cancel"`
+	}
+	_ = json.Unmarshal(wHB.Body.Bytes(), &hbOut)
+	if !hbOut.Cancel {
+		t.Fatalf("expected heartbeat cancel=true after basin was already closed by peer!")
+	}
+
+	// Concurrent mixed fleet stress test (CPUs + low-FP64 GPUs + high-FP64 A100 + v2 client + sync pollers)
+	var wg sync.WaitGroup
+	for g := 0; g < 10; g++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			wid := "stress-w-" + itoa(idx)
+			var caps WorkerCapabilities
+			switch idx % 3 {
+			case 0:
+				caps = WorkerCapabilities{Roles: []string{StageCloseCertify, StageFamilySearch}, Backend: "cpu", SupportsFP64: true}
+			case 1:
+				caps = WorkerCapabilities{Roles: []string{StageSqueezeBroad, StageSqueezeRefine}, Backend: "cuda", VRAMGB: 16, FP64TFLOPS: 0.3, SupportsFP64: true}
+			default:
+				caps = WorkerCapabilities{Roles: []string{StageSqueezeRefine, StageSqueezeBroad}, Backend: "cuda", VRAMGB: 40, FP64TFLOPS: 9.7, SupportsFP64: true}
+			}
+			for step := 0; step < 6; step++ {
+				rec := doJSON("POST", "/api/v3/lease", wid, V3LeaseRequest{WorkerID: wid, Capabilities: &caps, AllowAutoWave: true})
+				var lr struct {
+					Job     *V3Job `json:"job"`
+					LeaseID string `json:"lease_id"`
+				}
+				_ = json.Unmarshal(rec.Body.Bytes(), &lr)
+				if lr.Job == nil {
+					continue
+				}
+				raw := makeRawBlobF64(lr.Job.N, float64(idx*10+step))
+				upR := httptest.NewRequest("POST", "/api/v3/blobs?n="+itoa(lr.Job.N)+"&dtype=f64", bytes.NewReader(raw))
+				upR.Header.Set("Authorization", "Bearer sharedTok")
+				upW := httptest.NewRecorder()
+				mux.ServeHTTP(upW, upR)
+				var uo struct {
+					BlobHash string `json:"blob_hash"`
+				}
+				_ = json.Unmarshal(upW.Body.Bytes(), &uo)
+
+				doJSON("POST", "/api/v3/report", wid, V3ReportRequest{
+					LeaseID:  lr.LeaseID,
+					WorkerID: wid,
+					N:        lr.Job.N,
+					Family:   lr.Job.Family,
+					Stage:    lr.Job.Stage,
+					Complete: true,
+					Candidates: []EliteCandidate{
+						{L: lr.Job.MainL + 0.01, RawL: lr.Job.MainL + 0.02, GraphHash: "h_" + itoa(idx) + "_" + itoa(step), BlobHash: uo.BlobHash, Family: lr.Job.Family},
+					},
+					Stats: &ReportStats{Attempts: 64, WallSec: 0.1, Throughput: 640, BestL: lr.Job.MainL + 0.01},
+				})
+				_ = doJSON("GET", "/api/v3/stats", wid, nil)
+				_ = doJSON("GET", "/api/v3/sync?since=0&wait=0", wid, nil)
+			}
+		}(g)
+	}
+	wg.Wait()
+}

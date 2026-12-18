@@ -1,0 +1,855 @@
+#include "ff_v3_client.hpp"
+#include "ff_gzip.hpp"
+#include "ff_http.hpp"
+#include "ff_sha256.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <fstream>
+#include <random>
+#include <stdexcept>
+
+namespace ff {
+namespace {
+
+std::string lower_trim(std::string s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    s = s.substr(a, b - a);
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// LocalBlobCache
+// ---------------------------------------------------------------------------
+
+LocalBlobCache::LocalBlobCache(const std::filesystem::path& cache_dir, size_t max_mem_items)
+    : root_(cache_dir / "blobs"), max_mem_(max_mem_items) {
+    std::error_code ec;
+    std::filesystem::create_directories(root_, ec);
+}
+
+std::filesystem::path LocalBlobCache::path_for(const std::string& h) const {
+    return root_ / h.substr(0, 2) / (h + ".bin");
+}
+
+std::optional<std::vector<uint8_t>> LocalBlobCache::get(const std::string& blob_hash) {
+    std::string h = lower_trim(blob_hash);
+    if (h.size() != 64) return std::nullopt;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = mem_.find(h);
+        if (it != mem_.end()) return it->second;
+    }
+    auto p = path_for(h);
+    std::error_code ec;
+    if (!std::filesystem::exists(p, ec)) return std::nullopt;
+    std::ifstream in(p, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) return std::nullopt;
+    auto sz = in.tellg();
+    if (sz <= 0) return std::nullopt;
+    in.seekg(0);
+    std::vector<uint8_t> raw(static_cast<size_t>(sz));
+    if (!in.read(reinterpret_cast<char*>(raw.data()), sz)) return std::nullopt;
+    if (sha256_hex(raw) != h) return std::nullopt;
+    put_mem(h, raw);
+    return raw;
+}
+
+std::string LocalBlobCache::put(const uint8_t* raw, size_t len) {
+    std::string h = sha256_hex(raw, len);
+    auto p = path_for(h);
+    std::error_code ec;
+    if (!std::filesystem::exists(p, ec)) {
+        std::filesystem::create_directories(p.parent_path(), ec);
+        static thread_local std::mt19937_64 rng{std::random_device{}()};
+        auto tmp = p.parent_path() / ("." + h.substr(0, 8) + "_" + std::to_string(rng() & 0xFFFFFFull) + ".tmp");
+        {
+            std::ofstream out(tmp, std::ios::binary);
+            if (out.is_open()) {
+                out.write(reinterpret_cast<const char*>(raw), static_cast<std::streamsize>(len));
+                out.flush();
+            }
+        }
+        std::filesystem::rename(tmp, p, ec);
+        if (ec) {
+            std::filesystem::remove(tmp, ec);
+        }
+    }
+    put_mem(h, std::vector<uint8_t>(raw, raw + len));
+    return h;
+}
+
+void LocalBlobCache::put_mem(const std::string& h, std::vector<uint8_t> raw) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (mem_.find(h) == mem_.end()) {
+        if (order_.size() >= max_mem_ && !order_.empty()) {
+            mem_.erase(order_.front());
+            order_.erase(order_.begin());
+        }
+        order_.push_back(h);
+    }
+    mem_[h] = std::move(raw);
+}
+
+// ---------------------------------------------------------------------------
+// LiveStateMirror
+// ---------------------------------------------------------------------------
+
+void LiveStateMirror::apply_lease_context(
+    int n,
+    double best_L,
+    const JsonValue& elites,
+    const JsonValue& neighbor_elites,
+    const JsonValue& closed_basins,
+    int64_t server_seq) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (best_L > 0.0) {
+        auto it = best_L_.find(n);
+        if (it == best_L_.end() || best_L < it->second) {
+            best_L_[n] = best_L;
+        }
+    }
+    if (elites.is_array() && !elites.arr_val.empty()) {
+        elites_meta_[n] = elites.arr_val;
+    }
+    if (neighbor_elites.is_array()) {
+        for (const auto& item : neighbor_elites.arr_val) {
+            int en = item["n"].as_int(0);
+            if (en > 0 && elites_meta_.find(en) == elites_meta_.end()) {
+                elites_meta_[en] = {item};
+            }
+        }
+    }
+    if (closed_basins.is_array()) {
+        auto& set_n = closed_basins_[n];
+        for (const auto& h : closed_basins.arr_val) {
+            if (h.is_string() && !h.as_string().empty()) {
+                set_n.insert(h.as_string());
+            }
+        }
+    }
+    if (server_seq > seq_) seq_ = server_seq;
+}
+
+int LiveStateMirror::apply_sync_payload(const JsonValue& payload) {
+    int applied = 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (payload["full_resync"].as_bool(false)) {
+        const auto& bl = payload["best_L"];
+        if (bl.is_object()) {
+            for (const auto& kv : bl.obj_val) {
+                int n = std::atoi(kv.first.c_str());
+                double fv = kv.second.as_double(0.0);
+                if (n > 0 && fv > 0.0) {
+                    auto it = best_L_.find(n);
+                    best_L_[n] = (it == best_L_.end()) ? fv : std::min(fv, it->second);
+                }
+            }
+        }
+        const auto& te = payload["top_elites"];
+        if (te.is_object()) {
+            for (const auto& kv : te.obj_val) {
+                int n = std::atoi(kv.first.c_str());
+                if (n > 0 && kv.second.is_array() && !kv.second.arr_val.empty()) {
+                    elites_meta_[n] = kv.second.arr_val;
+                }
+            }
+        }
+        const auto& cb = payload["closed_basins"];
+        if (cb.is_object()) {
+            for (const auto& kv : cb.obj_val) {
+                int n = std::atoi(kv.first.c_str());
+                if (n > 0 && kv.second.is_array()) {
+                    auto& set_n = closed_basins_[n];
+                    for (const auto& hv : kv.second.arr_val) {
+                        if (hv.is_string() && !hv.as_string().empty()) {
+                            set_n.insert(hv.as_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const auto& evs = payload["events"];
+    if (evs.is_array()) {
+        for (const auto& ev : evs.arr_val) {
+            ++applied;
+            std::string kind = ev["kind"].as_string();
+            int n = ev["n"].as_int(0);
+            const auto& data = ev["data"];
+            if (kind == "best_updated" && n > 0) {
+                double bl = data["best_L"].as_double(0.0);
+                if (bl > 0.0) {
+                    auto it = best_L_.find(n);
+                    best_L_[n] = (it == best_L_.end()) ? bl : std::min(bl, it->second);
+                }
+            } else if (kind == "elite_improved" && n > 0) {
+                double bl = data["L"].as_double(0.0);
+                if (bl > 0.0) {
+                    auto it = best_L_.find(n);
+                    best_L_[n] = (it == best_L_.end()) ? bl : std::min(bl, it->second);
+                }
+                std::string bh = data["blob_hash"].as_string();
+                std::string gh = data["graph_hash"].as_string();
+                if (!bh.empty()) {
+                    auto& vec = elites_meta_[n];
+                    vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const JsonValue& x) {
+                        return x["graph_hash"].as_string() == gh;
+                    }), vec.end());
+                    JsonValue entry = JsonValue::object();
+                    entry["n"] = n;
+                    entry["L"] = bl;
+                    entry["family"] = data["family"].as_string();
+                    entry["graph_hash"] = gh;
+                    entry["blob_hash"] = bh;
+                    entry["closed"] = data["closed"].as_bool(false);
+                    vec.push_back(std::move(entry));
+                    std::sort(vec.begin(), vec.end(), [](const JsonValue& a, const JsonValue& b) {
+                        return a["L"].as_double(1e9) < b["L"].as_double(1e9);
+                    });
+                    if (vec.size() > 12) vec.resize(12);
+                }
+                if (data["closed"].as_bool(false) && !gh.empty()) {
+                    closed_basins_[n].insert(gh);
+                }
+            } else if (kind == "basin_closed" && n > 0) {
+                std::string gh = data["graph_hash"].as_string();
+                if (!gh.empty()) closed_basins_[n].insert(gh);
+            } else if (kind == "win_certified") {
+                ++wins_count_;
+                std::string gh = data["graph_hash"].as_string();
+                if (n > 0 && !gh.empty()) closed_basins_[n].insert(gh);
+            }
+        }
+    }
+
+    int64_t sseq = payload["server_seq"].as_int64(0);
+    if (sseq > seq_) seq_ = sseq;
+    return applied;
+}
+
+double LiveStateMirror::get_best_L(int n, double fallback) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = best_L_.find(n);
+    if (it != best_L_.end() && it->second > 0.0) {
+        return std::min(fallback, it->second);
+    }
+    return fallback;
+}
+
+void LiveStateMirror::update_best_L(int n, double val) {
+    if (val <= 0.0) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = best_L_.find(n);
+    if (it == best_L_.end() || val < it->second) {
+        best_L_[n] = val;
+    }
+}
+
+std::unordered_set<std::string> LiveStateMirror::get_closed_basins(int n) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = closed_basins_.find(n);
+    return (it != closed_basins_.end()) ? it->second : std::unordered_set<std::string>{};
+}
+
+void LiveStateMirror::mark_basin_closed(int n, const std::string& graph_hash) {
+    if (graph_hash.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    closed_basins_[n].insert(graph_hash);
+}
+
+std::vector<JsonValue> LiveStateMirror::get_elite_metas(int n, int radius, size_t limit) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<JsonValue> out;
+    auto it = elites_meta_.find(n);
+    if (it != elites_meta_.end()) {
+        for (size_t i = 0; i < it->second.size() && out.size() < limit; ++i) {
+            out.push_back(it->second[i]);
+        }
+    }
+    for (int dn = -radius; dn <= radius && out.size() < limit; ++dn) {
+        if (dn == 0) continue;
+        auto nit = elites_meta_.find(n + dn);
+        if (nit != elites_meta_.end() && !nit->second.empty()) {
+            out.push_back(nit->second[0]);
+        }
+    }
+    return out;
+}
+
+int64_t LiveStateMirror::current_seq() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return seq_;
+}
+
+// ---------------------------------------------------------------------------
+// FamilyForgeV3Client
+// ---------------------------------------------------------------------------
+
+FamilyForgeV3Client::FamilyForgeV3Client(
+    std::string server_url,
+    std::string auth_token,
+    const std::filesystem::path& cache_dir,
+    std::string worker_id,
+    std::string device_type,
+    JsonValue capabilities,
+    int timeout_ms)
+    : base_url_(std::move(server_url)),
+      auth_token_(std::move(auth_token)),
+      worker_id_(std::move(worker_id)),
+      device_type_(std::move(device_type)),
+      capabilities_(std::move(capabilities)),
+      timeout_ms_(timeout_ms),
+      blobs_(cache_dir) {
+    while (!base_url_.empty() && base_url_.back() == '/') {
+        base_url_.pop_back();
+    }
+}
+
+FamilyForgeV3Client::~FamilyForgeV3Client() {
+    stop_background_sync();
+}
+
+JsonValue FamilyForgeV3Client::request_json(
+    const std::string& method,
+    const std::string& path,
+    const JsonValue* payload,
+    int timeout_override_ms) {
+    std::string body_str = payload ? payload->dump() : "";
+    std::vector<std::pair<std::string, std::string>> hdrs = {
+        {"Accept", "application/json, application/octet-stream, text/plain, */*"},
+        {"Authorization", "Bearer " + auth_token_},
+        {"X-Worker-ID", worker_id_},
+    };
+    if (payload) {
+        hdrs.emplace_back("Content-Type", "application/json");
+    }
+
+    int t_ms = timeout_override_ms > 0 ? timeout_override_ms : timeout_ms_;
+    std::string last_err;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        try {
+            HttpResponse resp = http_request(
+                method,
+                base_url_ + path,
+                hdrs,
+                payload ? reinterpret_cast<const uint8_t*>(body_str.data()) : nullptr,
+                payload ? body_str.size() : 0,
+                t_ms);
+            if (resp.status >= 200 && resp.status < 300) {
+                return JsonValue::parse(resp.body_text());
+            }
+            if (resp.status >= 400 && resp.status < 500) {
+                throw std::runtime_error("HTTP " + std::to_string(resp.status) + " " + method + " " + path + ": " + resp.body_text());
+            }
+            last_err = "HTTP " + std::to_string(resp.status);
+        } catch (const std::exception& e) {
+            std::string msg = e.what();
+            if (msg.rfind("HTTP 4", 0) == 0) throw;
+            last_err = msg;
+        }
+        if (attempt + 1 < 4) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(600 * (attempt + 1)));
+        }
+    }
+    throw std::runtime_error("FamilyForgeV3Client request failed (" + method + " " + path + "): " + last_err);
+}
+
+bool FamilyForgeV3Client::health() {
+    std::vector<std::pair<std::string, std::string>> hdrs = {
+        {"Authorization", "Bearer " + auth_token_},
+        {"X-Worker-ID", worker_id_},
+    };
+    auto resp = http_request("GET", base_url_ + "/health", hdrs, nullptr, 0, timeout_ms_);
+    return resp.status == 200 && lower_trim(resp.body_text()) == "ok";
+}
+
+JsonValue FamilyForgeV3Client::get_stats() {
+    return request_json("GET", "/api/v3/stats");
+}
+
+JsonValue FamilyForgeV3Client::seed_targets(
+    const JsonValue& targets,
+    const JsonValue& jobs,
+    bool enable_auto_wave,
+    bool replace_targets,
+    bool replace_jobs) {
+    JsonValue req = JsonValue::object();
+    req["targets"] = targets;
+    req["jobs"] = jobs;
+    req["enable_auto_wave"] = enable_auto_wave;
+    req["replace_targets"] = replace_targets;
+    req["replace_jobs"] = replace_jobs;
+    return request_json("POST", "/api/v3/targets/seed", &req);
+}
+
+JsonValue FamilyForgeV3Client::lease_job(
+    const JsonValue& capabilities,
+    const std::vector<std::string>& families,
+    int lease_ttl_sec,
+    bool allow_auto_wave) {
+    JsonValue fams = JsonValue::array();
+    for (const auto& f : families) fams.push_back(JsonValue(f));
+
+    JsonValue req = JsonValue::object();
+    req["worker_id"] = worker_id_;
+    req["device_type"] = device_type_;
+    req["version"] = "v3-native";
+    req["capabilities"] = capabilities.is_null() ? capabilities_ : capabilities;
+    req["families"] = std::move(fams);
+    req["lease_ttl_sec"] = lease_ttl_sec;
+    req["elite_radius"] = 2;
+    req["elite_limit"] = 8;
+    req["allow_auto_wave"] = allow_auto_wave;
+
+    JsonValue resp = request_json("POST", "/api/v3/lease", &req);
+    const auto& job = resp["job"];
+    if (job.is_object()) {
+        mirror_.apply_lease_context(
+            job["n"].as_int(0),
+            resp["best_L"].as_double(0.0),
+            resp["elites"],
+            resp["neighbor_elites"],
+            resp["closed_basins"],
+            resp["server_seq"].as_int64(0));
+    }
+    return resp;
+}
+
+JsonValue FamilyForgeV3Client::heartbeat(const std::string& lease_id, int extend_sec) {
+    JsonValue req = JsonValue::object();
+    req["lease_id"] = lease_id;
+    req["worker_id"] = worker_id_;
+    req["extend_sec"] = extend_sec;
+    return request_json("POST", "/api/v3/heartbeat", &req, 10000);
+}
+
+bool FamilyForgeV3Client::release_lease(const std::string& lease_id) {
+    if (lease_id.empty()) return false;
+    try {
+        JsonValue req = JsonValue::object();
+        req["lease_id"] = lease_id;
+        req["worker_id"] = worker_id_;
+        JsonValue resp = request_json("POST", "/api/v3/release", &req, 5000);
+        return resp["released"].as_bool(false);
+    } catch (...) {
+        return false;
+    }
+}
+
+std::string FamilyForgeV3Client::upload_blob(
+    const std::vector<uint8_t>& raw,
+    int n,
+    const std::string& dtype,
+    bool compress) {
+    std::string blob_hash = blobs_.put(raw);
+    {
+        std::lock_guard<std::mutex> lk(upload_mu_);
+        if (uploaded_hashes_.find(blob_hash) != uploaded_hashes_.end()) {
+            return blob_hash;
+        }
+    }
+
+    std::vector<uint8_t> gz;
+    const uint8_t* send_ptr = raw.data();
+    size_t send_len = raw.size();
+    bool sent_gz = false;
+    if (compress && raw.size() >= 512) {
+        gz = gzip_compress(raw.data(), raw.size());
+        if (gz.size() < raw.size()) {
+            send_ptr = gz.data();
+            send_len = gz.size();
+            sent_gz = true;
+        }
+    }
+
+    std::vector<std::pair<std::string, std::string>> hdrs = {
+        {"Authorization", "Bearer " + auth_token_},
+        {"X-Worker-ID", worker_id_},
+        {"Content-Type", "application/octet-stream"},
+    };
+    if (sent_gz) hdrs.emplace_back("Content-Encoding", "gzip");
+
+    std::string path = "/api/v3/blobs?n=" + std::to_string(n) + "&dtype=" + dtype;
+    HttpResponse resp;
+    std::string last_err;
+    bool ok = false;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        try {
+            resp = http_request("POST", base_url_ + path, hdrs, send_ptr, send_len, timeout_ms_);
+            if (resp.status >= 200 && resp.status < 300) {
+                ok = true;
+                break;
+            }
+            if (resp.status >= 400 && resp.status < 500) {
+                throw std::runtime_error("upload_blob HTTP " + std::to_string(resp.status) + ": " + resp.body_text());
+            }
+            last_err = "HTTP " + std::to_string(resp.status);
+        } catch (const std::exception& e) {
+            std::string msg = e.what();
+            if (msg.rfind("upload_blob HTTP 4", 0) == 0) throw;
+            last_err = msg;
+        }
+        if (attempt + 1 < 4) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(600 * (attempt + 1)));
+        }
+    }
+    if (!ok) {
+        throw std::runtime_error("upload_blob failed after retries: " + last_err);
+    }
+    auto out = JsonValue::parse(resp.body_text());
+    std::string srv_hash = out["blob_hash"].as_string();
+    {
+        std::lock_guard<std::mutex> lk(upload_mu_);
+        uploaded_hashes_.insert(srv_hash);
+    }
+    return srv_hash;
+}
+
+std::vector<uint8_t> FamilyForgeV3Client::get_blob(const std::string& blob_hash) {
+    std::string h = lower_trim(blob_hash);
+    if (auto cached = blobs_.get(h)) {
+        return *cached;
+    }
+
+    std::vector<std::pair<std::string, std::string>> hdrs = {
+        {"Authorization", "Bearer " + auth_token_},
+        {"X-Worker-ID", worker_id_},
+        {"Accept-Encoding", "gzip"},
+    };
+    HttpResponse resp;
+    std::string last_err;
+    bool ok = false;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        try {
+            resp = http_request("GET", base_url_ + "/api/v3/blobs/" + h, hdrs, nullptr, 0, timeout_ms_);
+            if (resp.status >= 200 && resp.status < 300) {
+                ok = true;
+                break;
+            }
+            if (resp.status >= 400 && resp.status < 500) {
+                throw std::runtime_error("get_blob HTTP " + std::to_string(resp.status) + " for " + h);
+            }
+            last_err = "HTTP " + std::to_string(resp.status);
+        } catch (const std::exception& e) {
+            std::string msg = e.what();
+            if (msg.rfind("get_blob HTTP 4", 0) == 0) throw;
+            last_err = msg;
+        }
+        if (attempt + 1 < 4) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(600 * (attempt + 1)));
+        }
+    }
+    if (!ok) {
+        throw std::runtime_error("get_blob failed after retries for " + h + ": " + last_err);
+    }
+
+    std::vector<uint8_t> raw;
+    auto it = resp.headers.find("content-encoding");
+    bool is_gz = (it != resp.headers.end() && it->second.find("gzip") != std::string::npos) ||
+                 is_gzip_bytes(resp.body.data(), resp.body.size());
+    if (is_gz) {
+        raw = gzip_decompress(resp.body.data(), resp.body.size());
+    } else {
+        raw = std::move(resp.body);
+    }
+
+    std::string got_hash = blobs_.put(raw);
+    if (got_hash != h) {
+        throw std::runtime_error("Blob SHA-256 mismatch: expected " + h + ", got " + got_hash);
+    }
+    {
+        std::lock_guard<std::mutex> lk(upload_mu_);
+        uploaded_hashes_.insert(got_hash);
+    }
+    return raw;
+}
+
+std::vector<Layout> FamilyForgeV3Client::fetch_parent_arrays(int n, const JsonValue& lease_resp, size_t max_parents) {
+    std::vector<JsonValue> metas;
+    if (lease_resp.is_object()) {
+        if (lease_resp["elites"].is_array()) {
+            for (const auto& e : lease_resp["elites"].arr_val) metas.push_back(e);
+        }
+        if (lease_resp["neighbor_elites"].is_array()) {
+            for (const auto& e : lease_resp["neighbor_elites"].arr_val) metas.push_back(e);
+        }
+    }
+    for (const auto& e : mirror_.get_elite_metas(n, 2, max_parents)) {
+        metas.push_back(e);
+    }
+
+    std::unordered_set<std::string> seen_bh;
+    std::vector<Layout> out;
+    for (const auto& item : metas) {
+        if (out.size() >= max_parents) break;
+        std::string bh = item["blob_hash"].as_string();
+        int en = item["n"].as_int(0);
+        if (bh.empty() || en <= 0 || seen_bh.count(bh)) continue;
+        seen_bh.insert(bh);
+        try {
+            auto raw = get_blob(bh);
+            out.push_back(decode_f64_layout(raw.data(), raw.size(), en));
+        } catch (...) {
+            continue;
+        }
+    }
+    return out;
+}
+
+JsonValue FamilyForgeV3Client::stream_candidates(
+    const std::string& lease_id,
+    int n,
+    const std::string& family,
+    const std::string& stage,
+    const JsonValue& candidates) {
+    JsonValue req = JsonValue::object();
+    req["lease_id"] = lease_id;
+    req["worker_id"] = worker_id_;
+    req["n"] = n;
+    req["family"] = family;
+    req["stage"] = stage;
+    req["candidates"] = candidates;
+    return request_json("POST", "/api/v3/candidates", &req);
+}
+
+JsonValue FamilyForgeV3Client::report_job(
+    const std::string& lease_id,
+    int n,
+    const std::string& family,
+    const std::string& stage,
+    const JsonValue& candidates,
+    const JsonValue& stats,
+    bool complete,
+    const std::string& seed_blob_hash,
+    int seed_count,
+    double seed_best_L) {
+    JsonValue req = JsonValue::object();
+    req["lease_id"] = lease_id;
+    req["worker_id"] = worker_id_;
+    req["n"] = n;
+    req["family"] = family;
+    req["stage"] = stage;
+    req["complete"] = complete;
+    if (!seed_blob_hash.empty()) req["seed_blob_hash"] = seed_blob_hash;
+    if (seed_count > 0) req["seed_count"] = seed_count;
+    if (seed_best_L > 0.0) req["seed_best_L"] = seed_best_L;
+    req["candidates"] = candidates;
+    req["stats"] = stats;
+    return request_json("POST", "/api/v3/report", &req);
+}
+
+JsonValue FamilyForgeV3Client::sync_once(int wait_sec) {
+    int w = std::clamp(wait_sec, 0, 20);
+    std::string path = "/api/v3/sync?since=" + std::to_string(mirror_.current_seq()) + "&wait=" + std::to_string(w);
+    JsonValue payload = request_json("GET", path, nullptr, std::max(timeout_ms_, (w + 10) * 1000));
+    mirror_.apply_sync_payload(payload);
+    return payload;
+}
+
+void FamilyForgeV3Client::start_background_sync(int wait_sec) {
+    if (sync_thread_.joinable()) return;
+    sync_stop_.store(false);
+    sync_thread_ = std::thread([this, wait_sec]() {
+        try { sync_once(0); } catch (...) {}
+        while (!sync_stop_.load()) {
+            try {
+                sync_once(wait_sec);
+            } catch (...) {
+                std::unique_lock<std::mutex> lk(sync_cv_mu_);
+                sync_cv_.wait_for(lk, std::chrono::seconds(3), [this]() { return sync_stop_.load(); });
+            }
+        }
+    });
+}
+
+void FamilyForgeV3Client::stop_background_sync() {
+    sync_stop_.store(true);
+    sync_cv_.notify_all();
+    if (sync_thread_.joinable()) {
+        sync_thread_.join();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// V3LeaseHeartbeater
+// ---------------------------------------------------------------------------
+
+V3LeaseHeartbeater::V3LeaseHeartbeater(
+    FamilyForgeV3Client* client,
+    std::string lease_id,
+    int n,
+    double interval_sec,
+    int extend_sec)
+    : client_(client),
+      lease_id_(std::move(lease_id)),
+      n_(n),
+      interval_sec_(interval_sec),
+      extend_sec_(extend_sec) {
+    if (client_ && !lease_id_.empty()) {
+        thread_ = std::thread(&V3LeaseHeartbeater::run, this);
+    }
+}
+
+V3LeaseHeartbeater::~V3LeaseHeartbeater() {
+    stop_.store(true);
+    cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+}
+
+void V3LeaseHeartbeater::run() {
+    auto wait_ms = static_cast<int>(std::max(1000.0, interval_sec_ * 1000.0));
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            if (cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [this]() { return stop_.load(); })) {
+                return;
+            }
+        }
+        try {
+            JsonValue resp = client_->heartbeat(lease_id_, extend_sec_);
+            double bl = resp["best_L"].as_double(0.0);
+            if (bl > 0.0) client_->mirror().update_best_L(n_, bl);
+            if (resp["cancel"].as_bool(false)) {
+                canceled_.store(true);
+                return;
+            }
+        } catch (const std::exception& e) {
+            std::string msg = e.what();
+            if (msg.find("HTTP 409") != std::string::npos) {
+                expired_.store(true);
+                return;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LocalCheckpointManager
+// ---------------------------------------------------------------------------
+
+LocalCheckpointManager::LocalCheckpointManager(const std::filesystem::path& dir) : root_(dir) {
+    std::error_code ec;
+    std::filesystem::create_directories(root_ / "elites", ec);
+    std::filesystem::create_directories(root_ / "certified", ec);
+}
+
+void LocalCheckpointManager::save_elite(int n, const Layout& p, double L) {
+    if (!std::isfinite(L) || static_cast<int>(p.size()) != n) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& vec = mem_elites_[n];
+    vec.emplace_back(L, p);
+    std::sort(vec.begin(), vec.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    if (vec.size() > 8) vec.resize(8);
+
+    char fname[32];
+    std::snprintf(fname, sizeof(fname), "n%04d_best.f64", n);
+    auto raw = encode_f64_layout(vec[0].second);
+    std::ofstream out(root_ / "elites" / fname, std::ios::binary);
+    if (out.is_open()) {
+        out.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    }
+}
+
+std::vector<Layout> LocalCheckpointManager::load_elites(int n, int radius, size_t max_out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<Layout> out;
+    auto add_from = [&](int m) {
+        auto it = mem_elites_.find(m);
+        if (it != mem_elites_.end()) {
+            for (const auto& pr : it->second) {
+                if (out.size() >= max_out) return;
+                out.push_back(pr.second);
+            }
+        } else {
+            char fname[32];
+            std::snprintf(fname, sizeof(fname), "n%04d_best.f64", m);
+            auto path = root_ / "elites" / fname;
+            std::error_code ec;
+            if (std::filesystem::exists(path, ec)) {
+                std::ifstream in(path, std::ios::binary | std::ios::ate);
+                if (in.is_open()) {
+                    auto sz = in.tellg();
+                    if (sz == static_cast<std::streamoff>(m * 24)) {
+                        in.seekg(0);
+                        std::vector<uint8_t> buf(static_cast<size_t>(sz));
+                        if (in.read(reinterpret_cast<char*>(buf.data()), sz)) {
+                            out.push_back(decode_f64_layout(buf.data(), buf.size(), m));
+                        }
+                    }
+                }
+            }
+        }
+    };
+    add_from(n);
+    for (int d = 1; d <= radius && out.size() < max_out; ++d) {
+        add_from(n + d);
+        if (n - d >= 2 && out.size() < max_out) add_from(n - d);
+    }
+    return out;
+}
+
+bool LocalCheckpointManager::record_certified_win(
+    int n,
+    const std::string& csv_text,
+    double L_val,
+    double /*delta_mm*/,
+    const std::string& /*family*/) {
+    if (csv_text.empty()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = best_win_L_.find(n);
+    if (it != best_win_L_.end() && L_val >= it->second - 1e-12) {
+        return false;
+    }
+    best_win_L_[n] = L_val;
+    char fname[32];
+    std::snprintf(fname, sizeof(fname), "n%04d.csv", n);
+    auto cert_dir = root_ / "certified";
+    std::error_code ec;
+    std::filesystem::create_directories(cert_dir, ec);
+    std::ofstream out(cert_dir / fname, std::ios::binary | std::ios::trunc);
+    if (out.is_open()) {
+        out.write(csv_text.data(), static_cast<std::streamsize>(csv_text.size()));
+        out.close();
+    }
+
+    // Rebuild merged `final.csv` across all `certified/n*.csv` wins (matching Python CheckpointManager)
+    std::vector<std::filesystem::path> part_files;
+    if (std::filesystem::exists(cert_dir, ec)) {
+        for (const auto& de : std::filesystem::directory_iterator(cert_dir, ec)) {
+            if (de.is_regular_file() && de.path().extension() == ".csv") {
+                part_files.push_back(de.path());
+            }
+        }
+    }
+    std::sort(part_files.begin(), part_files.end());
+    std::ofstream fout(root_ / "final.csv", std::ios::binary | std::ios::trunc);
+    if (fout.is_open()) {
+        fout << "id,x,y,deg\n";
+        for (const auto& pf : part_files) {
+            std::ifstream pin(pf);
+            std::string line;
+            bool first = true;
+            while (std::getline(pin, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (first) {
+                    first = false;
+                    if (line == "id,x,y,deg") continue;
+                }
+                if (!line.empty()) fout << line << "\n";
+            }
+        }
+    }
+    return true;
+}
+
+}  // namespace ff

@@ -1,0 +1,133 @@
+# FamilyForge
+
+FamilyForge is a distributed heterogeneous CPU + GPU solver for 2D unit-square packing. It coordinates mixed compute fleets—cloud GPUs, multi-core desktops, and laptops—around a shared live state mirror so each device runs the solver stages best suited to its hardware without duplicating basin exploration.
+
+This repository contains:
+
+- **`native/`** — Drop-in pure C++17 + CUDA C++ worker (`familyforge_v3_native`), with zero Python or PyTorch dependencies at runtime.
+- **`server/`** — Pure Go v3 coordinator (`familyforge-server`) providing capability-aware leasing, content-addressed gzip blob storage, UCB auto-wave scheduling, and long-poll `/api/v3/sync` state replication.
+- **`python/`** — Reference Python/PyTorch worker (`familyforge-worker`) implementing the same v3 wire protocol.
+
+---
+
+## Architecture
+
+FamilyForge splits packing search into four decoupled stages connected through content-addressed binary blobs (`SHA-256`, gzipped on the wire) and a live ` closed_basins` / `top_elites` mirror:
+
+```text
+  CPU Workers                     CUDA GPUs                       CPU Workers
+┌─────────────────┐          ┌──────────────────┐           ┌──────────────────┐
+│  family_search  │ ──f32──▶ │  squeeze_broad   │ ──f64───▶ │                  │
+│                 │   pack   │  (Stage 1 Adam)  │  top-K    │                  │
+│ • König MIS     │          └────────┬─────────┘           │  close_certify   │
+│   donor splice  │                   │ RefineBuffer        │                  │
+│ • 2D seg-tree   │                   ▼                     │ • Elastic 4c-SQP │
+│   k-subset crop │          ┌──────────────────┐           │ • PHR-ALM        │
+│ • Motif peel &  │          │  squeeze_refine  │ ──f64───▶ │ • Sparse 4c-SOC  │
+│   cross-graft   │          │ (Stage 2 FP64    │  refined  │ • 106-bit + CSV  │
+└─────────────────┘          │  PHR-ALM+L-BFGS) │           │   certification  │
+                             └──────────────────┘           └────────┬─────────┘
+                                                                     │
+                             ◀────── /api/v3/sync (elites & dedup) ──┘
+```
+
+- **`family_search` (CPU):** Builds `(K, n, 3)` structural seed packs via Hopcroft-Karp bipartite König donor splicing, 3-donor branch-and-bound seam patching, $O(N \log N)$ 2D sweep-line lazy segment-tree `compact_k_subset` cropping, and motif evolution.
+- **`squeeze_broad` (GPU Stage 1):** Fans seed packs out to `B = 1024..8192` layouts on device and runs fused shared-memory Verlet + analytic SAT/wall Adam relaxation.
+- **`squeeze_refine` (GPU Stage 2 FP64):** Aggregates Stage-1 survivors across batches and runs zero-sync IEEE-754 `float64` Birgin-Martínez-Raydan PHR Augmented Lagrangian with per-block Two-Loop L-BFGS and exact all-pairs `float64` SAT verification.
+- **`close_certify` (CPU):** Polishes Stage-2 survivors to strict zero-overlap precision using a self-contained sparse-aware Cholesky Mehrotra Predictor-Corrector Box-LP interior-point solver, elastic 4-corner SQP, and sparse 4-corner second-order correction, followed by 106-bit interval-padded certification.
+
+---
+
+## Building
+
+### 1. Native C++17 / CUDA Worker (`native/`)
+
+Requires CMake $\ge 3.22$, a C++17 compiler (GCC, Clang, or MSVC 2022), Ninja (recommended), and CUDA Toolkit $12.x$ for GPU stages (`libcurl` on Linux/macOS; native `winhttp.lib` on Windows).
+
+**Linux / macOS:**
+
+```bash
+cmake -S native -B native/build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89"
+cmake --build native/build -j
+ctest --test-dir native/build --output-on-failure
+```
+
+**Windows (VS 2022 x64 Developer Command Prompt):**
+
+```bat
+cmake -S native -B native\build -G Ninja ^
+  -DCMAKE_BUILD_TYPE=Release ^
+  -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89"
+cmake --build native\build -j 4
+ctest --test-dir native\build --output-on-failure
+```
+
+**CPU-only build (no CUDA Toolkit required):**
+
+```bash
+cmake -S native -B native/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFF_ENABLE_CUDA=OFF
+cmake --build native/build -j
+```
+
+### 2. Go v3 Coordinator (`server/`)
+
+Requires Go $\ge 1.22$ (standard library only, zero external Go module dependencies):
+
+```bash
+cd server
+go test ./...
+go build -o familyforge-server .
+```
+
+---
+
+## Running
+
+### Start the Server
+
+```bash
+export FAMILYFORGE_SHARED_TOKEN="<your-shared-token>"
+./server/familyforge-server -listen 0.0.0.0:18379 -data-dir ./forge_data
+```
+
+### Run the Native Worker
+
+`familyforge_v3_native` is a drop-in CLI compatible with the v3 server:
+
+```bash
+export FAMILYFORGE_URL="http://127.0.0.1:18379"
+export FAMILYFORGE_TOKEN="<your-shared-token>"
+
+# Hybrid GPU + multi-thread CPU worker (auto-detects CUDA profile & CPU cores)
+./native/build/familyforge_v3_native \
+  --role hybrid \
+  --cpu-workers 16 \
+  --checkpoint-dir ./forge_ckpt
+
+# Dedicated GPU squeeze worker or CPU-only search/close worker
+./native/build/familyforge_v3_native --role gpu --checkpoint-dir ./forge_ckpt
+./native/build/familyforge_v3_native --role cpu --cpu-workers 16 --checkpoint-dir ./forge_ckpt
+```
+
+Pass `--merged-csv /path/to/baseline.csv` if you have a local baseline table (`id,n,square_id,x,y,angle`) for automatic target anomaly seeding and strict-improvement comparisons.
+
+---
+
+## Native C++/CUDA vs Python/PyTorch Benchmarks
+
+Measured head-to-head with matched parameters (`n`, batch size `B`, step counts, and RNG seed) on a desktop Ryzen 9 9950X + NVIDIA RTX 4070 SUPER (12 GB, `sm_89`), comparing `familyforge_v3_native` against the Python/PyTorch worker (with BF16 enabled on PyTorch Stage 1):
+
+| Stage / Workload | Python / PyTorch | Native C++17 / CUDA | Speedup |
+| :--- | ---: | ---: | ---: |
+| Startup baseline parse (`n = 1..1000`) | `1,007.0 ms` | **`319.1 ms`** | **`3.2x`** |
+| CPU `family_search`: `dual_axis_konig` (`n=147`, 64 seeds) | `2,806.1 ms` | **`142.6 ms`** | **`19.7x`** |
+| CPU `family_search`: `soft_triple_konig` (`n=147`, 64 seeds) | `6,945.0 ms` | **`1,159.1 ms`** | **`6.0x`** |
+| GPU `squeeze_broad` Stage 1 (`n=147`, `B=1024`, 280 steps) | `2,674.5 ms` (`383/s`) | **`53.5 ms` (`19,135/s`)** | **`50.0x`** |
+| GPU `squeeze_refine` Stage 2 FP64 (`n=147`, `B=64`, `6x24` ALM+L-BFGS) | `799.0 ms` (`80/s`) | **`131.6 ms` (`486/s`)** | **`6.1x`** |
+| CPU `close_certify`: exact closer (`n=26`) | `390.5 ms` | **`23.4 ms`** | **`16.7x`** |
+| CPU `close_certify`: exact closer (`n=39`) | `584.8 ms` | **`47.9 ms`** | **`12.2x`** |
+| CPU `close_certify`: exact closer (`n=147`, vs C++ HiGHS) | `4,287.5 ms` | **`4,460.7 ms`** | **`~1.0x`** |
+
+*(On an idle RTX 4070 SUPER without concurrent GPU load, fused shared-memory CUDA Stage 1 reaches `31,000+` layouts/s at `n=147` and `84,000+` layouts/s at `n=39`, while keeping all CPU worker threads in a single ~840 MB GIL-free process.)*
