@@ -62,8 +62,15 @@ func serveWorkerCall(ctx context.Context, mux http.Handler, handshake *http.Requ
 		http.Error(out, "bad request", http.StatusBadRequest)
 		return
 	}
+	r.RemoteAddr = handshake.RemoteAddr
 	r.Header.Set("Authorization", handshake.Header.Get("Authorization"))
 	r.Header.Set("X-Worker-ID", handshake.Header.Get("X-Worker-ID"))
+	if xff := handshake.Header.Get("X-Forwarded-For"); xff != "" {
+		r.Header.Set("X-Forwarded-For", xff)
+	}
+	if xri := handshake.Header.Get("X-Real-IP"); xri != "" {
+		r.Header.Set("X-Real-IP", xri)
+	}
 	r.Header.Set("Accept-Encoding", "gzip")
 	mux.ServeHTTP(out, r)
 	return
@@ -86,6 +93,12 @@ func (s *State) workerSocket(mux http.Handler) http.HandlerFunc {
 		c.SetReadLimit(MaxV2BodyBytes + wsHeaderLimit + 1)
 		refresh := func(string) error { return c.SetReadDeadline(time.Now().Add(90 * time.Second)) }
 		c.SetPongHandler(refresh)
+		var writer sync.Mutex
+		writeControl := func(messageType int, data []byte, timeout time.Duration) error {
+			writer.Lock()
+			defer writer.Unlock()
+			return c.WriteControl(messageType, data, time.Now().Add(timeout))
+		}
 		go func() {
 			ticker := time.NewTicker(25 * time.Second)
 			defer ticker.Stop()
@@ -94,14 +107,13 @@ func (s *State) workerSocket(mux http.Handler) http.HandlerFunc {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					if c.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second)) != nil {
+					if writeControl(websocket.PingMessage, nil, 10*time.Second) != nil {
 						c.Close()
 						return
 					}
 				}
 			}
 		}()
-		var writer sync.Mutex
 		slots := make(chan struct{}, 64)
 		var inFlight atomic.Int64
 		for {
@@ -113,11 +125,11 @@ func (s *State) workerSocket(mux http.Handler) http.HandlerFunc {
 			line, body, found := bytes.Cut(data, []byte{'\n'})
 			var head workerRequest
 			if kind != websocket.BinaryMessage || !found || len(line) > wsHeaderLimit || json.Unmarshal(line, &head) != nil || head.ID <= 0 {
-				_ = c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseProtocolError, "invalid worker frame"), time.Now().Add(time.Second))
+				_ = writeControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseProtocolError, "invalid worker frame"), time.Second)
 				return
 			}
 			if inFlight.Add(int64(len(data))) > 2*MaxV2BodyBytes+2*wsHeaderLimit+2 {
-				_ = c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseMessageTooBig, "too many bytes pending"), time.Now().Add(time.Second))
+				_ = writeControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseMessageTooBig, "too many bytes pending"), time.Second)
 				return
 			}
 			slots <- struct{}{}

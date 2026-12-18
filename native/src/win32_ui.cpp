@@ -399,6 +399,9 @@ TelemetrySnapshot WorkerTelemetry::snapshot() const {
 // Windows DPAPI Local Token Store
 // =============================================================================
 std::filesystem::path default_dpapi_token_path() {
+    // Isolate credentials and settings for a separate GUI profile.
+    const char* profile = std::getenv("FAMILYFORGE_GUI_PROFILE");
+    if (profile && *profile) return std::filesystem::path(profile) / L"worker_token.dpapi";
     wchar_t* appdata = nullptr;
     std::filesystem::path base;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &appdata)) && appdata) {
@@ -1347,6 +1350,40 @@ bool run_main_worker_window(
 }  // namespace
 
 int run_win32_worker_ui(const Win32UiAppHooks& hooks) {
+    // Enforce single-instance per GUI profile directory so duplicate desktop workers cannot start accidentally,
+    // while isolated test profiles (FAMILYFORGE_GUI_PROFILE) remain independent.
+    std::wstring prof_dir = default_dpapi_token_path().parent_path().wstring();
+    uint64_t fnv = 14695981039346656037ULL;
+    for (wchar_t wc : prof_dir) {
+        wchar_t lo = (wc >= L'A' && wc <= L'Z') ? static_cast<wchar_t>(wc + (L'a' - L'A')) : wc;
+        if (lo == L'/') lo = L'\\';
+        fnv ^= static_cast<uint64_t>(lo);
+        fnv *= 1099511628211ULL;
+    }
+    wchar_t mutex_name[64] = {};
+    swprintf_s(mutex_name, L"Local\\FamilyForgeV3Gui_%016llx", static_cast<unsigned long long>(fnv));
+    HANDLE hSingleInstance = CreateMutexW(nullptr, FALSE, mutex_name);
+    if (hSingleInstance && GetLastError() == ERROR_ALREADY_EXISTS) {
+        const char* custom_prof = std::getenv("FAMILYFORGE_GUI_PROFILE");
+        if (!custom_prof || !*custom_prof) {
+            if (HWND hExisting = FindWindowW(L"FFWorkerMainWnd", nullptr)) {
+                if (IsIconic(hExisting)) ShowWindow(hExisting, SW_RESTORE);
+                SetForegroundWindow(hExisting);
+            } else if (HWND hLogin = FindWindowW(L"FFWorkerLoginWnd", nullptr)) {
+                if (IsIconic(hLogin)) ShowWindow(hLogin, SW_RESTORE);
+                SetForegroundWindow(hLogin);
+            }
+        }
+        std::fprintf(stderr, "[gui] Duplicate launch suppressed: another GUI worker is already running for this profile.\n");
+        std::fflush(stderr);
+        CloseHandle(hSingleInstance);
+        return 0;
+    }
+    struct MutexGuard {
+        HANDLE h = nullptr;
+        ~MutexGuard() { if (h) CloseHandle(h); }
+    } instance_guard{hSingleInstance};
+
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     INITCOMMONCONTROLSEX icc = {

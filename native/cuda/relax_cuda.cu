@@ -42,6 +42,14 @@ public:
         }
     }
 
+    // Drop cached pointers before cudaDeviceReset() so corrupted/freed allocations are never reused.
+    void invalidate() {
+        for (auto& s : slots_) {
+            s.ptr = nullptr;
+            s.bytes = 0;
+        }
+    }
+
     template <typename T>
     T* get(int slot, size_t count) {
         size_t bytes = std::max<size_t>(64, count * sizeof(T));
@@ -1451,6 +1459,23 @@ bool cuda_is_available_native() {
     return (err == cudaSuccess && count > 0);
 }
 
+bool cuda_reset_device_native(int device_id) {
+    scratch_pool().invalidate();
+    int count = 0;
+    (void)cudaGetLastError();
+    if (cudaGetDeviceCount(&count) == cudaSuccess && count > 0) {
+        device_id = std::clamp(device_id, 0, count - 1);
+        (void)cudaSetDevice(device_id);
+    }
+    (void)cudaGetLastError();
+    (void)cudaDeviceReset();
+    (void)cudaGetLastError();
+    if (cudaSetDevice(std::max(0, device_id)) != cudaSuccess) {
+        return false;
+    }
+    return cudaFree(nullptr) == cudaSuccess;
+}
+
 CudaGPUProfile detect_cuda_profile_native(int n, int device_id, int batch_override) {
     CudaGPUProfile prof;
     int count = 0;
@@ -1602,6 +1627,10 @@ Stage1CudaOutput relax_stage1_only_cuda(
         }
         k_stage1_sat_adam_fused_f32<<<B, BLOCK_THREADS, sh_s1>>>(
             d_p, d_m1, d_v2, d_nbr, d_Ls, d_Lt, B, n, K, t_start, t_end, steps, ramp_steps);
+        // Pace WDDM command queue submissions (~80 steps per slice) to stay well below Windows 2s TDR watchdog.
+        if ((((t_start - 1) / rebuild_every) & 3) == 3 && t_end < steps) {
+            FF_CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        }
     }
 
     if (K > 0) {
@@ -1840,6 +1869,8 @@ Stage2CudaOutput relax_stage2_only_cuda(
                 std::swap(d_lpr, d_new_lpr);
             }
             k_scale_rho_f64<<<(B + 127) / 128, 128>>>(d_rho, B, 3.5);
+            // Flush per-outer FP64 L-BFGS batch (~25ms slice) so Windows WDDM never sees a ~590-kernel unpaced burst.
+            FF_CUDA_CHECK(cudaStreamSynchronize(nullptr));
         }
     }
 

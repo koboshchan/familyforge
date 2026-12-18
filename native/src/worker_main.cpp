@@ -38,6 +38,8 @@
 #include <windows.h>
 #include <winsock2.h>
 #include <shellapi.h>
+#include <io.h>
+#include <share.h>
 #else
 #include <unistd.h>
 #endif
@@ -676,7 +678,7 @@ private:
                 std::string src_note;
                 bool hb_dead = false;
 
-                {
+                try {
                     V3LeaseHeartbeater hb(
                         &client_, lease_id, n,
                         std::min(60.0, std::max(20.0, args_.lease_ttl_sec / 4.0)),
@@ -748,6 +750,21 @@ private:
                     }
 
                     hb_dead = hb.is_expired() || hb.is_canceled();
+                } catch (const std::exception& gpu_exc) {
+                    std::fprintf(stderr, "[gpu:%s] job exception on n=%d: %s\n", stage.c_str(), n, gpu_exc.what());
+                    std::fflush(stderr);
+                    client_.release_lease(lease_id);
+                    if (telemetry_) telemetry_->on_job_aborted(n, stage);
+                    untrack_lease(lease_id);
+                    refund_job_slot();
+                    if (pending_upload.valid()) {
+                        try { pending_upload.get(); } catch (...) {}
+                    }
+                    bool reset_ok = cuda_reset_device_native(plan_.gpu_profile.device_id);
+                    std::fprintf(stderr, "[gpu] CUDA context recovery after error: %s\n", reset_ok ? "ok" : "failed");
+                    std::fflush(stderr);
+                    sleep_interruptible(3.0);
+                    continue;
                 }
 
                 if (hb_dead) {
@@ -898,6 +915,7 @@ private:
 
         auto fast_closer = make_fast_konig_sqp_closer();
 
+        try {
         while (!should_stop()) {
             if (telemetry_ && !telemetry_->wait_until_cpu_slot_active(slot_id, stop_)) break;
             if (!try_claim_job_slot()) break;
@@ -1173,11 +1191,16 @@ private:
             } catch (const std::exception& exc) {
                 std::fprintf(stderr, "[cpu-%d] job error on n=%d (%s): %s\n",
                              slot_id, n, stage.c_str(), exc.what());
+                std::fflush(stderr);
                 client_.release_lease(lease_id);
                 if (telemetry_) telemetry_->on_job_aborted(n, stage);
                 untrack_lease(lease_id);
                 refund_job_slot();
             }
+        }
+        } catch (const std::exception& fatal_exc) {
+            std::fprintf(stderr, "[cpu-%d] fatal slot exception: %s\n", slot_id, fatal_exc.what());
+            std::fflush(stderr);
         }
     }
 
@@ -1637,7 +1660,8 @@ int entry_main(int argc, char** argv) {
                 return [sess]() {
                     sess->poll_stop.store(true);
                     sess->runner.request_stop();
-                    sess->client.stop_background_sync();
+                    // runner.run() owns the sync thread and joins it after
+                    // draining leases. Concurrent joins from the UI are unsafe.
                     if (sess->stats_thread.joinable()) sess->stats_thread.join();
                     if (sess->worker_thread.joinable()) sess->worker_thread.join();
                 };
@@ -1710,29 +1734,122 @@ int entry_main(int argc, char** argv) {
 }  // namespace ff
 
 #if defined(_WIN32) && defined(FF_WIN32_GUI_SUBSYSTEM)
+namespace {
+wchar_t g_crash_log_path[MAX_PATH] = {};
+
+void format_utc_iso(char* buf, size_t cap) {
+    SYSTEMTIME st{};
+    GetSystemTime(&st);
+    std::snprintf(buf, cap, "%04u-%02u-%02uT%02u:%02u:%02u.%03uZ",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+}
+
+LONG WINAPI on_unhandled_seh(EXCEPTION_POINTERS* ep) {
+    char ts[48] = {};
+    format_utc_iso(ts, sizeof(ts));
+    unsigned long code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0UL;
+    void* addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+    char msg[256] = {};
+    int len = std::snprintf(msg, sizeof(msg),
+                            "[%s] [FATAL SEH] pid=%lu code=0x%08lX addr=%p\r\n",
+                            ts, static_cast<unsigned long>(GetCurrentProcessId()), code, addr);
+    if (len > 0) {
+        bool wrote = false;
+        int err_fd = _fileno(stderr);
+        if (err_fd >= 0) {
+            intptr_t osf = _get_osfhandle(err_fd);
+            if (osf != -1 && reinterpret_cast<HANDLE>(osf) != INVALID_HANDLE_VALUE) {
+                DWORD written = 0;
+                if (WriteFile(reinterpret_cast<HANDLE>(osf), msg, static_cast<DWORD>(len), &written, nullptr)) {
+                    FlushFileBuffers(reinterpret_cast<HANDLE>(osf));
+                    wrote = true;
+                }
+            }
+        }
+        if (!wrote && g_crash_log_path[0] != L'\0') {
+            HANDLE hf = CreateFileW(g_crash_log_path, FILE_APPEND_DATA,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf != INVALID_HANDLE_VALUE) {
+                DWORD written = 0;
+                WriteFile(hf, msg, static_cast<DWORD>(len), &written, nullptr);
+                FlushFileBuffers(hf);
+                CloseHandle(hf);
+            }
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+}  // namespace
+
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
-    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
-        FILE* fp = nullptr;
-        freopen_s(&fp, "CONOUT$", "w", stdout);
-        freopen_s(&fp, "CONOUT$", "w", stderr);
+    {
+        std::error_code ec;
+        auto log_dir = ff::default_dpapi_token_path().parent_path();
+        std::filesystem::create_directories(log_dir, ec);
+        auto log_file = log_dir / "worker.log";
+        auto crash_file = log_dir / "worker.crash.log";
+        std::wstring wcrash = crash_file.wstring();
+        if (wcrash.size() < MAX_PATH) {
+            wcscpy_s(g_crash_log_path, wcrash.c_str());
+        }
+        SetUnhandledExceptionFilter(on_unhandled_seh);
+
+        if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+            FILE* fp = nullptr;
+            freopen_s(&fp, "CONOUT$", "w", stdout);
+        }
+        // Always persist GUI stderr to worker.log with _SH_DENYNO (FILE_SHARE_READ | FILE_SHARE_WRITE)
+        // so crash diagnostics, GPU recovery logs, and duplicate-launch notices are always captured on disk.
+        if (std::filesystem::exists(log_file, ec) &&
+            std::filesystem::file_size(log_file, ec) > 8 * 1024 * 1024) {
+            std::filesystem::rename(log_file, log_dir / "worker.prev.log", ec);
+        }
+        FILE* nul_fp = nullptr;
+        freopen_s(&nul_fp, "NUL", "w", stderr);
+        FILE* shared_fp = _wfsopen(log_file.wstring().c_str(), L"a", _SH_DENYNO);
+        if (shared_fp && _fileno(stderr) >= 0) {
+            _dup2(_fileno(shared_fp), _fileno(stderr));
+            std::fclose(shared_fp);
+            std::setvbuf(stderr, nullptr, _IONBF, 0);
+        } else if (shared_fp) {
+            std::fclose(shared_fp);
+        }
+    }
+    {
+        char ts[48] = {};
+        format_utc_iso(ts, sizeof(ts));
+        std::fprintf(stderr, "[%s] [gui] starting pid=%lu\n",
+                     ts, static_cast<unsigned long>(GetCurrentProcessId()));
+        std::fflush(stderr);
     }
     int wargc = 0;
     LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    int rc = 0;
     if (!wargv || wargc <= 0) {
-        return ff::entry_main(__argc, __argv);
-    }
-    std::vector<std::string> utf8_args(static_cast<size_t>(wargc));
-    std::vector<char*> arg_ptrs(static_cast<size_t>(wargc));
-    for (int i = 0; i < wargc; ++i) {
-        int len = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
-        if (len > 1) {
-            utf8_args[static_cast<size_t>(i)].resize(static_cast<size_t>(len - 1));
-            WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, utf8_args[static_cast<size_t>(i)].data(), len, nullptr, nullptr);
+        rc = ff::entry_main(__argc, __argv);
+    } else {
+        std::vector<std::string> utf8_args(static_cast<size_t>(wargc));
+        std::vector<char*> arg_ptrs(static_cast<size_t>(wargc));
+        for (int i = 0; i < wargc; ++i) {
+            int len = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+            if (len > 1) {
+                utf8_args[static_cast<size_t>(i)].resize(static_cast<size_t>(len - 1));
+                WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, utf8_args[static_cast<size_t>(i)].data(), len, nullptr, nullptr);
+            }
+            arg_ptrs[static_cast<size_t>(i)] = utf8_args[static_cast<size_t>(i)].data();
         }
-        arg_ptrs[static_cast<size_t>(i)] = utf8_args[static_cast<size_t>(i)].data();
+        LocalFree(wargv);
+        rc = ff::entry_main(wargc, arg_ptrs.data());
     }
-    LocalFree(wargv);
-    return ff::entry_main(wargc, arg_ptrs.data());
+    {
+        char ts[48] = {};
+        format_utc_iso(ts, sizeof(ts));
+        std::fprintf(stderr, "[%s] [gui] exiting pid=%lu rc=%d\n",
+                     ts, static_cast<unsigned long>(GetCurrentProcessId()), rc);
+        std::fflush(stderr);
+    }
+    return rc;
 }
 #else
 int main(int argc, char** argv) {

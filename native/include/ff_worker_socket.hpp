@@ -1,0 +1,35 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace ff {
+
+struct WorkerReply {
+    int status;
+    bool gzip;
+    std::vector<uint8_t> body;
+
+    std::string body_text() const { return {body.begin(), body.end()}; }
+};
+
+// Thread-safe. Each call blocks only its caller, including long-poll sync.
+class WorkerSocket {
+public:
+    WorkerSocket(std::string url, const std::string& token, const std::string& worker_id);
+    ~WorkerSocket();
+
+    WorkerReply request(const std::string& method, const std::string& path,
+                        const uint8_t* body, size_t length, int timeout_ms);
+
+    // Interrupts any blocked long-poll call (e.g. background sync) immediately during shutdown.
+    void disconnect();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace ff

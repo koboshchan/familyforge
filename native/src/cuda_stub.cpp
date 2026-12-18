@@ -6,6 +6,11 @@ namespace ff {
 
 bool cuda_is_available_native() { return false; }
 
+bool cuda_reset_device_native(int device_id) {
+    (void)device_id;
+    return false;
+}
+
 CudaGPUProfile detect_cuda_profile_native(int n, int device_id, int batch_override) {
     (void)n;
     (void)device_id;

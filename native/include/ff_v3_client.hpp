@@ -2,6 +2,7 @@
 
 #include "ff_geometry.hpp"
 #include "ff_json.hpp"
+#include "ff_worker_socket.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -130,8 +131,7 @@ public:
 private:
     JsonValue request_json(const std::string& method, const std::string& path, const JsonValue* payload = nullptr, int timeout_override_ms = 0);
 
-    std::string base_url_;
-    std::string auth_token_;
+    WorkerSocket socket_;
     std::string worker_id_;
     std::string device_type_;
     JsonValue capabilities_;
@@ -144,6 +144,7 @@ private:
     std::unordered_set<std::string> uploaded_hashes_;
 
     std::atomic<bool> sync_stop_{false};
+    std::mutex sync_lifecycle_mu_;
     std::mutex sync_cv_mu_;
     std::condition_variable sync_cv_;
     std::thread sync_thread_;

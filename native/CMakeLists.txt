@@ -1,9 +1,49 @@
 cmake_minimum_required(VERSION 3.22)
-project(familyforge_v3_native LANGUAGES CXX)
+project(familyforge_v3_native LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Use the same WebSocket implementation on all platforms, including systems
+# whose packaged curl predates curl_ws_recv or disables WS at build time.
+include(FetchContent)
+function(ff_add_curl)
+    set(BUILD_CURL_EXE OFF)
+    set(BUILD_SHARED_LIBS OFF)
+    set(BUILD_STATIC_LIBS ON)
+    set(BUILD_TESTING OFF)
+    set(BUILD_EXAMPLES OFF)
+    set(BUILD_LIBCURL_DOCS OFF)
+    set(BUILD_MISC_DOCS OFF)
+    set(ENABLE_CURL_MANUAL OFF)
+    set(CURL_DISABLE_INSTALL ON)
+    set(CURL_DISABLE_WEBSOCKETS OFF)
+    set(CURL_USE_LIBPSL OFF)
+    set(CURL_ZLIB OFF)
+    set(CURL_ZSTD OFF)
+    set(CURL_BROTLI OFF)
+    set(CURL_USE_LIBSSH2 OFF)
+    set(USE_NGHTTP2 OFF)
+    set(CURL_USE_LIBIDN2 OFF)
+    foreach(protocol DICT FILE FTP GOPHER IMAP IPFS LDAP LDAPS MQTT POP3 RTSP SMTP TELNET TFTP SMB)
+        set(CURL_DISABLE_${protocol} ON)
+    endforeach()
+    if(POLICY CMP0135)
+        cmake_policy(SET CMP0135 NEW)
+    endif()
+    if(WIN32)
+        set(CURL_USE_SCHANNEL ON)
+    else()
+        set(CURL_USE_OPENSSL ON)
+    endif()
+    FetchContent_Declare(curl
+        URL https://curl.se/download/curl-8.24.0.tar.xz
+        URL_HASH SHA256=fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174
+    )
+    FetchContent_MakeAvailable(curl)
+endfunction()
+ff_add_curl()
 
 if(MSVC)
     add_compile_definitions(NOMINMAX _CRT_SECURE_NO_WARNINGS)
@@ -56,13 +96,14 @@ add_library(ff_core STATIC
     src/json.cpp
     src/geometry.cpp
     src/csv_cert.cpp
-    src/http_client.cpp
+    src/worker_socket.cpp
     src/v3_client.cpp
     src/konig_splice.cpp
     src/families_cpu.cpp
     src/close_cpu.cpp
     src/win32_ui.cpp
 )
+target_link_libraries(ff_core PRIVATE CURL::libcurl)
 target_include_directories(ff_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 if(FF_ENABLE_CUDA)
@@ -73,11 +114,10 @@ else()
 endif()
 
 if(WIN32)
-    target_link_libraries(ff_core PUBLIC winhttp ws2_32 user32 gdi32 comctl32 crypt32 shell32 ole32)
+    target_link_libraries(ff_core PUBLIC ws2_32 user32 gdi32 comctl32 crypt32 shell32 ole32)
 else()
-    find_package(CURL REQUIRED)
     find_package(Threads REQUIRED)
-    target_link_libraries(ff_core PUBLIC CURL::libcurl Threads::Threads)
+    target_link_libraries(ff_core PUBLIC Threads::Threads)
 endif()
 
 add_executable(familyforge_v3_native src/worker_main.cpp)

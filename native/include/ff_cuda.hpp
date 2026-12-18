@@ -53,6 +53,9 @@ struct Stage2CudaOutput {
 
 bool cuda_is_available_native();
 
+// Clears thread-local scratch device pointers and resets the CUDA device context after a sticky WDDM/CUDA error.
+bool cuda_reset_device_native(int device_id = 0);
+
 CudaGPUProfile detect_cuda_profile_native(int n, int device_id = 0, int batch_override = 0);
 
 // Pure CUDA C++ Stage 1: Fused shared-memory Verlet + multi-step analytic SAT Adam + exact FP64 top-K verify.

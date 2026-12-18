@@ -1,6 +1,5 @@
 #include "ff_v3_client.hpp"
 #include "ff_gzip.hpp"
-#include "ff_http.hpp"
 #include "ff_sha256.hpp"
 
 #include <algorithm>
@@ -303,17 +302,12 @@ FamilyForgeV3Client::FamilyForgeV3Client(
     std::string device_type,
     JsonValue capabilities,
     int timeout_ms)
-    : base_url_(std::move(server_url)),
-      auth_token_(std::move(auth_token)),
+    : socket_(std::move(server_url), auth_token, worker_id),
       worker_id_(std::move(worker_id)),
       device_type_(std::move(device_type)),
       capabilities_(std::move(capabilities)),
       timeout_ms_(timeout_ms),
-      blobs_(cache_dir) {
-    while (!base_url_.empty() && base_url_.back() == '/') {
-        base_url_.pop_back();
-    }
-}
+      blobs_(cache_dir) {}
 
 FamilyForgeV3Client::~FamilyForgeV3Client() {
     stop_background_sync();
@@ -325,23 +319,13 @@ JsonValue FamilyForgeV3Client::request_json(
     const JsonValue* payload,
     int timeout_override_ms) {
     std::string body_str = payload ? payload->dump() : "";
-    std::vector<std::pair<std::string, std::string>> hdrs = {
-        {"Accept", "application/json, application/octet-stream, text/plain, */*"},
-        {"Authorization", "Bearer " + auth_token_},
-        {"X-Worker-ID", worker_id_},
-    };
-    if (payload) {
-        hdrs.emplace_back("Content-Type", "application/json");
-    }
-
     int t_ms = timeout_override_ms > 0 ? timeout_override_ms : timeout_ms_;
     std::string last_err;
     for (int attempt = 0; attempt < 4; ++attempt) {
         try {
-            HttpResponse resp = http_request(
+            WorkerReply resp = socket_.request(
                 method,
-                base_url_ + path,
-                hdrs,
+                path,
                 payload ? reinterpret_cast<const uint8_t*>(body_str.data()) : nullptr,
                 payload ? body_str.size() : 0,
                 t_ms);
@@ -354,7 +338,12 @@ JsonValue FamilyForgeV3Client::request_json(
             last_err = "HTTP " + std::to_string(resp.status);
         } catch (const std::exception& e) {
             std::string msg = e.what();
-            if (msg.rfind("HTTP 4", 0) == 0) throw;
+            // A dropped reply does not imply the server rejected a mutation; intentional local disconnect must not retry.
+            if (method == "POST" || msg.rfind("HTTP 4", 0) == 0 ||
+                msg.find("WebSocket disconnected") != std::string::npos ||
+                msg.find("WebSocket stopped") != std::string::npos) {
+                throw;
+            }
             last_err = msg;
         }
         if (attempt + 1 < 4) {
@@ -365,11 +354,7 @@ JsonValue FamilyForgeV3Client::request_json(
 }
 
 bool FamilyForgeV3Client::health() {
-    std::vector<std::pair<std::string, std::string>> hdrs = {
-        {"Authorization", "Bearer " + auth_token_},
-        {"X-Worker-ID", worker_id_},
-    };
-    auto resp = http_request("GET", base_url_ + "/health", hdrs, nullptr, 0, timeout_ms_);
+    auto resp = socket_.request("GET", "/health", nullptr, 0, timeout_ms_);
     return resp.status == 200 && lower_trim(resp.body_text()) == "ok";
 }
 
@@ -462,30 +447,21 @@ std::string FamilyForgeV3Client::upload_blob(
     std::vector<uint8_t> gz;
     const uint8_t* send_ptr = raw.data();
     size_t send_len = raw.size();
-    bool sent_gz = false;
     if (compress && raw.size() >= 512) {
         gz = gzip_compress(raw.data(), raw.size());
         if (gz.size() < raw.size()) {
             send_ptr = gz.data();
             send_len = gz.size();
-            sent_gz = true;
         }
     }
 
-    std::vector<std::pair<std::string, std::string>> hdrs = {
-        {"Authorization", "Bearer " + auth_token_},
-        {"X-Worker-ID", worker_id_},
-        {"Content-Type", "application/octet-stream"},
-    };
-    if (sent_gz) hdrs.emplace_back("Content-Encoding", "gzip");
-
     std::string path = "/api/v3/blobs?n=" + std::to_string(n) + "&dtype=" + dtype;
-    HttpResponse resp;
+    WorkerReply resp;
     std::string last_err;
     bool ok = false;
     for (int attempt = 0; attempt < 4; ++attempt) {
         try {
-            resp = http_request("POST", base_url_ + path, hdrs, send_ptr, send_len, timeout_ms_);
+            resp = socket_.request("POST", path, send_ptr, send_len, timeout_ms_);
             if (resp.status >= 200 && resp.status < 300) {
                 ok = true;
                 break;
@@ -521,17 +497,12 @@ std::vector<uint8_t> FamilyForgeV3Client::get_blob(const std::string& blob_hash)
         return *cached;
     }
 
-    std::vector<std::pair<std::string, std::string>> hdrs = {
-        {"Authorization", "Bearer " + auth_token_},
-        {"X-Worker-ID", worker_id_},
-        {"Accept-Encoding", "gzip"},
-    };
-    HttpResponse resp;
+    WorkerReply resp;
     std::string last_err;
     bool ok = false;
     for (int attempt = 0; attempt < 4; ++attempt) {
         try {
-            resp = http_request("GET", base_url_ + "/api/v3/blobs/" + h, hdrs, nullptr, 0, timeout_ms_);
+            resp = socket_.request("GET", "/api/v3/blobs/" + h, nullptr, 0, timeout_ms_);
             if (resp.status >= 200 && resp.status < 300) {
                 ok = true;
                 break;
@@ -554,9 +525,7 @@ std::vector<uint8_t> FamilyForgeV3Client::get_blob(const std::string& blob_hash)
     }
 
     std::vector<uint8_t> raw;
-    auto it = resp.headers.find("content-encoding");
-    bool is_gz = (it != resp.headers.end() && it->second.find("gzip") != std::string::npos) ||
-                 is_gzip_bytes(resp.body.data(), resp.body.size());
+    bool is_gz = resp.gzip || is_gzip_bytes(resp.body.data(), resp.body.size());
     if (is_gz) {
         raw = gzip_decompress(resp.body.data(), resp.body.size());
     } else {
@@ -657,6 +626,7 @@ JsonValue FamilyForgeV3Client::sync_once(int wait_sec) {
 }
 
 void FamilyForgeV3Client::start_background_sync(int wait_sec) {
+    std::lock_guard<std::mutex> lk(sync_lifecycle_mu_);
     if (sync_thread_.joinable()) return;
     sync_stop_.store(false);
     sync_thread_ = std::thread([this, wait_sec]() {
@@ -665,8 +635,8 @@ void FamilyForgeV3Client::start_background_sync(int wait_sec) {
             try {
                 sync_once(wait_sec);
             } catch (...) {
-                std::unique_lock<std::mutex> lk(sync_cv_mu_);
-                sync_cv_.wait_for(lk, std::chrono::seconds(3), [this]() { return sync_stop_.load(); });
+                std::unique_lock<std::mutex> clk(sync_cv_mu_);
+                sync_cv_.wait_for(clk, std::chrono::seconds(3), [this]() { return sync_stop_.load(); });
             }
         }
     });
@@ -675,8 +645,17 @@ void FamilyForgeV3Client::start_background_sync(int wait_sec) {
 void FamilyForgeV3Client::stop_background_sync() {
     sync_stop_.store(true);
     sync_cv_.notify_all();
-    if (sync_thread_.joinable()) {
-        sync_thread_.join();
+    std::thread to_join;
+    {
+        std::lock_guard<std::mutex> lk(sync_lifecycle_mu_);
+        if (sync_thread_.joinable()) {
+            to_join = std::move(sync_thread_);
+        }
+    }
+    if (to_join.joinable()) {
+        // Interrupt any in-flight long-poll /api/v3/sync frame immediately so UI/CLI shutdown does not wait 12s.
+        socket_.disconnect();
+        to_join.join();
     }
 }
 

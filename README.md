@@ -5,7 +5,7 @@ FamilyForge is a distributed heterogeneous CPU + GPU solver for 2D unit-square p
 This repository contains:
 
 - **`native/`** — Drop-in pure C++17 + CUDA C++ worker (`familyforge_v3_native`, plus native Win32 desktop GUI `familyforge_v3_gui` / `--ui` on Windows), with zero Python or PyTorch dependencies at runtime.
-- **`server/`** — Pure Go v3 coordinator (`familyforge-server`) providing capability-aware leasing, content-addressed gzip blob storage, UCB auto-wave scheduling, long-poll `/api/v3/sync` state replication, and a public aggregate stats page (`/` and `/api/public/stats`).
+- **`server/`** — Go v3 coordinator (`familyforge-server`) providing capability-aware leasing, persistent multiplexed `/api/v3/ws` worker WebSockets, content-addressed gzip blob storage, UCB auto-wave scheduling, `/api/v3/sync` state replication, and a public aggregate stats page (`/` and `/api/public/stats`).
 - **`python/`** — Reference Python/PyTorch worker (`familyforge-worker`) implementing the same v3 wire protocol.
 
 ---
@@ -42,7 +42,7 @@ FamilyForge splits packing search into four decoupled stages connected through c
 
 ### 1. Native C++17 / CUDA Worker (`native/`)
 
-Requires CMake $\ge 3.22$, a C++17 compiler (GCC, Clang, or MSVC 2022), Ninja (recommended), and CUDA Toolkit $12.x$ for GPU stages (`libcurl` on Linux/macOS; native `winhttp.lib` on Windows).
+Requires CMake $\ge 3.22$, a C++17 compiler (GCC, Clang, or MSVC 2022), Ninja (recommended), and CUDA Toolkit $12.x$ for GPU stages (persistent WebSocket transport uses CMake-bundled static `libcurl` with native Schannel TLS on Windows and OpenSSL on Linux/macOS).
 
 **Linux / macOS:**
 
@@ -73,7 +73,7 @@ cmake --build native/build -j
 
 ### 2. Go v3 Coordinator (`server/`)
 
-Requires Go $\ge 1.22$ (standard library only, zero external Go module dependencies):
+Requires Go $\ge 1.22$:
 
 ```bash
 cd server
