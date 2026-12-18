@@ -35,6 +35,14 @@ function(ff_add_curl)
     if(WIN32)
         set(CURL_USE_SCHANNEL ON)
     else()
+        if(APPLE AND NOT DEFINED OPENSSL_ROOT_DIR)
+            foreach(cand "/opt/homebrew/opt/openssl@3" "/opt/homebrew/opt/openssl" "/usr/local/opt/openssl@3" "/usr/local/opt/openssl")
+                if(EXISTS "${cand}/include/openssl/ssl.h")
+                    set(OPENSSL_ROOT_DIR "${cand}")
+                    break()
+                endif()
+            endforeach()
+        endif()
         set(CURL_USE_OPENSSL ON)
     endif()
     FetchContent_Declare(curl
@@ -64,8 +72,23 @@ else()
 endif()
 
 option(FF_ENABLE_CUDA "Build pure CUDA C++ GPU Stage 1 & Stage 2 relaxer" ON)
+if(APPLE)
+    option(FF_ENABLE_METAL "Build native Apple Metal GPU Stage 1 & Stage 2 relaxer (macOS)" ON)
+    set(FF_ENABLE_CUDA OFF)
+else()
+    set(FF_ENABLE_METAL OFF)
+endif()
 
-if(FF_ENABLE_CUDA)
+if(FF_ENABLE_METAL)
+    enable_language(OBJCXX)
+    set(CMAKE_OBJCXX_STANDARD 17)
+    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+    set(CMAKE_OBJCXX_EXTENSIONS OFF)
+    find_library(FF_METAL_FRAMEWORK Metal REQUIRED)
+    find_library(FF_FOUNDATION_FRAMEWORK Foundation REQUIRED)
+    add_compile_definitions(FF_HAS_METAL=1)
+    message(STATUS "FamilyForge Native: Apple Metal enabled (Stage 1 FP32 + Stage 2 df64 compute shaders)")
+elseif(FF_ENABLE_CUDA)
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89" CACHE STRING "Target CUDA architectures")
     endif()
@@ -115,7 +138,31 @@ endif()
 
 add_library(ff_cuda_backend STATIC)
 target_include_directories(ff_cuda_backend PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-if(FF_ENABLE_CUDA)
+if(FF_ENABLE_METAL)
+    set(FF_METAL_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    set(FF_METAL_SHADER_HEADER "${FF_METAL_GEN_DIR}/relax_metal_shaders.hpp")
+    file(MAKE_DIRECTORY "${FF_METAL_GEN_DIR}")
+    add_custom_command(
+        OUTPUT "${FF_METAL_SHADER_HEADER}"
+        COMMAND "${CMAKE_COMMAND}"
+            "-DSTAGE1_METAL=${CMAKE_CURRENT_SOURCE_DIR}/metal/relax_metal_stage1.metal"
+            "-DSTAGE2_METAL=${CMAKE_CURRENT_SOURCE_DIR}/metal/relax_metal_stage2.metal"
+            "-DOUT_HEADER=${FF_METAL_SHADER_HEADER}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/metal/embed_shaders.cmake"
+        DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/metal/relax_metal_stage1.metal"
+            "${CMAKE_CURRENT_SOURCE_DIR}/metal/relax_metal_stage2.metal"
+            "${CMAKE_CURRENT_SOURCE_DIR}/metal/embed_shaders.cmake"
+        COMMENT "Embedding Metal compute shaders into relax_metal_shaders.hpp"
+        VERBATIM
+    )
+    target_sources(ff_cuda_backend PRIVATE metal/relax_metal.mm "${FF_METAL_SHADER_HEADER}")
+    target_include_directories(ff_cuda_backend PRIVATE "${FF_METAL_GEN_DIR}")
+    set_source_files_properties(metal/relax_metal.mm PROPERTIES
+        COMPILE_OPTIONS "-fobjc-arc;-Wall;-Wextra;-O3"
+    )
+    target_link_libraries(ff_cuda_backend PUBLIC "${FF_METAL_FRAMEWORK}" "${FF_FOUNDATION_FRAMEWORK}")
+elseif(FF_ENABLE_CUDA)
     target_sources(ff_cuda_backend PRIVATE cuda/relax_cuda.cu)
     target_link_libraries(ff_cuda_backend PUBLIC CUDA::cudart_static)
 else()
@@ -147,3 +194,7 @@ target_link_libraries(ff_close_bench PRIVATE ff_core ff_cuda_backend)
 add_executable(ff_gpu_upload_tests tests/test_gpu_upload.cpp)
 target_link_libraries(ff_gpu_upload_tests PRIVATE ff_core ff_cuda_backend)
 add_test(NAME ff_gpu_upload_tests COMMAND ff_gpu_upload_tests)
+
+add_executable(ff_metal_vs_cpu_tests tests/test_metal_vs_cpu.cpp)
+target_link_libraries(ff_metal_vs_cpu_tests PRIVATE ff_core ff_cuda_backend)
+add_test(NAME ff_metal_vs_cpu_tests COMMAND ff_metal_vs_cpu_tests)

@@ -109,7 +109,7 @@ func (s *State) fleetCapabilitiesLocked(now time.Time) (hasHighFP64 bool, active
 			continue
 		}
 		if wi.Capabilities != nil {
-			hasGPU := wi.Capabilities.Backend == "cuda" || wi.Capabilities.Backend == "mps"
+			hasGPU := wi.Capabilities.Backend == "cuda" || wi.Capabilities.Backend == "metal" || wi.Capabilities.Backend == "mps"
 			if hasGPU {
 				activeGPUs++
 			}
@@ -175,7 +175,7 @@ func normalizeCapabilities(caps *WorkerCapabilities, deviceType string) WorkerCa
 	}
 	if len(out.Roles) == 0 {
 		switch out.Backend {
-		case "cuda":
+		case "cuda", "metal":
 			if out.FP64TFLOPS >= HighFP64ThresholdTFLOP {
 				out.Roles = []string{StageSqueezeRefine, StageSqueezeBroad}
 			} else {
@@ -854,7 +854,7 @@ func (s *State) pickAutoTargetAndFamilyLocked(stage string, caps WorkerCapabilit
 			}
 		}
 		// Hardware VRAM affinity (soft preference, never starves)
-		if stage == StageSqueezeBroad && caps.Backend == "cuda" {
+		if stage == StageSqueezeBroad && (caps.Backend == "cuda" || caps.Backend == "metal") {
 			if caps.VRAMGB >= 20.0 && tm.N >= 250 {
 				nScore += 6.0
 			} else if caps.VRAMGB > 0 && caps.VRAMGB < 20.0 && tm.N <= 450 {
@@ -1081,7 +1081,7 @@ func (s *State) leaseV3JobLocked(
 	// 3. StageSqueezeBroad (CPU seed-pack batches first, then shared v2/v3 exploration backlog, then UCB auto-wave)
 	if hasRole(caps.Roles, StageSqueezeBroad) && s.totalRefineItemsLocked() < BackpressureMaxRefine {
 		vramAffinity := func(n int) float64 {
-			if caps.Backend != "cuda" {
+			if caps.Backend != "cuda" && caps.Backend != "metal" {
 				return 0
 			}
 			if caps.VRAMGB >= 20.0 && n >= 250 {

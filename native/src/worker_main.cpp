@@ -113,8 +113,11 @@ bool is_known_stage(const std::string& s) {
 }
 
 int parse_cuda_device_id(const std::string& dev) {
-    if (dev.rfind("cuda:", 0) == 0 && dev.size() > 5) {
-        try { return std::max(0, std::stoi(dev.substr(5))); } catch (...) {}
+    for (const char* pref : {"cuda:", "metal:", "mps:"}) {
+        size_t plen = std::strlen(pref);
+        if (dev.rfind(pref, 0) == 0 && dev.size() > plen) {
+            try { return std::max(0, std::stoi(dev.substr(plen))); } catch (...) {}
+        }
     }
     return 0;
 }
@@ -218,7 +221,7 @@ WorkerPlan resolve_worker_plan_native(const WorkerArgs& args) {
         for (const auto& st : explicit_stages) {
             if (st == STAGE_SQUEEZE_BROAD || st == STAGE_SQUEEZE_REFINE) {
                 if (!plan.has_gpu) {
-                    throw std::runtime_error("GPU stage '" + st + "' requested, but no CUDA GPU is available.");
+                    throw std::runtime_error("GPU stage '" + st + "' requested, but no GPU (CUDA/Metal) is available.");
                 }
                 plan.gpu_roles.push_back(st);
             } else {
@@ -227,7 +230,7 @@ WorkerPlan resolve_worker_plan_native(const WorkerArgs& args) {
         }
     } else if (role_norm == "gpu") {
         if (!plan.has_gpu) {
-            throw std::runtime_error("--role gpu requested, but no CUDA GPU detected.");
+            throw std::runtime_error("--role gpu requested, but no GPU (CUDA/Metal) detected.");
         }
         if (plan.gpu_profile.fp64_tflops >= 2.5) {
             plan.gpu_roles = {STAGE_SQUEEZE_REFINE, STAGE_SQUEEZE_BROAD};
@@ -239,7 +242,7 @@ WorkerPlan resolve_worker_plan_native(const WorkerArgs& args) {
         plan.cpu_roles = {STAGE_CLOSE_CERTIFY, STAGE_FAMILY_SEARCH};
     } else if (role_norm == "hybrid") {
         if (!plan.has_gpu) {
-            throw std::runtime_error("--role hybrid requested, but no CUDA GPU detected (use --role cpu or --role auto).");
+            throw std::runtime_error("--role hybrid requested, but no GPU (CUDA/Metal) detected (use --role cpu or --role auto).");
         }
         if (plan.gpu_profile.fp64_tflops >= 2.5) {
             plan.gpu_roles = {STAGE_SQUEEZE_REFINE, STAGE_SQUEEZE_BROAD};
@@ -289,12 +292,12 @@ WorkerPlan resolve_worker_plan_native(const WorkerArgs& args) {
 
         plan.gpu_caps = JsonValue::object();
         plan.gpu_caps["roles"] = std::move(roles_arr);
-        plan.gpu_caps["backend"] = "cuda";
+        plan.gpu_caps["backend"] = plan.gpu_profile.backend;
         plan.gpu_caps["device_name"] = plan.gpu_profile.name;
         plan.gpu_caps["vram_gb"] = plan.gpu_profile.vram_gb;
         plan.gpu_caps["fp64_tflops"] = plan.gpu_profile.fp64_tflops;
         plan.gpu_caps["fp32_tflops"] = plan.gpu_profile.fp32_tflops;
-        plan.gpu_caps["supports_fp64"] = true;
+        plan.gpu_caps["supports_fp64"] = plan.gpu_profile.supports_fp64;
         plan.gpu_caps["cpu_cores"] = plan.total_cores;
         plan.gpu_caps["min_n"] = 1;
         plan.gpu_caps["max_n"] = 1000;
@@ -1424,7 +1427,7 @@ void print_usage(const char* prog) {
         "  --worker-id <id>           Explicit worker ID (default: stable persisted <host>-<device>)\n"
         "  --role <role>              auto | gpu | cpu | hybrid | comma-separated stages\n"
         "  --cpu-workers <N>          Number of native C++ CPU worker threads (alias: --threads; default: auto)\n"
-        "  --device <dev>             cuda | cuda:0 | cpu\n"
+        "  --device <dev>             cuda | cuda:0 | metal | metal:0 | cpu\n"
         "  --merged-csv <path>        Path to baseline baseline.csv\n"
         "  --families <csv>           Optional comma-separated family filter\n"
         "  --batch-size <B>           Stage-1 GPU batch size override\n"
