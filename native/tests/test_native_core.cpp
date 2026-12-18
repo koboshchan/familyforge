@@ -145,6 +145,19 @@ int main() {
     FF_CHECK(dpapi_load_token(tmp_dpapi) == "test-ephemeral-token-value-123");
     dpapi_clear_token(tmp_dpapi);
     FF_CHECK(dpapi_load_token(tmp_dpapi).empty());
+
+    auto tmp_cfg = std::filesystem::temp_directory_path() / "ff_test_ui_settings.json";
+    SavedUiSettings s_in;
+    s_in.server_url = "http://127.0.0.1:18379";
+    s_in.role = "hybrid";
+    s_in.cpu_workers = 12;
+    s_in.worker_id = "TESTHOST-RTX_4070";
+    FF_CHECK(save_ui_settings(s_in, tmp_cfg));
+    SavedUiSettings s_out = load_ui_settings(tmp_cfg);
+    FF_CHECK(s_out.server_url == s_in.server_url && s_out.role == "hybrid" &&
+             s_out.cpu_workers == 12 && s_out.worker_id == "TESTHOST-RTX_4070");
+    std::error_code ec;
+    std::filesystem::remove(tmp_cfg, ec);
 #endif
 
     std::cout << "[test_native_core] ALL TESTS PASSED\n";

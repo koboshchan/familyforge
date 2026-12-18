@@ -113,6 +113,8 @@ func (s *State) handlePublicStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	const publicRecentWindowSec = 600 // Hide stale workers not seen for >10 minutes
+
 	_, activeGPUs, activeCPUs := s.fleetCapabilitiesLocked(now)
 	onlineCutoff := now.Add(-OnlineWindowSec * time.Second)
 	onlineCount := 0
@@ -144,6 +146,11 @@ func (s *State) handlePublicStats(w http.ResponseWriter, r *http.Request) {
 		}
 		workerLayoutsSum += wi.TotalLayouts
 		workerJobsSum += wi.JobsCompleted
+
+		// Omit workers not seen within the last 10 minutes from the public fleet table
+		if wi.LastSeen.IsZero() || ago > publicRecentWindowSec {
+			continue
+		}
 		wRows = append(wRows, sortableWorker{
 			lastSeen: wi.LastSeen,
 			row: publicWorkerRow{
@@ -330,7 +337,7 @@ async function poll() {
 
     document.getElementById('kWorkers').textContent = fmtInt(d.fleet.online_workers) + ' online';
     document.getElementById('kWorkersSub').textContent =
-      fmtInt(d.fleet.active_gpus) + ' GPUs · ' + fmtInt(d.fleet.active_cpus) + ' CPU workers · ' + fmtInt(d.fleet.registered_workers) + ' registered';
+      fmtInt(d.fleet.active_gpus) + ' GPUs · ' + fmtInt(d.fleet.active_cpus) + ' CPU workers';
 
     document.getElementById('kRate').textContent = fmtRate(d.fleet.live_throughput_layouts_per_sec || d.fleet.live_throughput_per_sec);
     document.getElementById('kLayouts').textContent = fmtInt(d.fleet.total_layouts_evaluated) + ' layouts evaluated';
@@ -358,7 +365,7 @@ async function poll() {
       '<td class="num">' + fmtInt(w.jobs_completed) + '</td>' +
       '<td class="num">' + fmtInt(w.total_layouts) + '</td>' +
       '<td class="num">' + (w.online && w.throughput_per_sec > 0 ? fmtRate(w.throughput_per_sec) : '-') + '</td></tr>'
-    ).join('') : '<tr><td colspan="7" style="color:var(--muted)">No workers registered yet</td></tr>';
+    ).join('') : '<tr><td colspan="7" style="color:var(--muted)">No active workers in the last 10 minutes</td></tr>';
   } catch (e) {
     const pill = document.getElementById('statusPill');
     pill.textContent = 'offline';

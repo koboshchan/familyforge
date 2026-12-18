@@ -444,6 +444,59 @@ void dpapi_clear_token(const std::filesystem::path& custom_path) {
     std::filesystem::remove(p, ec);
 }
 
+std::filesystem::path default_ui_settings_path() {
+    return default_dpapi_token_path().parent_path() / "ui_settings.json";
+}
+
+SavedUiSettings load_ui_settings(const std::filesystem::path& custom_path) {
+    SavedUiSettings out;
+    std::filesystem::path p = custom_path.empty() ? default_ui_settings_path() : custom_path;
+    std::error_code ec;
+    if (!std::filesystem::exists(p, ec)) return out;
+    std::ifstream f(p, std::ios::binary);
+    if (!f.is_open()) return out;
+    std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    try {
+        JsonValue j = JsonValue::parse(raw);
+        if (!j.is_object()) return out;
+        out.server_url = j["server_url"].as_string();
+        out.role = j["role"].as_string();
+        out.cpu_workers = static_cast<int>(j["cpu_workers"].as_int(-1));
+        out.checkpoint_dir = j["checkpoint_dir"].as_string();
+        out.worker_id = j["worker_id"].as_string();
+        out.device_str = j["device_str"].as_string();
+        out.merged_csv = j["merged_csv"].as_string();
+        out.families_csv = j["families_csv"].as_string();
+        out.batch_size = static_cast<int>(j["batch_size"].as_int(0));
+        out.lease_ttl_sec = static_cast<int>(j["lease_ttl_sec"].as_int(0));
+        out.cpu_close_budget_sec = j["cpu_close_budget_sec"].as_double(0.0);
+    } catch (...) {}
+    return out;
+}
+
+bool save_ui_settings(const SavedUiSettings& cfg, const std::filesystem::path& custom_path) {
+    std::filesystem::path p = custom_path.empty() ? default_ui_settings_path() : custom_path;
+    std::error_code ec;
+    std::filesystem::create_directories(p.parent_path(), ec);
+    JsonValue j = JsonValue::object();
+    j["server_url"] = cfg.server_url;
+    j["role"] = cfg.role;
+    j["cpu_workers"] = cfg.cpu_workers;
+    j["checkpoint_dir"] = cfg.checkpoint_dir;
+    j["worker_id"] = cfg.worker_id;
+    j["device_str"] = cfg.device_str;
+    j["merged_csv"] = cfg.merged_csv;
+    j["families_csv"] = cfg.families_csv;
+    j["batch_size"] = cfg.batch_size;
+    j["lease_ttl_sec"] = cfg.lease_ttl_sec;
+    j["cpu_close_budget_sec"] = cfg.cpu_close_budget_sec;
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) return false;
+    std::string dumped = j.dump();
+    f.write(dumped.data(), static_cast<std::streamsize>(dumped.size()));
+    return f.good();
+}
+
 // =============================================================================
 // Lightweight Dynamic NVML GPU Utilization & VRAM Sampler (zero build deps)
 // =============================================================================
@@ -1005,9 +1058,14 @@ void refresh_main_window(MainWindowCtx& ctx) {
 
     // 5. Bottom Status & Start/Stop Button
     std::wstring up = format_hms(snap.uptime_sec);
-    std::wstring st_line = snap.paused
-        ? (L"Status: Stopped (Paused)  (Uptime " + up + L")")
-        : (L"Status: Running  (Uptime " + up + L")");
+    std::wstring st_line;
+    if (snap.paused) {
+        st_line = (snap.jobs_done == 0)
+            ? L"Status: Ready (Stopped) — click Start Worker"
+            : (L"Status: Stopped (Paused)  (Uptime " + up + L")");
+    } else {
+        st_line = L"Status: Running  (Uptime " + up + L")";
+    }
     set_text_if_changed(ctx.hStatusText, ctx.cStatusText, st_line);
 
     std::wstring btn_lbl = snap.paused ? L"Start Worker" : L"Stop Worker";
@@ -1086,6 +1144,9 @@ bool run_main_worker_window(
         hooks.has_gpu,
         hooks.gpu_device_id,
         hooks.initial_main_score);
+    if (!hooks.autostart) {
+        telemetry->set_paused(true);
+    }
     if (initial_stats.is_object()) {
         telemetry->apply_server_stats(initial_stats);
     }

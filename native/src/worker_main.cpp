@@ -35,6 +35,7 @@
 #endif
 #include <windows.h>
 #include <winsock2.h>
+#include <shellapi.h>
 #else
 #include <unistd.h>
 #endif
@@ -118,15 +119,26 @@ struct WorkerArgs {
     std::string auth_token = get_env_str("FAMILYFORGE_TOKEN", get_env_str("AUTH_TOKEN", ""));
     bool auth_token_explicit = false;
     std::filesystem::path checkpoint_dir = "./forge_ckpt";
+    bool checkpoint_dir_explicit = false;
     std::string worker_id;
+    bool worker_id_explicit = false;
     std::string role = "auto";
+    bool role_explicit = false;
     int cpu_workers = -1;  // -1 = auto
+    bool cpu_workers_explicit = false;
     std::string device_str;
+    bool device_explicit = false;
     std::filesystem::path merged_csv = "baseline.csv";
+    bool merged_csv_explicit = false;
     std::vector<std::string> families;
+    std::string families_raw;
+    bool families_explicit = false;
     int batch_size = 0;
+    bool batch_size_explicit = false;
     int lease_ttl_sec = 600;
+    bool lease_ttl_explicit = false;
     double cpu_close_budget_sec = 32.0;
+    bool cpu_close_budget_explicit = false;
     int max_jobs = 0;
     bool allow_auto_wave = true;
     bool seed_targets_if_empty = true;
@@ -136,6 +148,7 @@ struct WorkerArgs {
 #else
     bool ui_mode = false;
 #endif
+    bool autostart = false;
     bool logout_saved_token = false;
 };
 
@@ -1256,13 +1269,15 @@ void print_usage(const char* prog) {
     std::printf(
         "Usage: %s [options]\n"
         "  --ui                       Launch native Windows GUI (token login, live score/targets/stats, Start/Stop)\n"
+        "  --autostart                In GUI mode, start running jobs immediately upon login (default: wait for Start)\n"
+        "  --no-autostart             In GUI mode, open paused and wait for Start button\n"
         "  --logout                   Clear locally saved (DPAPI) worker token before starting\n"
-        "  --server-url <url>         FamilyForge v3 server URL (default: env FAMILYFORGE_URL; https://forge.kjt.lol in --ui)\n"
-        "  --auth-token <token>       Bearer token (default: env FAMILYFORGE_TOKEN / AUTH_TOKEN or saved DPAPI token in --ui)\n"
+        "  --server-url <url>         FamilyForge v3 server URL (alias: --server; overrides saved setting)\n"
+        "  --auth-token <token>       Bearer token (alias: --token; overrides saved DPAPI token)\n"
         "  --checkpoint-dir <dir>     Local blob cache & elite checkpoint directory (default: ./forge_ckpt)\n"
-        "  --worker-id <id>           Explicit worker ID\n"
+        "  --worker-id <id>           Explicit worker ID (default: stable persisted <host>-<device>)\n"
         "  --role <role>              auto | gpu | cpu | hybrid | comma-separated stages\n"
-        "  --cpu-workers <N>          Number of native C++ CPU worker threads (default: auto)\n"
+        "  --cpu-workers <N>          Number of native C++ CPU worker threads (alias: --threads; default: auto)\n"
         "  --device <dev>             cuda | cuda:0 | cpu\n"
         "  --merged-csv <path>        Path to baseline baseline.csv\n"
         "  --families <csv>           Optional comma-separated family filter\n"
@@ -1274,6 +1289,53 @@ void print_usage(const char* prog) {
         "  --no-seed-targets          Skip initial target seeding check\n"
         "  --self-bench <json_path>   Run deterministic pure-C++/CUDA benchmark suite and write JSON\n",
         prog);
+}
+
+std::string sanitize_id_part(std::string s) {
+    for (const char* pref : {"NVIDIA_GeForce_", "NVIDIA_", "Native_"}) {
+        size_t plen = std::strlen(pref);
+        if (s.rfind(pref, 0) == 0 && s.size() > plen) {
+            s = s.substr(plen);
+            break;
+        }
+    }
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            out.push_back(c);
+        } else if (c == ' ' || c == '.') {
+            out.push_back('_');
+        }
+    }
+    if (out.size() > 28) out.resize(28);
+    return out.empty() ? "worker" : out;
+}
+
+std::string resolve_stable_worker_id(const std::filesystem::path& ckpt_dir, const std::string& device_label) {
+    std::string short_dev = sanitize_id_part(device_label);
+    std::filesystem::path id_file = ckpt_dir / ("worker_id_" + short_dev + ".txt");
+    std::error_code ec;
+    if (std::filesystem::exists(id_file, ec)) {
+        std::ifstream f(id_file);
+        std::string saved;
+        if (std::getline(f, saved)) {
+            size_t a = saved.find_first_not_of(" \t\r\n");
+            if (a != std::string::npos) {
+                size_t b = saved.find_last_not_of(" \t\r\n");
+                saved = saved.substr(a, b - a + 1);
+                if (!saved.empty()) return saved;
+            }
+        }
+    }
+    std::string generated = sanitize_id_part(get_hostname_str()) + "-" + short_dev;
+    std::filesystem::create_directories(ckpt_dir, ec);
+    std::ofstream out(id_file, std::ios::trunc);
+    if (out.is_open()) {
+        out << generated << "\n";
+    }
+    return generated;
 }
 
 int entry_main(int argc, char** argv) {
@@ -1289,34 +1351,49 @@ int entry_main(int argc, char** argv) {
             return 0;
         } else if (a == "--ui") {
             args.ui_mode = true;
+        } else if (a == "--autostart") {
+            args.autostart = true;
+        } else if (a == "--no-autostart" || a == "--start-paused") {
+            args.autostart = false;
         } else if (a == "--logout") {
             args.logout_saved_token = true;
-        } else if (a == "--server-url") {
+        } else if (a == "--server-url" || a == "--server") {
             args.server_url = next_val();
             args.server_url_explicit = true;
-        } else if (a == "--auth-token") {
+        } else if (a == "--auth-token" || a == "--token") {
             args.auth_token = next_val();
             args.auth_token_explicit = true;
         } else if (a == "--checkpoint-dir") {
             args.checkpoint_dir = next_val();
+            args.checkpoint_dir_explicit = true;
         } else if (a == "--worker-id") {
             args.worker_id = next_val();
+            args.worker_id_explicit = true;
         } else if (a == "--role") {
             args.role = next_val();
-        } else if (a == "--cpu-workers") {
+            args.role_explicit = true;
+        } else if (a == "--cpu-workers" || a == "--threads") {
             args.cpu_workers = std::stoi(next_val());
+            args.cpu_workers_explicit = true;
         } else if (a == "--device") {
             args.device_str = next_val();
+            args.device_explicit = true;
         } else if (a == "--merged-csv") {
             args.merged_csv = next_val();
+            args.merged_csv_explicit = true;
         } else if (a == "--families") {
-            args.families = split_csv_list(next_val());
+            args.families_raw = next_val();
+            args.families = split_csv_list(args.families_raw);
+            args.families_explicit = true;
         } else if (a == "--batch-size") {
             args.batch_size = std::stoi(next_val());
+            args.batch_size_explicit = true;
         } else if (a == "--lease-ttl") {
             args.lease_ttl_sec = std::stoi(next_val());
+            args.lease_ttl_explicit = true;
         } else if (a == "--cpu-close-budget") {
             args.cpu_close_budget_sec = std::stod(next_val());
+            args.cpu_close_budget_explicit = true;
         } else if (a == "--max-jobs") {
             args.max_jobs = std::stoi(next_val());
         } else if (a == "--no-auto-wave") {
@@ -1345,6 +1422,45 @@ int entry_main(int argc, char** argv) {
         if (args.logout_saved_token) {
             dpapi_clear_token();
         }
+
+        if (args.ui_mode) {
+            // Load persisted GUI settings first; explicit command-line args always override saved values.
+            SavedUiSettings saved = load_ui_settings();
+            if (!args.server_url_explicit) {
+                args.server_url = !saved.server_url.empty() ? saved.server_url : "https://forge.kjt.lol";
+            }
+            if (!args.role_explicit && !saved.role.empty()) {
+                args.role = saved.role;
+            }
+            if (!args.cpu_workers_explicit && saved.cpu_workers >= 0) {
+                args.cpu_workers = saved.cpu_workers;
+            }
+            if (!args.checkpoint_dir_explicit && !saved.checkpoint_dir.empty()) {
+                args.checkpoint_dir = saved.checkpoint_dir;
+            }
+            if (!args.worker_id_explicit && !saved.worker_id.empty()) {
+                args.worker_id = saved.worker_id;
+            }
+            if (!args.device_explicit && !saved.device_str.empty()) {
+                args.device_str = saved.device_str;
+            }
+            if (!args.merged_csv_explicit && !saved.merged_csv.empty()) {
+                args.merged_csv = saved.merged_csv;
+            }
+            if (!args.families_explicit && !saved.families_csv.empty()) {
+                args.families_raw = saved.families_csv;
+                args.families = split_csv_list(saved.families_csv);
+            }
+            if (!args.batch_size_explicit && saved.batch_size > 0) {
+                args.batch_size = saved.batch_size;
+            }
+            if (!args.lease_ttl_explicit && saved.lease_ttl_sec > 0) {
+                args.lease_ttl_sec = saved.lease_ttl_sec;
+            }
+            if (!args.cpu_close_budget_explicit && saved.cpu_close_budget_sec > 0.0) {
+                args.cpu_close_budget_sec = saved.cpu_close_budget_sec;
+            }
+        }
 #endif
 
         std::signal(SIGINT, on_posix_signal);
@@ -1355,11 +1471,27 @@ int entry_main(int argc, char** argv) {
 
         WorkerPlan plan = resolve_worker_plan_native(args);
         if (args.worker_id.empty()) {
-            auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
-                std::chrono::system_clock::now().time_since_epoch()).count();
-            std::string dl = plan.device_label.substr(0, std::min<size_t>(18, plan.device_label.size()));
-            args.worker_id = get_hostname_str() + "-native-" + dl + "-" + std::to_string(now_s % 100000);
+            args.worker_id = resolve_stable_worker_id(args.checkpoint_dir, plan.device_label);
         }
+
+#ifdef _WIN32
+        if (args.ui_mode) {
+            SavedUiSettings prev_saved = load_ui_settings();
+            SavedUiSettings to_save;
+            to_save.server_url = args.server_url;
+            to_save.role = args.role;
+            to_save.cpu_workers = args.cpu_workers;
+            to_save.checkpoint_dir = args.checkpoint_dir.string();
+            to_save.worker_id = args.worker_id_explicit ? args.worker_id : prev_saved.worker_id;
+            to_save.device_str = args.device_str;
+            to_save.merged_csv = args.merged_csv.string();
+            to_save.families_csv = args.families_raw;
+            to_save.batch_size = args.batch_size;
+            to_save.lease_ttl_sec = args.lease_ttl_sec;
+            to_save.cpu_close_budget_sec = args.cpu_close_budget_sec;
+            save_ui_settings(to_save);
+        }
+#endif
 
         MainBank bank;
         auto csv_path = resolve_merged_csv_path(args.merged_csv);
@@ -1371,10 +1503,6 @@ int entry_main(int argc, char** argv) {
 
 #ifdef _WIN32
         if (args.ui_mode) {
-            if (!args.server_url_explicit) {
-                args.server_url = "https://forge.kjt.lol";
-            }
-
             std::string eff_role = (!plan.gpu_roles.empty() && !plan.cpu_roles.empty())
                 ? "hybrid"
                 : (!plan.gpu_roles.empty() ? "gpu" : "cpu");
@@ -1382,6 +1510,7 @@ int entry_main(int argc, char** argv) {
             Win32UiAppHooks hooks;
             hooks.server_url = args.server_url;
             hooks.initial_token = args.logout_saved_token ? "" : args.auth_token;
+            hooks.autostart = args.autostart;
             hooks.cpu_threads = plan.cpu_workers;
             hooks.role_label = eff_role;
             hooks.has_gpu = plan.has_gpu && !plan.gpu_roles.empty();
@@ -1525,7 +1654,28 @@ int entry_main(int argc, char** argv) {
 
 #if defined(_WIN32) && defined(FF_WIN32_GUI_SUBSYSTEM)
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
-    return ff::entry_main(__argc, __argv);
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        FILE* fp = nullptr;
+        freopen_s(&fp, "CONOUT$", "w", stdout);
+        freopen_s(&fp, "CONOUT$", "w", stderr);
+    }
+    int wargc = 0;
+    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (!wargv || wargc <= 0) {
+        return ff::entry_main(__argc, __argv);
+    }
+    std::vector<std::string> utf8_args(static_cast<size_t>(wargc));
+    std::vector<char*> arg_ptrs(static_cast<size_t>(wargc));
+    for (int i = 0; i < wargc; ++i) {
+        int len = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+        if (len > 1) {
+            utf8_args[static_cast<size_t>(i)].resize(static_cast<size_t>(len - 1));
+            WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, utf8_args[static_cast<size_t>(i)].data(), len, nullptr, nullptr);
+        }
+        arg_ptrs[static_cast<size_t>(i)] = utf8_args[static_cast<size_t>(i)].data();
+    }
+    LocalFree(wargv);
+    return ff::entry_main(wargc, arg_ptrs.data());
 }
 #else
 int main(int argc, char** argv) {

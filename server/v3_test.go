@@ -628,6 +628,17 @@ func TestPublicStatsOnlyNoResultsLeakAndWorkerAuthEnforced(t *testing.T) {
 		t.Fatalf("expected 200 public stats page on /, got %d", recRoot.Code)
 	}
 
+	// Seed an old stale worker (>10 min ago) and verify it is hidden from public fleet list
+	s.Lock()
+	s.V2.Workers["stale-worker-old"] = &WorkerInfo{
+		WorkerID:      "stale-worker-old",
+		DeviceType:    "old_gpu",
+		LastSeen:      now.Add(-15 * time.Minute),
+		JobsCompleted: 5,
+		TotalLayouts:  500,
+	}
+	s.Unlock()
+
 	recPub := httptest.NewRecorder()
 	mux.ServeHTTP(recPub, httptest.NewRequest("GET", "/api/public/stats", nil))
 	if recPub.Code != 200 {
@@ -637,9 +648,10 @@ func TestPublicStatsOnlyNoResultsLeakAndWorkerAuthEnforced(t *testing.T) {
 	for _, forbidden := range []string{
 		"16.82302875", "best_L", "main_L", "gap_mm", "closest_to_main",
 		"certified_wins", "coords_b64", "blob_hash", "active_n", "266",
+		"stale-worker-old",
 	} {
 		if strings.Contains(pubBody, forbidden) {
-			t.Fatalf("public stats leaked forbidden results token %q: %s", forbidden, pubBody)
+			t.Fatalf("public stats leaked forbidden/stale token %q: %s", forbidden, pubBody)
 		}
 	}
 	var parsed publicStatsPayload

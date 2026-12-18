@@ -118,12 +118,32 @@ bool dpapi_save_token(const std::string& token, const std::filesystem::path& cus
 std::string dpapi_load_token(const std::filesystem::path& custom_path = {});
 void dpapi_clear_token(const std::filesystem::path& custom_path = {});
 
+// Non-secret persisted GUI worker settings (CLI arguments always override saved settings).
+struct SavedUiSettings {
+    std::string server_url;
+    std::string role;
+    int cpu_workers = -1;
+    std::string checkpoint_dir;
+    std::string worker_id;
+    std::string device_str;
+    std::string merged_csv;
+    std::string families_csv;
+    int batch_size = 0;
+    int lease_ttl_sec = 0;
+    double cpu_close_budget_sec = 0.0;
+};
+
+std::filesystem::path default_ui_settings_path();
+SavedUiSettings load_ui_settings(const std::filesystem::path& custom_path = {});
+bool save_ui_settings(const SavedUiSettings& cfg, const std::filesystem::path& custom_path = {});
+
 // Callback invoked by the Win32 UI once a valid worker token is available.
 // The callback runs the worker loop on a background thread until `telemetry.quit_requested()`
 // or `telemetry.logout_requested()` triggers stop.
 struct Win32UiAppHooks {
     std::string server_url;
-    std::string initial_token;  // non-empty if --auth-token was explicitly passed on CLI
+    std::string initial_token;  // non-empty if --auth-token or env token was supplied
+    bool autostart = false;     // if true, begins running immediately; otherwise waits for Start click
     int cpu_threads = 0;
     std::string role_label;
     bool has_gpu = false;
