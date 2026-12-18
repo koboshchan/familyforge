@@ -6,6 +6,7 @@
 #include "ff_json.hpp"
 #include "ff_v3_client.hpp"
 #include "ff_win32_ui.hpp"
+#include "upload_survivors.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -826,11 +827,11 @@ private:
                         bool success = false;
                         try {
                             JsonValue cands = JsonValue::array();
-                            for (auto& pr : surv) {
-                                std::string bh = client_.upload_blob(encode_f64_layout(pr.first), n, "f64", true);
-                                pr.second["blob_hash"] = bh;
-                                cands.push_back(std::move(pr.second));
-                            }
+                            detail::upload_survivors(surv.size(), [&](size_t i) {
+                                auto& pr = surv[i];
+                                pr.second["blob_hash"] = client_.upload_blob(encode_f64_layout(pr.first), n, "f64", true);
+                            });
+                            for (auto& pr : surv) cands.push_back(std::move(pr.second));
                             uploaded = tick();
                             auto rep = client_.report_job(lease_id, n, fam, stage, cands, st, true);
                             success = true;

@@ -121,6 +121,17 @@ Pass `--merged-csv /path/to/baseline.csv` if you have a local baseline table (`i
 
 ---
 
+## GPU upload timing
+
+The worker prefetches one job and reports the previous job in the background. Up to four survivor blobs from a single job upload concurrently. The report preserves ranking and waits for every upload to succeed. This leaves the CPU solver thread setting and CUDA batches unchanged.
+
+Set `FAMILYFORGE_GPU_TRACE` to a writable CSV path before starting the worker to record the first five minutes of each GPU loop. Use a fresh path per run. The trace omits layout contents and credentials. Times are in seconds, with `epoch` relative to loop startup.
+
+- `fetch` measures the foreground wait for the next lease and inputs.
+- `setup`, `relax` and `post` cover host preparation, the CUDA relax call including transfers, and survivor selection and checkpointing.
+- `wait` measures the time blocked on the previous report. Divide its sum by the sum of `loop` to measure the fraction of foreground time lost to reporting.
+- `upload` and `report` measure background work that overlaps the next job. Exclude both when adding up foreground times.
+
 ## Offline CPU closer benchmark
 
 The closer orders the normal equations by minimum degree and reuses their sparse Cholesky pattern throughout each LP. The predictor and corrector share one numeric factor per iteration. A failed pivot triggers one retry with a relative diagonal shift of 1e-12 before falling back to matrix-free Jacobi-PCG.

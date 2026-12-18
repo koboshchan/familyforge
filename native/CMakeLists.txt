@@ -99,3 +99,7 @@ add_test(NAME ff_normal_tests COMMAND ff_normal_tests)
 
 add_executable(ff_close_bench EXCLUDE_FROM_ALL tests/bench_close.cpp)
 target_link_libraries(ff_close_bench PRIVATE ff_core)
+
+add_executable(ff_gpu_upload_tests tests/test_gpu_upload.cpp)
+target_link_libraries(ff_gpu_upload_tests PRIVATE ff_core)
+add_test(NAME ff_gpu_upload_tests COMMAND ff_gpu_upload_tests)
