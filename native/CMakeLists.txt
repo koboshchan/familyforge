@@ -93,3 +93,9 @@ enable_testing()
 add_executable(ff_native_core_tests tests/test_native_core.cpp)
 target_link_libraries(ff_native_core_tests PRIVATE ff_core)
 add_test(NAME ff_native_core_tests COMMAND ff_native_core_tests)
+
+add_executable(ff_normal_tests tests/test_normal.cpp)
+add_test(NAME ff_normal_tests COMMAND ff_normal_tests)
+
+add_executable(ff_close_bench EXCLUDE_FROM_ALL tests/bench_close.cpp)
+target_link_libraries(ff_close_bench PRIVATE ff_core)

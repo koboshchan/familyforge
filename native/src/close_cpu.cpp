@@ -1,4 +1,5 @@
 #include "ff_close_cpu.hpp"
+#include "normal_cholesky.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -16,7 +17,7 @@ constexpr double INF_BOUND = 1e19;
 
 // Sparse-aware right-looking Cholesky L L^T solver for SPD matrix A (N x N, lower triangle populated)
 // Skips zero entries in column k, reducing 2D planar square-packing normal equations from O(N^3) to ~O(N * bw^2)!
-bool solve_dense_cholesky(int N, std::vector<double>& A, const std::vector<double>& rhs, std::vector<double>& x) {
+bool factor_dense_cholesky(int N, std::vector<double>& A) {
     thread_local std::vector<int> nz_rows;
     thread_local std::vector<double> col_vals;
     nz_rows.reserve(N);
@@ -50,6 +51,10 @@ bool solve_dense_cholesky(int N, std::vector<double>& A, const std::vector<doubl
             }
         }
     }
+    return true;
+}
+
+void solve_factored(int N, const std::vector<double>& A, const std::vector<double>& rhs, std::vector<double>& x) {
     x.resize(N);
     for (int i = 0; i < N; ++i) {
         double sum = rhs[i];
@@ -62,11 +67,9 @@ bool solve_dense_cholesky(int N, std::vector<double>& A, const std::vector<doubl
         for (int k = i + 1; k < N; ++k) sum -= A[static_cast<size_t>(k) * N + i] * x[k];
         x[i] = sum / A[static_cast<size_t>(i) * N + i];
     }
-    return true;
 }
 
-// Solve (A^T W A + Dx) dx = rhs via sparse-aware Cholesky (nv <= 3400, covering all n <= 1000) or Jacobi-PCG fallback
-bool solve_normal_equations(
+bool solve_pcg(
     int m,
     int nv,
     const std::vector<int>& row_ptr,
@@ -76,27 +79,6 @@ bool solve_normal_equations(
     const std::vector<double>& Dx,
     const std::vector<double>& rhs,
     std::vector<double>& dx) {
-    if (nv <= 4500) {
-        thread_local std::vector<double> M;
-        M.assign(static_cast<size_t>(nv) * nv, 0.0);
-        for (int j = 0; j < nv; ++j) M[static_cast<size_t>(j) * nv + j] = Dx[j];
-        for (int i = 0; i < m; ++i) {
-            double wi = W[i];
-            int p0 = row_ptr[i], p1 = row_ptr[i + 1];
-            for (int a = p0; a < p1; ++a) {
-                int ca = col_idx[a];
-                double wa = wi * val[a];
-                for (int b = p0; b <= a; ++b) {
-                    int cb = col_idx[b];
-                    double v = wa * val[b];
-                    if (ca >= cb) M[static_cast<size_t>(ca) * nv + cb] += v;
-                    else M[static_cast<size_t>(cb) * nv + ca] += v;
-                }
-            }
-        }
-        if (solve_dense_cholesky(nv, M, rhs, dx)) return true;
-    }
-
     // Matrix-free Jacobi-Preconditioned Conjugate Gradient
     std::vector<double> inv_diag(nv);
     for (int j = 0; j < nv; ++j) inv_diag[j] = Dx[j];
@@ -522,7 +504,8 @@ std::optional<std::pair<Layout, double>> superlu_restore_step_0L_cpp(
     }
 
     std::vector<double> y;
-    if (!solve_dense_cholesky(kb, M, rhs, y)) return std::nullopt;
+    if (!factor_dense_cholesky(kb, M)) return std::nullopt;
+    solve_factored(kb, M, rhs, y);
 
     std::vector<double> d(3 * n + 3, 0.0);
     for (int r = 0; r < kb; ++r) {
@@ -739,6 +722,8 @@ SparseLPResult solve_sparse_box_lp_ipm(
     for (double bi : b) b_scale = std::max(b_scale, std::abs(bi));
     for (double cj : c) c_scale = std::max(c_scale, std::abs(cj));
 
+    detail::NormalCholesky factor(nv, row_ptr, col_idx, val);
+    bool factored = false;
     auto build_and_solve = [&](const std::vector<double>& rsy,
                                const std::vector<double>& rlz,
                                const std::vector<double>& ruz,
@@ -756,7 +741,11 @@ SparseLPResult solve_sparse_box_lp_ipm(
                 rhs[col_idx[k]] -= val[k] * t;
             }
         }
-        if (!solve_normal_equations(m, nv, row_ptr, col_idx, val, W, Dx, rhs, out_dx)) return false;
+        if (factored) {
+            factor.solve(rhs, out_dx);
+        } else if (!solve_pcg(m, nv, row_ptr, col_idx, val, W, Dx, rhs, out_dx)) {
+            return false;
+        }
 
         for (int i = 0; i < m; ++i) {
             double adx = 0.0;
@@ -833,6 +822,7 @@ SparseLPResult solve_sparse_box_lp_ipm(
             Dx[j] = std::clamp(d, 1e-12, 1e14);
         }
 
+        factored = factor.factor(row_ptr, val, W, Dx);
         // Predictor (affine scaling, sigma = 0)
         for (int i = 0; i < m; ++i) r_sy[i] = -s[i] * y[i];
         for (int j = 0; j < nv; ++j) {

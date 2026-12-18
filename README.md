@@ -34,7 +34,7 @@ FamilyForge splits packing search into four decoupled stages connected through c
 - **`family_search` (CPU):** Builds `(K, n, 3)` structural seed packs via Hopcroft-Karp bipartite König donor splicing, 3-donor branch-and-bound seam patching, $O(N \log N)$ 2D sweep-line lazy segment-tree `compact_k_subset` cropping, and motif evolution.
 - **`squeeze_broad` (GPU Stage 1):** Fans seed packs out to `B = 1024..8192` layouts on device and runs fused shared-memory Verlet + analytic SAT/wall Adam relaxation.
 - **`squeeze_refine` (GPU Stage 2 FP64):** Aggregates Stage-1 survivors across batches and runs zero-sync IEEE-754 `float64` Birgin-Martínez-Raydan PHR Augmented Lagrangian with per-block Two-Loop L-BFGS and exact all-pairs `float64` SAT verification.
-- **`close_certify` (CPU):** Polishes Stage-2 survivors to strict zero-overlap precision using a self-contained sparse-aware Cholesky Mehrotra Predictor-Corrector Box-LP interior-point solver, elastic 4-corner SQP, and sparse 4-corner second-order correction, followed by 106-bit interval-padded certification.
+- **`close_certify` (CPU):** Polishes Stage-2 survivors to strict zero-overlap precision using a sparse Mehrotra predictor-corrector box LP solver, elastic 4-corner SQP, and sparse 4-corner second-order correction, followed by 106-bit interval-padded certification.
 
 ---
 
@@ -121,9 +121,23 @@ Pass `--merged-csv /path/to/baseline.csv` if you have a local baseline table (`i
 
 ---
 
+## Offline CPU closer benchmark
+
+The closer orders the normal equations by minimum degree and reuses their sparse Cholesky pattern throughout each LP. The predictor and corrector share one numeric factor per iteration. A failed pivot triggers one retry with a relative diagonal shift of 1e-12 before falling back to matrix-free Jacobi-PCG.
+
+Run the optional benchmark from the repository root after configuring CMake. Supply your own baseline table and select the packing sizes to test.
+
+```sh
+cmake --build native/build --target ff_close_bench
+native/build/ff_close_bench baseline.csv native/build/open 1.001 39 147 503 997
+native/build/ff_close_bench baseline.csv native/build/tight 0.996 147 503 997
+```
+
+The third argument scales the centers of a centered packing. The benchmark uses the default 32-second close budget, reports separate solve and certification times, and writes a CSV for every certified layout, including non-winners. It runs without a server or GPU.
+
 ## Native C++/CUDA vs Python/PyTorch Benchmarks
 
-Measured head-to-head with matched parameters (`n`, batch size `B`, step counts, and RNG seed) on a desktop Ryzen 9 9950X + NVIDIA RTX 4070 SUPER (12 GB, `sm_89`), comparing `familyforge_v3_native` against the Python/PyTorch worker (with BF16 enabled on PyTorch Stage 1):
+These measurements predate the sparse Cholesky update. The comparison used matched parameters (`n`, batch size `B`, step counts, and RNG seed) on a desktop Ryzen 9 9950X + NVIDIA RTX 4070 SUPER (12 GB, `sm_89`), comparing `familyforge_v3_native` against the Python/PyTorch worker (with BF16 enabled on PyTorch Stage 1):
 
 | Stage / Workload | Python / PyTorch | Native C++17 / CUDA | Speedup |
 | :--- | ---: | ---: | ---: |
