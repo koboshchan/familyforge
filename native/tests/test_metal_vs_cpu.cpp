@@ -745,10 +745,12 @@ std::vector<Layout> make_candidate_batch(int n, int B, double spacing, double ti
 
 int main(int argc, char** argv) {
     bool do_bench = false;
+    bool metal_only_bench = false;
     std::string dump_csv_dir;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--bench") do_bench = true;
+        else if (a == "--bench-metal") { do_bench = true; metal_only_bench = true; }
         else if (a == "--dump-csv" && i + 1 < argc) dump_csv_dir = argv[++i];
     }
 
@@ -944,6 +946,20 @@ int main(int argc, char** argv) {
             auto s1_gpu = relax_stage1_only_cuda(seeds, L_ref, prof, bc.B1, bc.B2, 101ULL);
             double s1_gpu_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
+            // Stage 2 GPU (on s1_gpu.p_top)
+            auto t2 = std::chrono::steady_clock::now();
+            auto s2_gpu = relax_stage2_only_cuda(s1_gpu.p_top, L_ref, prof);
+            double s2_gpu_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count();
+
+            if (metal_only_bench) {
+                std::printf("\nn=%d (B1=%d x 280 steps, B2=%d x 6x24 ALM+L-BFGS):\n", bc.n, bc.B1, bc.B2);
+                std::printf("  Stage 1 | Metal GPU: %7.1f ms (%6.0f/s, L=%.6f)\n",
+                            s1_gpu_sec * 1e3, bc.B1 / s1_gpu_sec, s1_gpu.L_top[0]);
+                std::printf("  Stage 2 | Metal GPU: %7.1f ms (%6.0f/s, L=%.6f)\n",
+                            s2_gpu_sec * 1e3, bc.B2 / s2_gpu_sec, s2_gpu.L_top[0]);
+                continue;
+            }
+
             // Stage 1 CPU multi-thread
             auto t1 = std::chrono::steady_clock::now();
             auto s1_cpu_mt = relax_stage1_cpu_ref(seeds, L_ref, prof, bc.B1, bc.B2, 101ULL, hw_threads);
@@ -955,11 +971,6 @@ int main(int argc, char** argv) {
             (void)relax_stage1_cpu_ref(seeds, L_ref, prof, B1_1t, 16, 101ULL, 1);
             double s1_cpu_1t_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1s).count()
                                    * (static_cast<double>(bc.B1) / B1_1t);
-
-            // Stage 2 GPU (on s1_gpu.p_top)
-            auto t2 = std::chrono::steady_clock::now();
-            auto s2_gpu = relax_stage2_only_cuda(s1_gpu.p_top, L_ref, prof);
-            double s2_gpu_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count();
 
             // Stage 2 CPU multi-thread (on same s1_gpu.p_top)
             auto t3 = std::chrono::steady_clock::now();

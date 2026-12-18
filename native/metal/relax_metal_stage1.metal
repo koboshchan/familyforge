@@ -2,7 +2,7 @@
 using namespace metal;
 
 constant uint MAX_PER_THREAD = 4;   // 256 * 4 = 1024 >= max n (1000)
-constant uint MAX_K_NBR = 32;
+constant uint MAX_ADAM_CHUNK = 20;
 
 // ---------------------------------------------------------------------------
 // Stateless Device PRNG (SplitMix64 + Box-Muller)
@@ -126,6 +126,10 @@ struct VerletParams {
     int B;
     int n;
     int K;
+    float R_skin;
+    float R_skin_sq;
+    float _pad0;
+    float _pad1;
 };
 
 struct InitStage1Params {
@@ -141,11 +145,13 @@ struct Stage1AdamParams {
     int B;
     int n;
     int K;
+    int n_substeps;
     int t_start;
-    int t_end;
     int total_steps;
-    int ramp_steps;
-    int _pad;
+    float L_frac[MAX_ADAM_CHUNK];
+    float step_xy[MAX_ADAM_CHUNK];
+    float step_ang[MAX_ADAM_CHUNK];
+    float eps_scaled[MAX_ADAM_CHUNK];
 };
 
 struct Stage1MetricsParams {
@@ -254,81 +260,222 @@ kernel void k_fanout_seed_pack_f32(
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 2: Threadgroup-Memory Coalesced Verlet Top-K Builder (FP32)
+// Kernel 2: Zero-Spill O(N) Threadgroup Spatial-Grid Verlet Builder (FP32)
+// Eliminates private stack arrays completely:
+// - Direct O(1) skin scan for n <= 64
+// - 16x16 on-chip threadgroup spatial hash grid for n > 64
+// - Scalar radius bisection fallback when > K squares lie inside R_skin
+// - Outputs per-square neighbor count d_nbr_cnt[b * n + i] <= K
 // ---------------------------------------------------------------------------
 kernel void k_build_verlet_neighbors_f32(
     const device float* d_p [[buffer(0)]],
     device short* d_nbr [[buffer(1)]],
-    constant VerletParams& pm [[buffer(2)]],
-    threadgroup float* sh_xy_buf [[threadgroup(0)]],
+    device uchar* d_nbr_cnt [[buffer(2)]],
+    constant VerletParams& pm [[buffer(3)]],
+    threadgroup float2* sh_xy [[threadgroup(0)]],
     uint b_u [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
+    uint tg_size [[threads_per_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint simd_size [[threads_per_simdgroup]],
+    uint num_simds [[simdgroups_per_threadgroup]]
 ) {
+    threadgroup atomic_int sh_head[256];
+    threadgroup short sh_next[1024];
+    threadgroup float sh_r0[32];
+    threadgroup float sh_r1[32];
+
     const int b = int(b_u);
     const int n = pm.n;
     const int K = pm.K;
-    if (b >= pm.B || K <= 0) return;
+    if (b >= pm.B) return;
 
-    threadgroup float* sh_x = sh_xy_buf;
-    threadgroup float* sh_y = sh_xy_buf + n;
+    device uchar* cnt_base = d_nbr_cnt + ulong(b) * ulong(n);
+    if (K <= 0) {
+        for (int i = int(tid); i < n; i += int(tg_size)) cnt_base[i] = uchar(0);
+        return;
+    }
 
     const device float* p_base = d_p + ulong(b) * ulong(pm.stride_elems);
-    for (int i = int(tid); i < n; i += int(tg_size)) {
-        sh_x[i] = p_base[3 * i + 0];
-        sh_y[i] = p_base[3 * i + 1];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
     device short* nbr_base = d_nbr + ulong(b) * ulong(K) * ulong(n);
+    const float R_skin_sq = pm.R_skin_sq;
 
-    if (n <= K + 1) {
+    // Fast direct path for small n (<= 64): zero grid overhead, zero stack arrays
+    if (n <= 64) {
         for (int i = int(tid); i < n; i += int(tg_size)) {
-            int slot = 0;
+            sh_xy[i] = float2(p_base[3 * i + 0], p_base[3 * i + 1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int i = int(tid); i < n; i += int(tg_size)) {
+            float2 pi = sh_xy[i];
+            int cnt = 0;
             for (int j = 0; j < n; ++j) {
-                if (j != i && slot < K) {
-                    nbr_base[ulong(slot) * ulong(n) + ulong(i)] = short(j);
-                    ++slot;
+                if (j == i) continue;
+                float2 d = pi - sh_xy[j];
+                float d2 = d.x * d.x + d.y * d.y;
+                if (d2 <= R_skin_sq) {
+                    if (cnt < K) {
+                        nbr_base[ulong(cnt) * ulong(n) + ulong(i)] = short(j);
+                    }
+                    ++cnt;
                 }
             }
+            if (cnt > K) {
+                float lo = 0.0f, hi = R_skin_sq;
+                for (int it = 0; it < 6; ++it) {
+                    float mid = 0.5f * (lo + hi);
+                    int c = 0;
+                    for (int j = 0; j < n; ++j) {
+                        if (j == i) continue;
+                        float2 d = pi - sh_xy[j];
+                        if (d.x * d.x + d.y * d.y <= mid) ++c;
+                    }
+                    if (c > K) hi = mid;
+                    else lo = mid;
+                }
+                int slot = 0;
+                for (int j = 0; j < n && slot < K; ++j) {
+                    if (j == i) continue;
+                    float2 d = pi - sh_xy[j];
+                    if (d.x * d.x + d.y * d.y <= lo) {
+                        nbr_base[ulong(slot) * ulong(n) + ulong(i)] = short(j);
+                        ++slot;
+                    }
+                }
+                for (int j = 0; j < n && slot < K; ++j) {
+                    if (j == i) continue;
+                    float2 d = pi - sh_xy[j];
+                    float d2 = d.x * d.x + d.y * d.y;
+                    if (d2 > lo && d2 <= hi) {
+                        nbr_base[ulong(slot) * ulong(n) + ulong(i)] = short(j);
+                        ++slot;
+                    }
+                }
+                cnt = slot;
+            }
+            cnt_base[i] = uchar(cnt);
         }
         return;
     }
 
-    float best_d2[MAX_K_NBR];
-    short best_j[MAX_K_NBR];
+    // O(N) 16x16 threadgroup spatial hash grid for n > 64
+    for (uint c = tid; c < 256u; c += tg_size) {
+        atomic_store_explicit(&sh_head[c], -1, memory_order_relaxed);
+    }
+    float min_x = 1e30f, max_x = -1e30f, min_y = 1e30f, max_y = -1e30f;
+    for (int i = int(tid); i < n; i += int(tg_size)) {
+        float x = p_base[3 * i + 0];
+        float y = p_base[3 * i + 1];
+        sh_xy[i] = float2(x, y);
+        min_x = min(min_x, x);
+        max_x = max(max_x, x);
+        min_y = min(min_y, y);
+        max_y = max(max_y, y);
+    }
+    float gx_min, gx_max, gy_min, gy_max;
+    tg_reduce_minmax_f32(min_x, max_x, simd_lane, simd_id, simd_size, num_simds, sh_r0, sh_r1, gx_min, gx_max);
+    tg_reduce_minmax_f32(min_y, max_y, simd_lane, simd_id, simd_size, num_simds, sh_r0, sh_r1, gy_min, gy_max);
+
+    const float ox = gx_min - 0.05f;
+    const float oy = gy_min - 0.05f;
+    const float span = max(gx_max - ox, gy_max - oy) + 0.1f;
+    // Guarantee cs >= R_skin so 3x3 cells cover 100% of pairs within R_skin
+    const float cs = max(pm.R_skin, span * (1.0f / 15.0f));
+    const float inv_cs = 1.0f / cs;
 
     for (int i = int(tid); i < n; i += int(tg_size)) {
-        float xi = sh_x[i];
-        float yi = sh_y[i];
-        for (int k = 0; k < K; ++k) {
-            best_d2[k] = 1e30f;
-            best_j[k] = 0;
-        }
-        int worst_k = 0;
-        float worst_d2 = 1e30f;
+        float2 pi = sh_xy[i];
+        int cx = clamp(int((pi.x - ox) * inv_cs), 0, 15);
+        int cy = clamp(int((pi.y - oy) * inv_cs), 0, 15);
+        int prev = atomic_exchange_explicit(&sh_head[cy * 16 + cx], i, memory_order_relaxed);
+        sh_next[i] = short(prev);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (int j = 0; j < n; ++j) {
-            if (j == i) continue;
-            float dx = xi - sh_x[j];
-            float dy = yi - sh_y[j];
-            float d2 = dx * dx + dy * dy;
-            if (d2 < worst_d2) {
-                best_d2[worst_k] = d2;
-                best_j[worst_k] = short(j);
-                worst_d2 = best_d2[0];
-                worst_k = 0;
-                for (int k = 1; k < K; ++k) {
-                    if (best_d2[k] > worst_d2) {
-                        worst_d2 = best_d2[k];
-                        worst_k = k;
+    for (int i = int(tid); i < n; i += int(tg_size)) {
+        float2 pi = sh_xy[i];
+        int cx = clamp(int((pi.x - ox) * inv_cs), 0, 15);
+        int cy = clamp(int((pi.y - oy) * inv_cs), 0, 15);
+        int y0 = max(0, cy - 1), y1 = min(15, cy + 1);
+        int x0 = max(0, cx - 1), x1 = min(15, cx + 1);
+
+        int cnt = 0;
+        for (int ny = y0; ny <= y1; ++ny) {
+            for (int nx = x0; nx <= x1; ++nx) {
+                int j = atomic_load_explicit(&sh_head[ny * 16 + nx], memory_order_relaxed);
+                while (j >= 0) {
+                    if (j != i) {
+                        float2 d = pi - sh_xy[j];
+                        float d2 = d.x * d.x + d.y * d.y;
+                        if (d2 <= R_skin_sq) {
+                            if (cnt < K) {
+                                nbr_base[ulong(cnt) * ulong(n) + ulong(i)] = short(j);
+                            }
+                            ++cnt;
+                        }
                     }
+                    j = int(sh_next[j]);
                 }
             }
         }
-        for (int k = 0; k < K; ++k) {
-            nbr_base[ulong(k) * ulong(n) + ulong(i)] = best_j[k];
+
+        if (cnt > K) {
+            float lo = 0.0f, hi = R_skin_sq;
+            for (int it = 0; it < 6; ++it) {
+                float mid = 0.5f * (lo + hi);
+                int c = 0;
+                for (int ny = y0; ny <= y1; ++ny) {
+                    for (int nx = x0; nx <= x1; ++nx) {
+                        int j = atomic_load_explicit(&sh_head[ny * 16 + nx], memory_order_relaxed);
+                        while (j >= 0) {
+                            if (j != i) {
+                                float2 d = pi - sh_xy[j];
+                                if (d.x * d.x + d.y * d.y <= mid) ++c;
+                            }
+                            j = int(sh_next[j]);
+                        }
+                    }
+                }
+                if (c > K) hi = mid;
+                else lo = mid;
+            }
+            int slot = 0;
+            for (int ny = y0; ny <= y1 && slot < K; ++ny) {
+                for (int nx = x0; nx <= x1 && slot < K; ++nx) {
+                    int j = atomic_load_explicit(&sh_head[ny * 16 + nx], memory_order_relaxed);
+                    while (j >= 0 && slot < K) {
+                        if (j != i) {
+                            float2 d = pi - sh_xy[j];
+                            if (d.x * d.x + d.y * d.y <= lo) {
+                                nbr_base[ulong(slot) * ulong(n) + ulong(i)] = short(j);
+                                ++slot;
+                            }
+                        }
+                        j = int(sh_next[j]);
+                    }
+                }
+            }
+            for (int ny = y0; ny <= y1 && slot < K; ++ny) {
+                for (int nx = x0; nx <= x1 && slot < K; ++nx) {
+                    int j = atomic_load_explicit(&sh_head[ny * 16 + nx], memory_order_relaxed);
+                    while (j >= 0 && slot < K) {
+                        if (j != i) {
+                            float2 d = pi - sh_xy[j];
+                            float d2 = d.x * d.x + d.y * d.y;
+                            if (d2 > lo && d2 <= hi) {
+                                nbr_base[ulong(slot) * ulong(n) + ulong(i)] = short(j);
+                                ++slot;
+                            }
+                        }
+                        j = int(sh_next[j]);
+                    }
+                }
+            }
+            cnt = slot;
         }
+        cnt_base[i] = uchar(cnt);
     }
 }
 
@@ -395,18 +542,20 @@ kernel void k_init_stage1_f32(
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 4: Fused Multi-Step Threadgroup-Memory Stage-1 SAT + Wall Penalty Adam
-// Templated by PER_THREAD (1, 2, 4) with compile-time unrolled registers so
-// rx/ry/ra/m1/v2 stay strictly in GPU registers (zero stack spills!).
+// Kernel 4: Fused Multi-Step Threadgroup-SRAM Stage-1 SAT + Wall Penalty Adam
+// - Vectorized float2 poses (sh_xy, sh_cs)
+// - On-chip Threadgroup SRAM neighbor cache (uchar for n<=256, ushort for n>256)
+// - Precomputed host step schedule (zero device pow/cos/div per step)
 // ---------------------------------------------------------------------------
-inline void stage1_compute_grad_and_step(
-    int i, int n, int K,
-    float half_L, float inv_bc2, float step_xy, float step_ang,
+template <typename NbrCacheT, uint CACHE_K>
+inline void stage1_compute_grad_and_step_cached(
+    int i, int n, int cnt,
+    float half_L, float eps_sc, float step_xy, float step_ang,
+    float ci, float si,
     const device short* nbr_base,
-    threadgroup const float* sh_x,
-    threadgroup const float* sh_y,
-    threadgroup const float* sh_c,
-    threadgroup const float* sh_s,
+    threadgroup const NbrCacheT* sh_nbr,
+    threadgroup const float2* sh_xy,
+    threadgroup const float2* sh_cs,
     thread float& rx, thread float& ry, thread float& ra,
     thread float& m1x, thread float& m1y, thread float& m1a,
     thread float& v2x, thread float& v2y, thread float& v2a
@@ -415,12 +564,10 @@ inline void stage1_compute_grad_and_step(
     constexpr float beta2 = 0.99f;
     constexpr float one_m_b1 = 1.0f - beta1;
     constexpr float one_m_b2 = 1.0f - beta2;
-    constexpr float adam_eps = 1e-8f;
     constexpr float eps2_wall = 1e-14f;
     constexpr float eps2_pair = 1e-10f;
 
     float xi = rx, yi = ry;
-    float ci = sh_c[i], si = sh_s[i];
 
     float inv_sc = rsqrt(ci * ci + eps2_wall);
     float inv_ss = rsqrt(si * si + eps2_wall);
@@ -436,23 +583,17 @@ inline void stage1_compute_grad_and_step(
     float gy = ((yi > 0.0f) ? 1.0f : ((yi < 0.0f) ? -1.0f : 0.0f)) * wy;
     float ga = (wx + wy) * dh_da;
 
-    for (int k = 0; k < K; ++k) {
-        int j = int(nbr_base[ulong(k) * ulong(n) + ulong(i)]);
-        float dx = xi - sh_x[j];
-        float dy = yi - sh_y[j];
-        // Unit squares cannot intersect beyond circumdiameter sqrt(2) (d^2 > 2.02 guarantees ov < 0)
+    for (int k = 0; k < cnt; ++k) {
+        int j = (uint(k) < CACHE_K)
+            ? int(sh_nbr[ulong(k) * ulong(n) + ulong(i)])
+            : int(nbr_base[ulong(k) * ulong(n) + ulong(i)]);
+        float2 xyj = sh_xy[j];
+        float dx = xi - xyj.x;
+        float dy = yi - xyj.y;
         if (dx * dx + dy * dy > 2.02f) continue;
 
-        float cj = sh_c[j];
-        float sj = sh_s[j];
-
-        float co = ci * cj + si * sj;
-        float so = si * cj - ci * sj;
-        float inv_sco = rsqrt(co * co + eps2_pair);
-        float inv_sso = rsqrt(so * so + eps2_pair);
-        float sco = (co * co + eps2_pair) * inv_sco;
-        float sso = (so * so + eps2_pair) * inv_sso;
-        float r = 0.5f * (1.0f + sco + sso);
+        float2 csj = sh_cs[j];
+        float cj = csj.x, sj = csj.y;
 
         float u = dx * ci + dy * si;
         float v = -dx * si + dy * ci;
@@ -461,6 +602,18 @@ inline void stage1_compute_grad_and_step(
 
         float au = fabs(u), av = fabs(v), aw = fabs(w), az = fabs(zz);
         float m = max(max(au, av), max(aw, az));
+
+        float co = ci * cj + si * sj;
+        float so = si * cj - ci * sj;
+        // Fast exact upper-bound pre-filter: sqrt(x^2 + 1e-10) <= |x| + 1e-5, avoids 2 SFU rsqrt calls when separated
+        if (m >= 0.5f * (1.00003f + fabs(co) + fabs(so))) continue;
+
+        float inv_sco = rsqrt(co * co + eps2_pair);
+        float inv_sso = rsqrt(so * so + eps2_pair);
+        float sco = (co * co + eps2_pair) * inv_sco;
+        float sso = (so * so + eps2_pair) * inv_sso;
+        float r = 0.5f * (1.0f + sco + sso);
+
         float ov = r - m;
         if (ov > 0.0f) {
             bool is_u = (au >= m);
@@ -500,21 +653,22 @@ inline void stage1_compute_grad_and_step(
     v2y = beta2 * v2y + one_m_b2 * gy * gy;
     v2a = beta2 * v2a + one_m_b2 * ga * ga;
 
-    rx -= step_xy * (m1x / (sqrt(v2x * inv_bc2) + adam_eps));
-    ry -= step_xy * (m1y / (sqrt(v2y * inv_bc2) + adam_eps));
-    ra -= step_ang * (m1a / (sqrt(v2a * inv_bc2) + adam_eps));
+    rx -= step_xy * (m1x / (sqrt(v2x) + eps_sc));
+    ry -= step_xy * (m1y / (sqrt(v2y) + eps_sc));
+    ra -= step_ang * (m1a / (sqrt(v2a) + eps_sc));
 }
 
-template <uint PER_THREAD>
+template <uint PER_THREAD, typename NbrCacheT, uint CACHE_K>
 inline void stage1_sat_adam_impl(
     device float* d_p,
     device float* d_m1,
     device float* d_v2,
     const device short* d_nbr,
+    const device uchar* d_nbr_cnt,
     const device float* d_L_start,
     const device float* d_L_tgt,
     constant Stage1AdamParams& pm,
-    threadgroup float* sh_s1,
+    threadgroup float2* sh_buf,
     threadgroup float* sh_r0,
     threadgroup float* sh_r1,
     uint b_u,
@@ -530,22 +684,25 @@ inline void stage1_sat_adam_impl(
 
     const int n = pm.n;
     const int K = pm.K;
-    threadgroup float* sh_x = sh_s1;
-    threadgroup float* sh_y = sh_x + n;
-    threadgroup float* sh_c = sh_y + n;
-    threadgroup float* sh_s = sh_c + n;
+    threadgroup float2* sh_xy = sh_buf;
+    threadgroup float2* sh_cs = sh_xy + n;
+    threadgroup NbrCacheT* sh_nbr = reinterpret_cast<threadgroup NbrCacheT*>(sh_cs + n);
 
-    const float L_s = d_L_start[b];
-    const float L_t = d_L_tgt[b];
+    const float half_Ls = 0.5f * d_L_start[b];
+    const float half_Ldiff = 0.5f * (d_L_tgt[b] - d_L_start[b]);
     device float* p_base = d_p + ulong(b) * ulong(n) * 3UL;
     device float* m1_base = d_m1 + ulong(b) * ulong(n) * 3UL;
     device float* v2_base = d_v2 + ulong(b) * ulong(n) * 3UL;
     const device short* nbr_base = d_nbr + ulong(b) * ulong(K) * ulong(n);
+    const device uchar* cnt_base = d_nbr_cnt + ulong(b) * ulong(n);
 
     float rx[PER_THREAD], ry[PER_THREAD], ra[PER_THREAD];
+    float rci[PER_THREAD], rsi[PER_THREAD];
     float m1x[PER_THREAD], m1y[PER_THREAD], m1a[PER_THREAD];
     float v2x[PER_THREAD], v2y[PER_THREAD], v2a[PER_THREAD];
+    int rcnt[PER_THREAD];
 
+    const bool init_zero_moments = (pm.t_start == 1);
     #pragma unroll
     for (uint s = 0; s < PER_THREAD; ++s) {
         int i = int(tid) + int(s * tg_size);
@@ -553,50 +710,57 @@ inline void stage1_sat_adam_impl(
             rx[s] = p_base[3 * i + 0];
             ry[s] = p_base[3 * i + 1];
             ra[s] = p_base[3 * i + 2];
-            m1x[s] = m1_base[3 * i + 0];
-            m1y[s] = m1_base[3 * i + 1];
-            m1a[s] = m1_base[3 * i + 2];
-            v2x[s] = v2_base[3 * i + 0];
-            v2y[s] = v2_base[3 * i + 1];
-            v2a[s] = v2_base[3 * i + 2];
+            if (init_zero_moments) {
+                m1x[s] = 0.0f; m1y[s] = 0.0f; m1a[s] = 0.0f;
+                v2x[s] = 0.0f; v2y[s] = 0.0f; v2a[s] = 0.0f;
+            } else {
+                m1x[s] = m1_base[3 * i + 0];
+                m1y[s] = m1_base[3 * i + 1];
+                m1a[s] = m1_base[3 * i + 2];
+                v2x[s] = v2_base[3 * i + 0];
+                v2y[s] = v2_base[3 * i + 1];
+                v2a[s] = v2_base[3 * i + 2];
+            }
+            int c = int(cnt_base[i]);
+            rcnt[s] = c;
 
-            sh_x[i] = rx[s];
-            sh_y[i] = ry[s];
+            sh_xy[i] = float2(rx[s], ry[s]);
             float cs;
             float sn = sincos(ra[s], cs);
-            sh_c[i] = cs;
-            sh_s[i] = sn;
+            rci[s] = cs;
+            rsi[s] = sn;
+            sh_cs[i] = float2(cs, sn);
+
+            int cache_lim = min(c, int(CACHE_K));
+            for (int k = 0; k < cache_lim; ++k) {
+                sh_nbr[ulong(k) * ulong(n) + ulong(i)] = NbrCacheT(nbr_base[ulong(k) * ulong(n) + ulong(i)]);
+            }
+        } else {
+            rcnt[s] = 0;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    constexpr float beta1 = 0.88f;
-    constexpr float beta2 = 0.99f;
-    constexpr float lr_xy = 0.048f;
-    constexpr float lr_ang = 0.065f;
-    const float denom_steps = float((pm.total_steps > 1) ? (pm.total_steps - 1) : 1);
-
-    for (int t = pm.t_start; t <= pm.t_end; ++t) {
-        float L_cur = (t <= pm.ramp_steps)
-            ? (L_s + (L_t - L_s) * (float(t) / float(pm.ramp_steps)))
-            : L_t;
-        float half_L = 0.5f * L_cur;
-
-        float bc1 = 1.0f - pow(beta1, float(t));
-        float bc2 = 1.0f - pow(beta2, float(t));
-        float inv_bc2 = 1.0f / bc2;
-        float cos_mult = 0.06f + 0.47f * (1.0f + cos(3.14159265358979323846f * float(t - 1) / denom_steps));
-        float step_xy = (cos_mult / bc1) * lr_xy;
-        float step_ang = (cos_mult / bc1) * lr_ang;
+    const int n_sub = pm.n_substeps;
+    for (int sub = 0; sub < n_sub; ++sub) {
+        int t = pm.t_start + sub;
+        float half_L = half_Ls + half_Ldiff * pm.L_frac[sub];
+        float eps_sc = pm.eps_scaled[sub];
+        float step_xy = pm.step_xy[sub];
+        float step_ang = pm.step_ang[sub];
 
         #pragma unroll
         for (uint s = 0; s < PER_THREAD; ++s) {
             int i = int(tid) + int(s * tg_size);
             if (i < n) {
-                stage1_compute_grad_and_step(
-                    i, n, K, half_L, inv_bc2, step_xy, step_ang,
-                    nbr_base, sh_x, sh_y, sh_c, sh_s,
+                stage1_compute_grad_and_step_cached<NbrCacheT, CACHE_K>(
+                    i, n, rcnt[s], half_L, eps_sc, step_xy, step_ang, rci[s], rsi[s],
+                    nbr_base, sh_nbr, sh_xy, sh_cs,
                     rx[s], ry[s], ra[s], m1x[s], m1y[s], m1a[s], v2x[s], v2y[s], v2a[s]);
+                float cs;
+                float sn = sincos(ra[s], cs);
+                rci[s] = cs;
+                rsi[s] = sn;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -607,11 +771,8 @@ inline void stage1_sat_adam_impl(
             for (uint s = 0; s < PER_THREAD; ++s) {
                 int i = int(tid) + int(s * tg_size);
                 if (i < n) {
-                    float cs;
-                    float sn = sincos(ra[s], cs);
-                    sh_c[i] = cs;
-                    sh_s[i] = sn;
-                    float h = 0.5f * (fabs(cs) + fabs(sn));
+                    sh_cs[i] = float2(rci[s], rsi[s]);
+                    float h = 0.5f * (fabs(rci[s]) + fabs(rsi[s]));
                     min_x = min(min_x, rx[s] - h);
                     max_x = max(max_x, rx[s] + h);
                     min_y = min(min_y, ry[s] - h);
@@ -629,8 +790,7 @@ inline void stage1_sat_adam_impl(
                 if (i < n) {
                     rx[s] -= cx;
                     ry[s] -= cy;
-                    sh_x[i] = rx[s];
-                    sh_y[i] = ry[s];
+                    sh_xy[i] = float2(rx[s], ry[s]);
                 }
             }
         } else {
@@ -638,12 +798,8 @@ inline void stage1_sat_adam_impl(
             for (uint s = 0; s < PER_THREAD; ++s) {
                 int i = int(tid) + int(s * tg_size);
                 if (i < n) {
-                    sh_x[i] = rx[s];
-                    sh_y[i] = ry[s];
-                    float cs;
-                    float sn = sincos(ra[s], cs);
-                    sh_c[i] = cs;
-                    sh_s[i] = sn;
+                    sh_xy[i] = float2(rx[s], ry[s]);
+                    sh_cs[i] = float2(rci[s], rsi[s]);
                 }
             }
         }
@@ -672,10 +828,11 @@ kernel void k_stage1_sat_adam_fused_f32_p1(
     device float* d_m1 [[buffer(1)]],
     device float* d_v2 [[buffer(2)]],
     const device short* d_nbr [[buffer(3)]],
-    const device float* d_L_start [[buffer(4)]],
-    const device float* d_L_tgt [[buffer(5)]],
-    constant Stage1AdamParams& pm [[buffer(6)]],
-    threadgroup float* sh_s1 [[threadgroup(0)]],
+    const device uchar* d_nbr_cnt [[buffer(4)]],
+    const device float* d_L_start [[buffer(5)]],
+    const device float* d_L_tgt [[buffer(6)]],
+    constant Stage1AdamParams& pm [[buffer(7)]],
+    threadgroup float2* sh_buf [[threadgroup(0)]],
     uint b_u [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]],
@@ -686,8 +843,8 @@ kernel void k_stage1_sat_adam_fused_f32_p1(
 ) {
     threadgroup float sh_r0[32];
     threadgroup float sh_r1[32];
-    stage1_sat_adam_impl<1>(d_p, d_m1, d_v2, d_nbr, d_L_start, d_L_tgt, pm,
-                            sh_s1, sh_r0, sh_r1, b_u, tid, tg_size, simd_lane, simd_id, simd_size, num_simds);
+    stage1_sat_adam_impl<1, uchar, 32>(d_p, d_m1, d_v2, d_nbr, d_nbr_cnt, d_L_start, d_L_tgt, pm,
+                                       sh_buf, sh_r0, sh_r1, b_u, tid, tg_size, simd_lane, simd_id, simd_size, num_simds);
 }
 
 kernel void k_stage1_sat_adam_fused_f32_p2(
@@ -695,10 +852,11 @@ kernel void k_stage1_sat_adam_fused_f32_p2(
     device float* d_m1 [[buffer(1)]],
     device float* d_v2 [[buffer(2)]],
     const device short* d_nbr [[buffer(3)]],
-    const device float* d_L_start [[buffer(4)]],
-    const device float* d_L_tgt [[buffer(5)]],
-    constant Stage1AdamParams& pm [[buffer(6)]],
-    threadgroup float* sh_s1 [[threadgroup(0)]],
+    const device uchar* d_nbr_cnt [[buffer(4)]],
+    const device float* d_L_start [[buffer(5)]],
+    const device float* d_L_tgt [[buffer(6)]],
+    constant Stage1AdamParams& pm [[buffer(7)]],
+    threadgroup float2* sh_buf [[threadgroup(0)]],
     uint b_u [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]],
@@ -709,8 +867,8 @@ kernel void k_stage1_sat_adam_fused_f32_p2(
 ) {
     threadgroup float sh_r0[32];
     threadgroup float sh_r1[32];
-    stage1_sat_adam_impl<2>(d_p, d_m1, d_v2, d_nbr, d_L_start, d_L_tgt, pm,
-                            sh_s1, sh_r0, sh_r1, b_u, tid, tg_size, simd_lane, simd_id, simd_size, num_simds);
+    stage1_sat_adam_impl<2, ushort, 7>(d_p, d_m1, d_v2, d_nbr, d_nbr_cnt, d_L_start, d_L_tgt, pm,
+                                       sh_buf, sh_r0, sh_r1, b_u, tid, tg_size, simd_lane, simd_id, simd_size, num_simds);
 }
 
 kernel void k_stage1_sat_adam_fused_f32_p4(
@@ -718,10 +876,11 @@ kernel void k_stage1_sat_adam_fused_f32_p4(
     device float* d_m1 [[buffer(1)]],
     device float* d_v2 [[buffer(2)]],
     const device short* d_nbr [[buffer(3)]],
-    const device float* d_L_start [[buffer(4)]],
-    const device float* d_L_tgt [[buffer(5)]],
-    constant Stage1AdamParams& pm [[buffer(6)]],
-    threadgroup float* sh_s1 [[threadgroup(0)]],
+    const device uchar* d_nbr_cnt [[buffer(4)]],
+    const device float* d_L_start [[buffer(5)]],
+    const device float* d_L_tgt [[buffer(6)]],
+    constant Stage1AdamParams& pm [[buffer(7)]],
+    threadgroup float2* sh_buf [[threadgroup(0)]],
     uint b_u [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]],
@@ -732,8 +891,8 @@ kernel void k_stage1_sat_adam_fused_f32_p4(
 ) {
     threadgroup float sh_r0[32];
     threadgroup float sh_r1[32];
-    stage1_sat_adam_impl<4>(d_p, d_m1, d_v2, d_nbr, d_L_start, d_L_tgt, pm,
-                            sh_s1, sh_r0, sh_r1, b_u, tid, tg_size, simd_lane, simd_id, simd_size, num_simds);
+    stage1_sat_adam_impl<4, ushort, 6>(d_p, d_m1, d_v2, d_nbr, d_nbr_cnt, d_L_start, d_L_tgt, pm,
+                                       sh_buf, sh_r0, sh_r1, b_u, tid, tg_size, simd_lane, simd_id, simd_size, num_simds);
 }
 
 // ---------------------------------------------------------------------------
@@ -742,12 +901,13 @@ kernel void k_stage1_sat_adam_fused_f32_p4(
 kernel void k_stage1_final_metrics_f32(
     const device float* d_p [[buffer(0)]],
     const device short* d_nbr [[buffer(1)]],
-    const device float* d_L_tgt [[buffer(2)]],
-    device float* d_energy [[buffer(3)]],
-    device float* d_max_viol [[buffer(4)]],
-    device float* d_ext [[buffer(5)]],
-    constant Stage1MetricsParams& pm [[buffer(6)]],
-    threadgroup float* sh_s1 [[threadgroup(0)]],
+    const device uchar* d_nbr_cnt [[buffer(2)]],
+    const device float* d_L_tgt [[buffer(3)]],
+    device float* d_energy [[buffer(4)]],
+    device float* d_max_viol [[buffer(5)]],
+    device float* d_ext [[buffer(6)]],
+    constant Stage1MetricsParams& pm [[buffer(7)]],
+    threadgroup float2* sh_buf [[threadgroup(0)]],
     uint b_u [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]],
@@ -764,13 +924,12 @@ kernel void k_stage1_final_metrics_f32(
     const int n = pm.n;
     const int K = pm.K;
 
-    threadgroup float* sh_x = sh_s1;
-    threadgroup float* sh_y = sh_x + n;
-    threadgroup float* sh_c = sh_y + n;
-    threadgroup float* sh_s = sh_c + n;
+    threadgroup float2* sh_xy = sh_buf;
+    threadgroup float2* sh_cs = sh_xy + n;
 
     const device float* p_base = d_p + ulong(b) * ulong(n) * 3UL;
     const device short* nbr_base = d_nbr + ulong(b) * ulong(K) * ulong(n);
+    const device uchar* cnt_base = d_nbr_cnt + ulong(b) * ulong(n);
     const float half_L = 0.5f * d_L_tgt[b];
 
     float min_x = 1e30f, max_x = -1e30f, min_y = 1e30f, max_y = -1e30f;
@@ -780,10 +939,8 @@ kernel void k_stage1_final_metrics_f32(
         float a = p_base[3 * i + 2];
         float cs;
         float sn = sincos(a, cs);
-        sh_x[i] = x;
-        sh_y[i] = y;
-        sh_c[i] = cs;
-        sh_s[i] = sn;
+        sh_xy[i] = float2(x, y);
+        sh_cs[i] = float2(cs, sn);
         float h = 0.5f * (fabs(cs) + fabs(sn));
         min_x = min(min_x, x - h);
         max_x = max(max_x, x + h);
@@ -795,18 +952,23 @@ kernel void k_stage1_final_metrics_f32(
     float e_sum = 0.0f;
     float mv_max = 0.0f;
     for (int i = int(tid); i < n; i += int(tg_size)) {
-        float xi = sh_x[i], yi = sh_y[i], ci = sh_c[i], si = sh_s[i];
+        float2 xyi = sh_xy[i];
+        float2 csi = sh_cs[i];
+        float xi = xyi.x, yi = xyi.y, ci = csi.x, si = csi.y;
         float h = 0.5f * (sqrt(ci * ci + 1e-16f) + sqrt(si * si + 1e-16f));
         float wx = max(fabs(xi) + h - half_L, 0.0f);
         float wy = max(fabs(yi) + h - half_L, 0.0f);
         e_sum += 0.5f * (wx * wx + wy * wy);
         mv_max = max(mv_max, max(wx, wy));
 
-        for (int k = 0; k < K; ++k) {
+        int cnt = int(cnt_base[i]);
+        for (int k = 0; k < cnt; ++k) {
             int j = int(nbr_base[ulong(k) * ulong(n) + ulong(i)]);
-            float dx = xi - sh_x[j], dy = yi - sh_y[j];
+            float2 xyj = sh_xy[j];
+            float dx = xi - xyj.x, dy = yi - xyj.y;
             if (dx * dx + dy * dy > 2.02f) continue;
-            float cj = sh_c[j], sj = sh_s[j];
+            float2 csj = sh_cs[j];
+            float cj = csj.x, sj = csj.y;
             float co = ci * cj + si * sj;
             float so = si * cj - ci * sj;
             float r = 0.5f * (1.0f + sqrt(co * co + 1e-10f) + sqrt(so * so + 1e-10f));
