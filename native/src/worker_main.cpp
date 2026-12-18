@@ -19,6 +19,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -574,6 +575,17 @@ private:
             ~ThreadExitGuard() { self->mark_thread_finished(); }
         } guard{this};
 
+        // Opt-in host trace. All durations are seconds. Upload and report
+        // are background times and overlap the foreground loop.
+        using Clock = std::chrono::steady_clock;
+        auto epoch = Clock::now();
+        auto tick = [epoch]() { return std::chrono::duration<double>(Clock::now()-epoch).count(); };
+        auto trace = std::make_shared<std::ofstream>();
+        const auto path = get_env_str("FAMILYFORGE_GPU_TRACE");
+        if (!path.empty()) {
+            trace->open(path, std::ios::app);
+            if (*trace) *trace << "epoch,stage,n,batch,emitted,fetch,setup,relax,post,wait,loop,upload,report,ok\n";
+        }
         std::future<void> pending_upload;
         std::future<std::optional<PrefetchedGpuJob>> next_future;
         bool has_next = false;
@@ -600,6 +612,7 @@ private:
                     continue;
                 }
 
+                const auto start = tick();
                 std::optional<PrefetchedGpuJob> fetched;
                 try {
                     if (has_next) {
@@ -624,6 +637,8 @@ private:
                     continue;
                 }
 
+                const auto ready = tick();
+                double launch = 0, done = 0;
                 JsonValue resp = std::move(fetched->resp);
                 const JsonValue& job = resp["job"];
                 std::string lease_id = resp["lease_id"].as_string();
@@ -673,7 +688,9 @@ private:
                             refund_job_slot();
                             continue;
                         }
+                        launch = tick();
                         auto rel = relax_stage2_only_cuda(fetched->refine_inputs, L_ref, prof);
+                        done = tick();
                         p_top = std::move(rel.p_top);
                         L_top = std::move(rel.L_top);
                         gap_top = std::move(rel.gap_top);
@@ -712,7 +729,9 @@ private:
                                        "(cpu_pack=" + std::to_string(pack.size()) + "->" + std::to_string(B) + ")";
                         }
 
+                        launch = tick();
                         auto rel = relax_stage1_only_cuda(pack, L_ref, prof, B, 0, seed);
+                        done = tick();
                         p_top = std::move(rel.p_top);
                         L_top = std::move(rel.L_top);
                         gap_top = std::move(rel.gap_top);
@@ -792,14 +811,19 @@ private:
                     }
                 }
 
+                const auto submit = tick();
                 if (pending_upload.valid()) {
                     pending_upload.get();
                 }
+                const auto dispatch = tick();
 
                 pending_upload = std::async(
                     std::launch::async,
                     [this, lease_id, n, fam, stage, L_main, src_note, local_dedup_skip,
+                     tick, trace, start, ready, launch, done, submit, dispatch,
                      surv = std::move(survivors), st = std::move(stats)]() mutable {
+                        double uploaded = dispatch;
+                        bool success = false;
                         try {
                             JsonValue cands = JsonValue::array();
                             for (auto& pr : surv) {
@@ -807,7 +831,9 @@ private:
                                 pr.second["blob_hash"] = bh;
                                 cands.push_back(std::move(pr.second));
                             }
+                            uploaded = tick();
                             auto rep = client_.report_job(lease_id, n, fam, stage, cands, st, true);
+                            success = true;
                             std::printf("[gpu:%s] n=%d fam=%s B=%lld (%s) best_L=%.6f (vs %.6f) | %.0f/s in %.2fs sync_dedup=%d -> downstream=%lld\n",
                                         stage.c_str(), n, fam.c_str(),
                                         static_cast<long long>(st["attempts"].as_int()),
@@ -824,6 +850,13 @@ private:
                             if (telemetry_) telemetry_->on_job_aborted(n, stage);
                         }
                         untrack_lease(lease_id);
+                        if (trace->is_open() && dispatch < 300) {
+                            *trace << start << ',' << stage << ',' << n << ',' << st["attempts"].as_int()
+                                   << ',' << surv.size() << ',' << ready-start << ',' << launch-ready
+                                   << ',' << done-launch << ',' << submit-done << ',' << dispatch-submit
+                                   << ',' << dispatch-start << ',' << uploaded-dispatch << ',' << tick()-uploaded
+                                   << ',' << success << std::endl;
+                        }
                         record_done(true, 0);
                         if (telemetry_) {
                             telemetry_->on_job_finished(
