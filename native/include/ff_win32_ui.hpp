@@ -49,6 +49,8 @@ struct TelemetrySnapshot {
     std::string role_label;
     bool has_gpu = false;
     int gpu_device_id = 0;
+    int gpu_util_pct = -1;
+    double gpu_vram_gb = 0.0;
 
     std::vector<RecentTargetEntry> recent;
 };
@@ -84,6 +86,7 @@ public:
     void on_candidate_progress(int n, const std::string& stage, double best_L, double main_L);
     void on_job_finished(int n, const std::string& stage, double best_L, double main_L, int attempts, double wall_sec, int new_wins);
     void on_job_aborted(int n, const std::string& stage);
+    void update_gpu_stats(int util_pct, double vram_gb);
 
     void apply_server_stats(const JsonValue& st);
 
@@ -120,6 +123,8 @@ private:
     std::string role_label_ = "auto";
     bool has_gpu_ = false;
     int gpu_device_id_ = 0;
+    int gpu_util_pct_ = -1;
+    double gpu_vram_gb_ = 0.0;
 
     std::unordered_map<int, double> best_L_by_n_;
     std::unordered_map<int, double> main_L_by_n_;
@@ -165,6 +170,8 @@ struct Win32UiAppHooks {
     std::string role_label;
     bool has_gpu = false;
     int gpu_device_id = 0;
+    int gpu_util_pct = -1;
+    double gpu_vram_gb = 0.0;
     double initial_main_score = 22.06121074;
 
     // Optional callback invoked when user adjusts the CPU threads trackbar.

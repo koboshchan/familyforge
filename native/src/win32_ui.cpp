@@ -292,6 +292,12 @@ void WorkerTelemetry::on_job_aborted(int n, const std::string& stage) {
     }
 }
 
+void WorkerTelemetry::update_gpu_stats(int util_pct, double vram_gb) {
+    std::lock_guard<std::mutex> lk(mu_);
+    gpu_util_pct_ = util_pct;
+    gpu_vram_gb_ = vram_gb;
+}
+
 void WorkerTelemetry::apply_server_stats(const JsonValue& st) {
     if (!st.is_object()) return;
     std::lock_guard<std::mutex> lk(mu_);
@@ -389,6 +395,8 @@ TelemetrySnapshot WorkerTelemetry::snapshot() const {
     out.role_label = role_label_;
     out.has_gpu = has_gpu_;
     out.gpu_device_id = gpu_device_id_;
+    out.gpu_util_pct = gpu_util_pct_;
+    out.gpu_vram_gb = gpu_vram_gb_;
     out.recent = recent_;
     return out;
 }
@@ -530,64 +538,10 @@ bool save_ui_settings(const SavedUiSettings& cfg, const std::filesystem::path& c
 }
 
 // =============================================================================
-// Lightweight Dynamic NVML GPU Utilization & VRAM Sampler (zero build deps)
+// Win32 Helpers & Standard System Fonts
 // =============================================================================
 namespace {
 
-class NvmlLiveSampler {
-public:
-    NvmlLiveSampler() {
-        hmod_ = LoadLibraryW(L"nvml.dll");
-        if (!hmod_) return;
-        fn_init_ = reinterpret_cast<FnInit>(GetProcAddress(hmod_, "nvmlInit_v2"));
-        if (!fn_init_) fn_init_ = reinterpret_cast<FnInit>(GetProcAddress(hmod_, "nvmlInit"));
-        fn_get_handle_ = reinterpret_cast<FnGetHandle>(GetProcAddress(hmod_, "nvmlDeviceGetHandleByIndex_v2"));
-        if (!fn_get_handle_) fn_get_handle_ = reinterpret_cast<FnGetHandle>(GetProcAddress(hmod_, "nvmlDeviceGetHandleByIndex"));
-        fn_get_util_ = reinterpret_cast<FnGetUtil>(GetProcAddress(hmod_, "nvmlDeviceGetUtilizationRates"));
-        fn_get_mem_ = reinterpret_cast<FnGetMem>(GetProcAddress(hmod_, "nvmlDeviceGetMemoryInfo"));
-        if (fn_init_ && fn_get_handle_ && fn_get_util_ && fn_get_mem_) {
-            if (fn_init_() == 0) {
-                ready_ = true;
-            }
-        }
-    }
-
-    ~NvmlLiveSampler() {
-        if (hmod_) FreeLibrary(hmod_);
-    }
-
-    bool query(int device_idx, int& util_pct, double& used_gb) const {
-        if (!ready_) return false;
-        void* dev = nullptr;
-        if (fn_get_handle_(static_cast<unsigned int>(std::max(0, device_idx)), &dev) != 0 || !dev) {
-            return false;
-        }
-        struct Util { unsigned int gpu; unsigned int mem; unsigned int pad[4]; } u = {};
-        struct Mem  { unsigned long long total; unsigned long long free; unsigned long long used; unsigned long long pad[4]; } m = {};
-        if (fn_get_util_(dev, &u) != 0) return false;
-        if (fn_get_mem_(dev, &m) != 0) return false;
-        util_pct = static_cast<int>(u.gpu);
-        used_gb = static_cast<double>(m.used) / (1024.0 * 1024.0 * 1024.0);
-        return true;
-    }
-
-private:
-    using FnInit = int (*)();
-    using FnGetHandle = int (*)(unsigned int, void**);
-    using FnGetUtil = int (*)(void*, void*);
-    using FnGetMem = int (*)(void*, void*);
-
-    HMODULE hmod_ = nullptr;
-    FnInit fn_init_ = nullptr;
-    FnGetHandle fn_get_handle_ = nullptr;
-    FnGetUtil fn_get_util_ = nullptr;
-    FnGetMem fn_get_mem_ = nullptr;
-    bool ready_ = false;
-};
-
-// =============================================================================
-// Win32 Helpers & Standard System Fonts
-// =============================================================================
 std::wstring utf8_to_wide(const std::string& s) {
     if (s.empty()) return L"";
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
@@ -857,7 +811,6 @@ struct MainWindowCtx {
     const Win32UiAppHooks* hooks = nullptr;
     const UiFonts* fonts = nullptr;
     WorkerTelemetry* telemetry = nullptr;
-    NvmlLiveSampler nvml;
 
     HWND hwnd = nullptr;
     HWND hScoreVal = nullptr;
@@ -997,15 +950,13 @@ void refresh_main_window(MainWindowCtx& ctx) {
     if ((ctx.tick_counter++ % 4) == 0) {
         if (!snap.has_gpu) {
             ctx.cached_gpu_str = L"CPU-only mode";
+        } else if (snap.paused) {
+            ctx.cached_gpu_str = L"Idle (CUDA)";
+        } else if (snap.gpu_util_pct >= 0 && snap.gpu_vram_gb > 0.0) {
+            swprintf_s(buf, L"%d%% (%.1f GB)", snap.gpu_util_pct, snap.gpu_vram_gb);
+            ctx.cached_gpu_str = buf;
         } else {
-            int util = 0;
-            double vram_gb = 0.0;
-            if (ctx.nvml.query(snap.gpu_device_id, util, vram_gb)) {
-                swprintf_s(buf, L"%d%% (%.1f GB)", util, vram_gb);
-                ctx.cached_gpu_str = buf;
-            } else {
-                ctx.cached_gpu_str = snap.paused ? L"Idle (CUDA)" : L"Active (CUDA)";
-            }
+            ctx.cached_gpu_str = L"Active (CUDA)";
         }
     }
     set_text_if_changed(ctx.hGpuUsage, ctx.cGpuUsage, ctx.cached_gpu_str);

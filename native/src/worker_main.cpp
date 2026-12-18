@@ -170,6 +170,17 @@ struct WorkerPlan {
     int total_cores = 2;
 };
 
+#ifdef _WIN32
+inline bool use_out_of_process_cuda(bool ui_mode) {
+#ifdef FF_WIN32_GUI_SUBSYSTEM
+    (void)ui_mode;
+    return true;
+#else
+    return ui_mode;
+#endif
+}
+#endif
+
 WorkerPlan resolve_worker_plan_native(const WorkerArgs& args) {
     WorkerPlan plan;
     plan.total_cores = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
@@ -177,7 +188,7 @@ WorkerPlan resolve_worker_plan_native(const WorkerArgs& args) {
     bool want_cpu_device = (args.device_str == "cpu");
     int dev_id = parse_cuda_device_id(args.device_str);
 #ifdef _WIN32
-    if (!want_cpu_device && args.ui_mode) {
+    if (!want_cpu_device && use_out_of_process_cuda(args.ui_mode)) {
         try {
             if (cuda_ipc::global_cuda_helper().is_available()) {
                 plan.gpu_profile = cuda_ipc::global_cuda_helper().detect_profile(200, dev_id, args.batch_size);
@@ -422,7 +433,7 @@ public:
         }
         client_.stop_background_sync();
 #ifdef _WIN32
-        if (args_.ui_mode) {
+        if (use_out_of_process_cuda(args_.ui_mode)) {
             cuda_ipc::global_cuda_helper().reset();
         }
 #endif
@@ -699,7 +710,7 @@ private:
 
                 try {
 #ifdef _WIN32
-                    CudaGPUProfile prof = args_.ui_mode
+                    CudaGPUProfile prof = use_out_of_process_cuda(args_.ui_mode)
                         ? cuda_ipc::global_cuda_helper().detect_profile(n, plan_.gpu_profile.device_id, args_.batch_size)
                         : detect_cuda_profile_native(n, plan_.gpu_profile.device_id, args_.batch_size);
 #else
@@ -719,9 +730,12 @@ private:
                         }
                         launch = tick();
 #ifdef _WIN32
-                        auto rel = args_.ui_mode
-                            ? cuda_ipc::global_cuda_helper().relax_stage2(fetched->refine_inputs, L_ref, prof)
+                        int helper_util = -1;
+                        double helper_vram = 0.0;
+                        auto rel = use_out_of_process_cuda(args_.ui_mode)
+                            ? cuda_ipc::global_cuda_helper().relax_stage2(fetched->refine_inputs, L_ref, prof, &helper_util, &helper_vram)
                             : relax_stage2_only_cuda(fetched->refine_inputs, L_ref, prof);
+                        if (telemetry_ && helper_util >= 0) telemetry_->update_gpu_stats(helper_util, helper_vram);
 #else
                         auto rel = relax_stage2_only_cuda(fetched->refine_inputs, L_ref, prof);
 #endif
@@ -766,9 +780,12 @@ private:
 
                         launch = tick();
 #ifdef _WIN32
-                        auto rel = args_.ui_mode
-                            ? cuda_ipc::global_cuda_helper().relax_stage1(pack, L_ref, prof, B, 0, seed)
+                        int helper_util = -1;
+                        double helper_vram = 0.0;
+                        auto rel = use_out_of_process_cuda(args_.ui_mode)
+                            ? cuda_ipc::global_cuda_helper().relax_stage1(pack, L_ref, prof, B, 0, seed, &helper_util, &helper_vram)
                             : relax_stage1_only_cuda(pack, L_ref, prof, B, 0, seed);
+                        if (telemetry_ && helper_util >= 0) telemetry_->update_gpu_stats(helper_util, helper_vram);
 #else
                         auto rel = relax_stage1_only_cuda(pack, L_ref, prof, B, 0, seed);
 #endif
@@ -799,7 +816,7 @@ private:
                         try { pending_upload.get(); } catch (...) {}
                     }
 #ifdef _WIN32
-                    if (args_.ui_mode) {
+                    if (use_out_of_process_cuda(args_.ui_mode)) {
                         cuda_ipc::global_cuda_helper().reset();
                         std::fprintf(stderr, "[gpu] Isolated CUDA helper reset; will respawn fresh helper after backoff\n");
                         std::fflush(stderr);
@@ -880,6 +897,19 @@ private:
                 if (pending_upload.valid()) {
                     pending_upload.get();
                 }
+#ifdef _WIN32
+                // Keep a brief WDDM breathing gap between continuous WebSocket-prefetched GPU bursts
+                // (~82-86% GPU utilization) so desktop compositor / high-boost WDDM cards remain stable.
+                {
+                    static const int pace_ms = []() {
+                        std::string env_p = get_env_str("FAMILYFORGE_GPU_PACE_MS", "22");
+                        try { return std::clamp(std::stoi(env_p), 0, 500); } catch (...) { return 22; }
+                    }();
+                    if (pace_ms > 0) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(pace_ms));
+                    }
+                }
+#endif
                 const auto dispatch = tick();
 
                 pending_upload = std::async(

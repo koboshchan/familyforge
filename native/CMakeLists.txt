@@ -106,13 +106,6 @@ add_library(ff_core STATIC
 target_link_libraries(ff_core PRIVATE CURL::libcurl)
 target_include_directories(ff_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
-if(FF_ENABLE_CUDA)
-    target_sources(ff_core PRIVATE cuda/relax_cuda.cu)
-    target_link_libraries(ff_core PUBLIC CUDA::cudart_static)
-else()
-    target_sources(ff_core PRIVATE src/cuda_stub.cpp)
-endif()
-
 if(WIN32)
     target_link_libraries(ff_core PUBLIC ws2_32 user32 gdi32 comctl32 crypt32 shell32 ole32)
 else()
@@ -120,26 +113,37 @@ else()
     target_link_libraries(ff_core PUBLIC Threads::Threads)
 endif()
 
+add_library(ff_cuda_backend STATIC)
+target_include_directories(ff_cuda_backend PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if(FF_ENABLE_CUDA)
+    target_sources(ff_cuda_backend PRIVATE cuda/relax_cuda.cu)
+    target_link_libraries(ff_cuda_backend PUBLIC CUDA::cudart_static)
+else()
+    target_sources(ff_cuda_backend PRIVATE src/cuda_stub.cpp)
+endif()
+
 add_executable(familyforge_v3_native src/worker_main.cpp)
-target_link_libraries(familyforge_v3_native PRIVATE ff_core)
+target_link_libraries(familyforge_v3_native PRIVATE ff_core ff_cuda_backend)
 
 if(WIN32)
-    add_executable(familyforge_v3_gui WIN32 src/worker_main.cpp)
+    # Keep familyforge_v3_gui 100% free of CUDA/NVML driver handles so a WDDM channel reset
+    # (nvlddmkm Event ID 153) can only affect the isolated familyforge_v3_native --cuda-helper child.
+    add_executable(familyforge_v3_gui WIN32 src/worker_main.cpp src/cuda_stub.cpp)
     target_compile_definitions(familyforge_v3_gui PRIVATE FF_WIN32_GUI_SUBSYSTEM=1)
     target_link_libraries(familyforge_v3_gui PRIVATE ff_core)
 endif()
 
 enable_testing()
 add_executable(ff_native_core_tests tests/test_native_core.cpp)
-target_link_libraries(ff_native_core_tests PRIVATE ff_core)
+target_link_libraries(ff_native_core_tests PRIVATE ff_core ff_cuda_backend)
 add_test(NAME ff_native_core_tests COMMAND ff_native_core_tests)
 
 add_executable(ff_normal_tests tests/test_normal.cpp)
 add_test(NAME ff_normal_tests COMMAND ff_normal_tests)
 
 add_executable(ff_close_bench EXCLUDE_FROM_ALL tests/bench_close.cpp)
-target_link_libraries(ff_close_bench PRIVATE ff_core)
+target_link_libraries(ff_close_bench PRIVATE ff_core ff_cuda_backend)
 
 add_executable(ff_gpu_upload_tests tests/test_gpu_upload.cpp)
-target_link_libraries(ff_gpu_upload_tests PRIVATE ff_core)
+target_link_libraries(ff_gpu_upload_tests PRIVATE ff_core ff_cuda_backend)
 add_test(NAME ff_gpu_upload_tests COMMAND ff_gpu_upload_tests)

@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <io.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -22,6 +23,71 @@
 
 namespace ff {
 namespace cuda_ipc {
+
+class HelperNvmlSampler {
+public:
+    HelperNvmlSampler() {
+        hmod_ = LoadLibraryW(L"nvml.dll");
+        if (!hmod_) return;
+        fn_init_ = reinterpret_cast<FnInit>(GetProcAddress(hmod_, "nvmlInit_v2"));
+        if (!fn_init_) fn_init_ = reinterpret_cast<FnInit>(GetProcAddress(hmod_, "nvmlInit"));
+        fn_get_handle_ = reinterpret_cast<FnGetHandle>(GetProcAddress(hmod_, "nvmlDeviceGetHandleByIndex_v2"));
+        if (!fn_get_handle_) fn_get_handle_ = reinterpret_cast<FnGetHandle>(GetProcAddress(hmod_, "nvmlDeviceGetHandleByIndex"));
+        fn_get_util_ = reinterpret_cast<FnGetUtil>(GetProcAddress(hmod_, "nvmlDeviceGetUtilizationRates"));
+        fn_get_mem_ = reinterpret_cast<FnGetMem>(GetProcAddress(hmod_, "nvmlDeviceGetMemoryInfo"));
+        if (fn_init_ && fn_get_handle_ && fn_get_util_ && fn_get_mem_ && fn_init_() == 0) {
+            ready_ = true;
+        }
+    }
+
+    ~HelperNvmlSampler() {
+        if (hmod_) FreeLibrary(hmod_);
+    }
+
+    void sample_throttled(int device_idx, int32_t& util_pct, double& used_gb) {
+        auto now = std::chrono::steady_clock::now();
+        if (has_sample_ && std::chrono::duration<double>(now - last_tp_).count() < 1.0) {
+            util_pct = last_util_;
+            used_gb = last_vram_;
+            return;
+        }
+        last_tp_ = now;
+        if (!ready_) {
+            util_pct = -1;
+            used_gb = 0.0;
+            return;
+        }
+        void* dev = nullptr;
+        if (fn_get_handle_(static_cast<unsigned int>(device_idx > 0 ? device_idx : 0), &dev) != 0 || !dev) {
+            return;
+        }
+        struct Util { unsigned int gpu; unsigned int mem; unsigned int pad[4]; } u = {};
+        struct Mem  { unsigned long long total; unsigned long long free; unsigned long long used; unsigned long long pad[4]; } m = {};
+        if (fn_get_util_(dev, &u) == 0 && fn_get_mem_(dev, &m) == 0) {
+            last_util_ = static_cast<int32_t>(u.gpu);
+            last_vram_ = static_cast<double>(m.used) / (1024.0 * 1024.0 * 1024.0);
+            has_sample_ = true;
+        }
+        util_pct = last_util_;
+        used_gb = last_vram_;
+    }
+
+private:
+    using FnInit = int (*)();
+    using FnGetHandle = int (*)(unsigned int, void**);
+    using FnGetUtil = int (*)(void*, void*);
+    using FnGetMem = int (*)(void*, void*);
+    HMODULE hmod_ = nullptr;
+    FnInit fn_init_ = nullptr;
+    FnGetHandle fn_get_handle_ = nullptr;
+    FnGetUtil fn_get_util_ = nullptr;
+    FnGetMem fn_get_mem_ = nullptr;
+    bool ready_ = false;
+    bool has_sample_ = false;
+    int32_t last_util_ = -1;
+    double last_vram_ = 0.0;
+    std::chrono::steady_clock::time_point last_tp_{};
+};
 
 enum class Op : uint8_t {
     IsAvailable = 1,
@@ -194,6 +260,7 @@ inline int run_cuda_helper_stdio() {
     freopen_s(&nul_out, "NUL", "w", stdout);
     freopen_s(&nul_err, "NUL", "w", stderr);
 
+    HelperNvmlSampler nvml;
     uint8_t op_byte = 0;
     while (read_exact(hIn, &op_byte, 1)) {
         Op op = static_cast<Op>(op_byte);
@@ -223,6 +290,9 @@ inline int run_cuda_helper_stdio() {
                     break;
                 }
                 auto res = relax_stage1_only_cuda(pack, L_ref, prof, target_B, top_k, seed);
+                int32_t util_pct = -1;
+                double vram_gb = 0.0;
+                nvml.sample_throttled(prof.device_id, util_pct, vram_gb);
                 uint8_t ok = 1;
                 uint32_t k_cnt = static_cast<uint32_t>(res.L_top.size());
                 if (!write_exact(hOut, &ok, 1) ||
@@ -234,7 +304,9 @@ inline int run_cuda_helper_stdio() {
                     !write_exact(hOut, &res.stage1_sec, sizeof(double)) ||
                     !write_exact(hOut, &res.batch_size, sizeof(int32_t)) ||
                     !write_exact(hOut, &res.top_k, sizeof(int32_t)) ||
-                    !write_exact(hOut, &res.gpu_layouts_per_sec, sizeof(double))) {
+                    !write_exact(hOut, &res.gpu_layouts_per_sec, sizeof(double)) ||
+                    !write_exact(hOut, &util_pct, sizeof(int32_t)) ||
+                    !write_exact(hOut, &vram_gb, sizeof(double))) {
                     break;
                 }
             } else if (op == Op::RelaxStage2) {
@@ -247,6 +319,9 @@ inline int run_cuda_helper_stdio() {
                     break;
                 }
                 auto res = relax_stage2_only_cuda(cands, L_ref, prof);
+                int32_t util_pct = -1;
+                double vram_gb = 0.0;
+                nvml.sample_throttled(prof.device_id, util_pct, vram_gb);
                 uint8_t ok = 1;
                 uint32_t k_cnt = static_cast<uint32_t>(res.L_top.size());
                 if (!write_exact(hOut, &ok, 1) ||
@@ -257,7 +332,9 @@ inline int run_cuda_helper_stdio() {
                     (k_cnt > 0 && !write_exact(hOut, res.orig_indices.data(), k_cnt * sizeof(int32_t))) ||
                     !write_exact(hOut, &res.stage2_sec, sizeof(double)) ||
                     !write_exact(hOut, &res.batch_size, sizeof(int32_t)) ||
-                    !write_exact(hOut, &res.gpu_layouts_per_sec, sizeof(double))) {
+                    !write_exact(hOut, &res.gpu_layouts_per_sec, sizeof(double)) ||
+                    !write_exact(hOut, &util_pct, sizeof(int32_t)) ||
+                    !write_exact(hOut, &vram_gb, sizeof(double))) {
                     break;
                 }
             } else {
@@ -325,7 +402,9 @@ public:
         const CudaGPUProfile& profile,
         int target_B,
         int top_k,
-        uint64_t fanout_seed) {
+        uint64_t fanout_seed,
+        int* out_util_pct = nullptr,
+        double* out_vram_gb = nullptr) {
         std::lock_guard<std::mutex> lk(mu_);
         ensure_started_locked();
         uint8_t op = static_cast<uint8_t>(Op::RelaxStage1);
@@ -350,22 +429,30 @@ public:
         res.L_top.resize(k_cnt);
         res.gap_top.resize(k_cnt);
         res.orig_indices.resize(k_cnt);
+        int32_t util_pct = -1;
+        double vram_gb = 0.0;
         if ((k_cnt > 0 && !read_exact(from_child_, res.L_top.data(), k_cnt * sizeof(double))) ||
             (k_cnt > 0 && !read_exact(from_child_, res.gap_top.data(), k_cnt * sizeof(double))) ||
             (k_cnt > 0 && !read_exact(from_child_, res.orig_indices.data(), k_cnt * sizeof(int32_t))) ||
             !read_exact(from_child_, &res.stage1_sec, sizeof(double)) ||
             !read_exact(from_child_, &res.batch_size, sizeof(int32_t)) ||
             !read_exact(from_child_, &res.top_k, sizeof(int32_t)) ||
-            !read_exact(from_child_, &res.gpu_layouts_per_sec, sizeof(double))) {
+            !read_exact(from_child_, &res.gpu_layouts_per_sec, sizeof(double)) ||
+            !read_exact(from_child_, &util_pct, sizeof(int32_t)) ||
+            !read_exact(from_child_, &vram_gb, sizeof(double))) {
             fail_pipe_locked("read RelaxStage1 metrics");
         }
+        if (out_util_pct) *out_util_pct = util_pct;
+        if (out_vram_gb) *out_vram_gb = vram_gb;
         return res;
     }
 
     Stage2CudaOutput relax_stage2(
         const std::vector<Layout>& candidates,
         double L_ref,
-        const CudaGPUProfile& profile) {
+        const CudaGPUProfile& profile,
+        int* out_util_pct = nullptr,
+        double* out_vram_gb = nullptr) {
         std::lock_guard<std::mutex> lk(mu_);
         ensure_started_locked();
         uint8_t op = static_cast<uint8_t>(Op::RelaxStage2);
@@ -386,14 +473,20 @@ public:
         res.L_top.resize(k_cnt);
         res.gap_top.resize(k_cnt);
         res.orig_indices.resize(k_cnt);
+        int32_t util_pct = -1;
+        double vram_gb = 0.0;
         if ((k_cnt > 0 && !read_exact(from_child_, res.L_top.data(), k_cnt * sizeof(double))) ||
             (k_cnt > 0 && !read_exact(from_child_, res.gap_top.data(), k_cnt * sizeof(double))) ||
             (k_cnt > 0 && !read_exact(from_child_, res.orig_indices.data(), k_cnt * sizeof(int32_t))) ||
             !read_exact(from_child_, &res.stage2_sec, sizeof(double)) ||
             !read_exact(from_child_, &res.batch_size, sizeof(int32_t)) ||
-            !read_exact(from_child_, &res.gpu_layouts_per_sec, sizeof(double))) {
+            !read_exact(from_child_, &res.gpu_layouts_per_sec, sizeof(double)) ||
+            !read_exact(from_child_, &util_pct, sizeof(int32_t)) ||
+            !read_exact(from_child_, &vram_gb, sizeof(double))) {
             fail_pipe_locked("read RelaxStage2 metrics");
         }
+        if (out_util_pct) *out_util_pct = util_pct;
+        if (out_vram_gb) *out_vram_gb = vram_gb;
         return res;
     }
 
@@ -433,6 +526,9 @@ private:
         std::filesystem::path helper_exe = self_path.parent_path() / L"familyforge_v3_native.exe";
         std::error_code ec;
         if (!std::filesystem::exists(helper_exe, ec)) {
+            std::fprintf(stderr, "[gpu] warning: familyforge_v3_native.exe not found next to %ls; falling back to self\n",
+                         self_path.c_str());
+            std::fflush(stderr);
             helper_exe = self_path;
         }
 
