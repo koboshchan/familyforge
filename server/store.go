@@ -112,6 +112,7 @@ func NewStateWithDir(tokens map[string]string, sharedToken, v1Path, v2Path, data
 		NextAutoSeed: 2026121700,
 		Blobs:        NewBlobStore(dataDir),
 		Events:       NewEventBus(EventRingSize),
+		StartedAt:    time.Now().UTC(),
 		Now:          func() time.Time { return time.Now().UTC() },
 	}
 

@@ -1,13 +1,382 @@
 package main
 
-import "net/http"
+import (
+	"encoding/json"
+	"net/http"
+	"sort"
+	"time"
+)
+
+type publicStageCounts struct {
+	Pending   int `json:"pending"`
+	Leased    int `json:"leased"`
+	Completed int `json:"completed"`
+}
+
+type publicWorkerRow struct {
+	WorkerID         string  `json:"worker_id"`
+	DeviceType       string  `json:"device_type"`
+	Online           bool    `json:"online"`
+	ActiveStage      string  `json:"active_stage"`
+	JobsCompleted    int     `json:"jobs_completed"`
+	TotalLayouts     int64   `json:"total_layouts"`
+	ThroughputPerSec float64 `json:"throughput_per_sec"`
+	LastSeenAgoSec   int64   `json:"last_seen_ago_sec"`
+}
+
+type publicFleetStats struct {
+	OnlineWorkers            int               `json:"online_workers"`
+	RegisteredWorkers        int               `json:"registered_workers"`
+	ActiveGPUs               int               `json:"active_gpus"`
+	ActiveCPUs               int               `json:"active_cpus"`
+	LiveThroughputPerSec     float64           `json:"live_throughput_per_sec"`
+	TotalLayoutsEvaluated    int64             `json:"total_layouts_evaluated"`
+	Workers                  []publicWorkerRow `json:"workers"`
+}
+
+type publicJobStats struct {
+	TotalCompleted    int                           `json:"total_completed"`
+	ActiveLeases      int                           `json:"active_leases"`
+	PendingQueue      int                           `json:"pending_queue"`
+	RefineBufferItems int                           `json:"refine_buffer_items"`
+	TotalRequeues     int                           `json:"total_requeues"`
+	DedupSaved        int64                         `json:"dedup_saved"`
+	AutoWave          bool                          `json:"auto_wave"`
+	Stages            map[string]*publicStageCounts `json:"stages"`
+}
+
+type publicStatsPayload struct {
+	Status     string           `json:"status"`
+	UptimeSec  int64            `json:"uptime_sec"`
+	ServerTime string           `json:"server_time"`
+	Fleet      publicFleetStats `json:"fleet"`
+	Jobs       publicJobStats   `json:"jobs"`
+}
+
+func (s *State) handlePublicStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "GET required", http.StatusMethodNotAllowed)
+		return
+	}
+
+	s.Lock()
+	now := s.now()
+	s.reclaimExpiredLocked(now)
+
+	uptimeSec := int64(0)
+	if !s.StartedAt.IsZero() && now.After(s.StartedAt) {
+		uptimeSec = int64(now.Sub(s.StartedAt).Seconds())
+	}
+
+	stages := map[string]*publicStageCounts{
+		StageFamilySearch:  {},
+		StageSqueezeBroad:  {},
+		StageSqueezeRefine: {},
+		StageCloseCertify:  {},
+	}
+	stageWindowDone := 0
+	activeLeases := 0
+	pendingQueue := 0
+
+	for _, j2 := range s.V2.Jobs {
+		if j2 == nil {
+			continue
+		}
+		switch j2.Status {
+		case "pending":
+			pendingQueue++
+		case "leased":
+			activeLeases++
+		case "completed":
+			stageWindowDone++
+		}
+	}
+	for _, j3 := range s.V3Jobs {
+		if j3 == nil {
+			continue
+		}
+		sc, ok := stages[j3.Stage]
+		if !ok {
+			sc = &publicStageCounts{}
+			stages[j3.Stage] = sc
+		}
+		switch j3.Status {
+		case "pending":
+			sc.Pending++
+			pendingQueue++
+		case "leased":
+			sc.Leased++
+			activeLeases++
+		case "completed":
+			sc.Completed++
+			stageWindowDone++
+		}
+	}
+
+	_, activeGPUs, activeCPUs := s.fleetCapabilitiesLocked(now)
+	onlineCutoff := now.Add(-OnlineWindowSec * time.Second)
+	onlineCount := 0
+	liveThroughput := 0.0
+	var workerLayoutsSum int64
+	workerJobsSum := 0
+
+	type sortableWorker struct {
+		row      publicWorkerRow
+		lastSeen time.Time
+	}
+	wRows := make([]sortableWorker, 0, len(s.V2.Workers))
+	for _, wi := range s.V2.Workers {
+		if wi == nil {
+			continue
+		}
+		online := !wi.LastSeen.Before(onlineCutoff)
+		rate := 0.0
+		stage := ""
+		if online {
+			onlineCount++
+			rate = wi.LastThroughput
+			liveThroughput += rate
+			stage = wi.ActiveStage
+		}
+		ago := int64(0)
+		if !wi.LastSeen.IsZero() && now.After(wi.LastSeen) {
+			ago = int64(now.Sub(wi.LastSeen).Seconds())
+		}
+		workerLayoutsSum += wi.TotalLayouts
+		workerJobsSum += wi.JobsCompleted
+		wRows = append(wRows, sortableWorker{
+			lastSeen: wi.LastSeen,
+			row: publicWorkerRow{
+				WorkerID:         wi.WorkerID,
+				DeviceType:       wi.DeviceType,
+				Online:           online,
+				ActiveStage:      stage,
+				JobsCompleted:    wi.JobsCompleted,
+				TotalLayouts:     wi.TotalLayouts,
+				ThroughputPerSec: rate,
+				LastSeenAgoSec:   ago,
+			},
+		})
+	}
+	sort.Slice(wRows, func(i, j int) bool {
+		if wRows[i].row.Online != wRows[j].row.Online {
+			return wRows[i].row.Online
+		}
+		return wRows[i].lastSeen.After(wRows[j].lastSeen)
+	})
+	publicWorkers := make([]publicWorkerRow, 0, minInt(25, len(wRows)))
+	for i := 0; i < len(wRows) && i < 25; i++ {
+		publicWorkers = append(publicWorkers, wRows[i].row)
+	}
+
+	var opLayoutsSum int64
+	opJobsSum := 0
+	for _, op := range s.V2.OpStats {
+		if op != nil {
+			opLayoutsSum += op.TotalAttempts
+			opJobsSum += op.JobsCompleted
+		}
+	}
+	totalLayouts := workerLayoutsSum
+	if opLayoutsSum > totalLayouts {
+		totalLayouts = opLayoutsSum
+	}
+	totalCompleted := workerJobsSum
+	if opJobsSum > totalCompleted {
+		totalCompleted = opJobsSum
+	}
+	if stageWindowDone > totalCompleted {
+		totalCompleted = stageWindowDone
+	}
+
+	payload := publicStatsPayload{
+		Status:     "online",
+		UptimeSec:  uptimeSec,
+		ServerTime: now.Format(time.RFC3339),
+		Fleet: publicFleetStats{
+			OnlineWorkers:         onlineCount,
+			RegisteredWorkers:     len(wRows),
+			ActiveGPUs:            activeGPUs,
+			ActiveCPUs:            activeCPUs,
+			LiveThroughputPerSec:  liveThroughput,
+			TotalLayoutsEvaluated: totalLayouts,
+			Workers:               publicWorkers,
+		},
+		Jobs: publicJobStats{
+			TotalCompleted:    totalCompleted,
+			ActiveLeases:      activeLeases,
+			PendingQueue:      pendingQueue,
+			RefineBufferItems: s.totalRefineItemsLocked(),
+			TotalRequeues:     s.V2.TotalRequeues,
+			DedupSaved:        s.Dedup.SkippedRefineDups + s.Dedup.SkippedCloseDups,
+			AutoWave:          s.AutoWave,
+			Stages:            stages,
+		},
+	}
+	s.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+const publicStatsHTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FamilyForge — Cluster Stats</title>
+<style>
+  :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --green:#3fb950; --blue:#58a6ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:24px; background:var(--bg); color:var(--fg); font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; max-width:1280px; margin-inline:auto; }
+  .head { display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:12px; margin-bottom:6px; }
+  h1 { font-size:19px; margin:0; display:flex; align-items:center; gap:10px; }
+  .sub { color:var(--muted); margin-bottom:20px; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:99px; font-size:11px; border:1px solid var(--border); }
+  .on { color:var(--green); border-color:var(--green); }
+  .off { color:var(--muted); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; margin-bottom:16px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:14px 16px; }
+  .card h2 { font-size:11.5px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:0 0 8px; }
+  .kpi { font-size:24px; font-weight:700; }
+  .kpi-sub { color:var(--muted); font-size:12px; margin-top:4px; }
+  .two { display:grid; grid-template-columns:0.72fr 1.55fr; gap:12px; }
+  @media (max-width:900px) { .two { grid-template-columns:1fr; } }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--border); white-space:nowrap; }
+  th { color:var(--muted); font-weight:600; }
+  td.num, th.num { text-align:right; }
+</style>
+</head>
+<body>
+  <div class="head">
+    <h1>FamilyForge <span id="statusPill" class="pill off">connecting...</span></h1>
+    <span id="updatedAt" style="color:var(--muted);font-size:12px"></span>
+  </div>
+  <div class="sub">Distributed CPU + GPU compute fleet telemetry</div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Workers Online</h2>
+      <div class="kpi" id="kWorkers">-</div>
+      <div class="kpi-sub" id="kWorkersSub">-</div>
+    </div>
+    <div class="card">
+      <h2>Live Throughput</h2>
+      <div class="kpi" id="kRate">-</div>
+      <div class="kpi-sub" id="kLayouts">-</div>
+    </div>
+    <div class="card">
+      <h2>Jobs Completed</h2>
+      <div class="kpi" id="kJobs">-</div>
+      <div class="kpi-sub" id="kJobsSub">-</div>
+    </div>
+    <div class="card">
+      <h2>Server Uptime</h2>
+      <div class="kpi" id="kUptime">-</div>
+      <div class="kpi-sub" id="kDedup">-</div>
+    </div>
+  </div>
+
+  <div class="two">
+    <div class="card" style="overflow-x:auto">
+      <h2>Pipeline Stage Queues</h2>
+      <table>
+        <thead><tr><th>Stage</th><th class="num">Pending</th><th class="num">Active</th><th class="num">Window Done</th></tr></thead>
+        <tbody id="tblStages"></tbody>
+      </table>
+    </div>
+    <div class="card" style="overflow-x:auto">
+      <h2>Fleet Workers</h2>
+      <table>
+        <thead><tr><th>Worker</th><th>Hardware</th><th>State</th><th>Stage</th><th class="num">Jobs</th><th class="num">Layouts</th><th class="num">Rate</th></tr></thead>
+        <tbody id="tblWorkers"></tbody>
+      </table>
+    </div>
+  </div>
+
+<script>
+function fmtUptime(s) {
+  s = Math.max(0, Number(s||0));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = Math.floor(s % 60);
+  if (d > 0) return d + 'd ' + h + 'h ' + m + 'm';
+  if (h > 0) return h + 'h ' + m + 'm ' + sec + 's';
+  return m + 'm ' + sec + 's';
+}
+function fmtInt(n) { return Number(n||0).toLocaleString(); }
+function fmtRate(r) {
+  r = Number(r||0);
+  if (r <= 0) return '0 /s';
+  if (r >= 1000) return (r/1000).toFixed(1) + 'k /s';
+  return Math.round(r) + ' /s';
+}
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+async function poll() {
+  try {
+    const r = await fetch('/api/public/stats', { cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const d = await r.json();
+    const pill = document.getElementById('statusPill');
+    pill.textContent = d.status || 'online';
+    pill.className = 'pill on';
+    document.getElementById('updatedAt').textContent = 'Updated ' + (d.server_time || '').replace('T',' ').replace('Z',' UTC');
+
+    document.getElementById('kWorkers').textContent = fmtInt(d.fleet.online_workers) + ' online';
+    document.getElementById('kWorkersSub').textContent =
+      fmtInt(d.fleet.active_gpus) + ' GPUs · ' + fmtInt(d.fleet.active_cpus) + ' CPU workers · ' + fmtInt(d.fleet.registered_workers) + ' registered';
+
+    document.getElementById('kRate').textContent = fmtRate(d.fleet.live_throughput_layouts_per_sec || d.fleet.live_throughput_per_sec);
+    document.getElementById('kLayouts').textContent = fmtInt(d.fleet.total_layouts_evaluated) + ' layouts evaluated';
+
+    document.getElementById('kJobs').textContent = fmtInt(d.jobs.total_completed);
+    document.getElementById('kJobsSub').textContent =
+      fmtInt(d.jobs.active_leases) + ' active · ' + fmtInt(d.jobs.pending_queue) + ' queued · buf ' + fmtInt(d.jobs.refine_buffer_items);
+
+    document.getElementById('kUptime').textContent = fmtUptime(d.uptime_sec);
+    document.getElementById('kDedup').textContent =
+      fmtInt(d.jobs.dedup_saved) + ' duplicate evaluations skipped';
+
+    const order = ['family_search','squeeze_broad','squeeze_refine','close_certify'];
+    const st = d.jobs.stages || {};
+    document.getElementById('tblStages').innerHTML = order.map(k => {
+      const x = st[k] || {pending:0,leased:0,completed:0};
+      return '<tr><td><b>' + esc(k) + '</b></td><td class="num">' + fmtInt(x.pending) + '</td><td class="num">' + fmtInt(x.leased) + '</td><td class="num">' + fmtInt(x.completed) + '</td></tr>';
+    }).join('');
+
+    const ws = d.fleet.workers || [];
+    document.getElementById('tblWorkers').innerHTML = ws.length ? ws.map(w =>
+      '<tr><td>' + esc(w.worker_id) + '</td><td>' + esc(w.device_type || '-') + '</td>' +
+      '<td><span class="pill ' + (w.online ? 'on' : 'off') + '">' + (w.online ? 'online' : 'idle') + '</span></td>' +
+      '<td>' + esc(w.active_stage || '-') + '</td>' +
+      '<td class="num">' + fmtInt(w.jobs_completed) + '</td>' +
+      '<td class="num">' + fmtInt(w.total_layouts) + '</td>' +
+      '<td class="num">' + (w.online && w.throughput_per_sec > 0 ? fmtRate(w.throughput_per_sec) : '-') + '</td></tr>'
+    ).join('') : '<tr><td colspan="7" style="color:var(--muted)">No workers registered yet</td></tr>';
+  } catch (e) {
+    const pill = document.getElementById('statusPill');
+    pill.textContent = 'offline';
+    pill.className = 'pill off';
+  }
+}
+poll();
+setInterval(poll, 5000);
+</script>
+</body>
+</html>`
 
 const dashboardHTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>FamilyForge v3 — Heterogeneous Distributed Solver</title>
+<title>FamilyForge v3 — Admin Dashboard</title>
 <style>
   :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --green:#3fb950; --blue:#58a6ff; --amber:#d29922; --red:#f85149; }
   * { box-sizing:border-box; }
@@ -37,7 +406,7 @@ const dashboardHTML = `<!DOCTYPE html>
 </style>
 </head>
 <body>
-  <h1>FamilyForge v3 <span id="statusPill" class="pill off">disconnected</span></h1>
+  <h1>FamilyForge v3 Admin <span id="statusPill" class="pill off">disconnected</span></h1>
   <div class="sub">GPUs squeeze (Stage 1 BF16/FP32 + Stage 2 FP64) &middot; CPUs search families &amp; exact-close/certify &middot; Live shared elites &amp; basin dedup</div>
   <div class="bar">
     <input id="tok" type="password" placeholder="Bearer AUTH_TOKEN" style="width:280px">
@@ -186,8 +555,19 @@ if (tokInput.value) refreshStats();
 </body>
 </html>`
 
-func (s *State) handleDashboard(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/dashboard" && r.URL.Path != "/" {
+func (s *State) handlePublicRoot(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(publicStatsHTML))
+}
+
+func (s *State) handleAdminDashboard(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/dashboard" && r.URL.Path != "/admin" {
 		http.NotFound(w, r)
 		return
 	}

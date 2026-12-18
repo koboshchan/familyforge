@@ -1,0 +1,143 @@
+#pragma once
+
+#include "ff_families.hpp"
+#include "ff_json.hpp"
+#include "ff_v3_client.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace ff {
+
+struct RecentTargetEntry {
+    int n = 0;
+    std::string stage;
+    bool running = false;
+    double worker_best_L = 0.0;
+    double main_best_L = 0.0;
+};
+
+struct TelemetrySnapshot {
+    bool paused = false;
+    double uptime_sec = 0.0;
+
+    double current_score = 22.06121074;
+    double main_score = 22.06121074;
+    int wins_count = 0;
+    int ties_count = 0;
+
+    int evaluated_targets = 0;
+    int total_targets = 0;
+
+    int active_n = 0;
+    std::string active_stage;
+    double active_worker_L = 0.0;
+    double active_main_L = 0.0;
+
+    double throughput_per_sec = 0.0;
+    int jobs_done = 0;
+    int cpu_threads = 0;
+    std::string role_label;
+    bool has_gpu = false;
+    int gpu_device_id = 0;
+
+    std::vector<RecentTargetEntry> recent;
+};
+
+class WorkerTelemetry {
+public:
+    WorkerTelemetry();
+
+    void configure_hardware(int cpu_threads, const std::string& role_label, bool has_gpu, int gpu_device_id, double initial_main_score);
+
+    bool is_paused() const { return paused_.load(); }
+    void set_paused(bool p);
+    bool wait_if_paused(const std::atomic<bool>& stop_flag);
+
+    void request_quit();
+    void request_logout();
+    bool quit_requested() const { return quit_requested_.load(); }
+    bool logout_requested() const { return logout_requested_.load(); }
+
+    void on_job_started(int n, const std::string& stage, double main_L, double known_best_L);
+    void on_candidate_progress(int n, const std::string& stage, double best_L, double main_L);
+    void on_job_finished(int n, const std::string& stage, double best_L, double main_L, int attempts, double wall_sec, int new_wins);
+    void on_job_aborted(int n, const std::string& stage);
+
+    void apply_server_stats(const JsonValue& st);
+
+    TelemetrySnapshot snapshot() const;
+
+private:
+    std::atomic<bool> paused_{false};
+    std::atomic<bool> quit_requested_{false};
+    std::atomic<bool> logout_requested_{false};
+    mutable std::mutex pause_mu_;
+    std::condition_variable pause_cv_;
+
+    mutable std::mutex mu_;
+    std::chrono::steady_clock::time_point started_tp_;
+    double main_score_ = 22.06121074;
+    double current_score_ = 22.06121074;
+    int wins_count_ = 0;
+    int ties_count_ = 0;
+    int evaluated_targets_ = 0;
+    int total_targets_ = 0;
+
+    int active_n_ = 0;
+    std::string active_stage_;
+    double active_worker_L_ = 0.0;
+    double active_main_L_ = 0.0;
+
+    double throughput_ema_ = 0.0;
+    std::chrono::steady_clock::time_point last_rate_tp_;
+    int jobs_done_ = 0;
+
+    int cpu_threads_ = 0;
+    std::string role_label_ = "auto";
+    bool has_gpu_ = false;
+    int gpu_device_id_ = 0;
+
+    std::unordered_map<int, double> best_L_by_n_;
+    std::unordered_map<int, double> main_L_by_n_;
+    std::vector<RecentTargetEntry> recent_;
+};
+
+#ifdef _WIN32
+// Secure local token storage using Windows DPAPI (CryptProtectData / CryptUnprotectData).
+std::filesystem::path default_dpapi_token_path();
+bool dpapi_save_token(const std::string& token, const std::filesystem::path& custom_path = {});
+std::string dpapi_load_token(const std::filesystem::path& custom_path = {});
+void dpapi_clear_token(const std::filesystem::path& custom_path = {});
+
+// Callback invoked by the Win32 UI once a valid worker token is available.
+// The callback runs the worker loop on a background thread until `telemetry.quit_requested()`
+// or `telemetry.logout_requested()` triggers stop.
+struct Win32UiAppHooks {
+    std::string server_url;
+    std::string initial_token;  // non-empty if --auth-token was explicitly passed on CLI
+    int cpu_threads = 0;
+    std::string role_label;
+    bool has_gpu = false;
+    int gpu_device_id = 0;
+    double initial_main_score = 22.06121074;
+
+    // Validates token against server; returns empty string on success, or human error message on failure.
+    std::function<std::string(const std::string& token, JsonValue* initial_stats_out)> verify_token;
+
+    // Starts the worker session asynchronously with `token` and `telemetry`; returns a stop+join closure.
+    std::function<std::function<void()>(const std::string& token, std::shared_ptr<WorkerTelemetry> telemetry)> start_worker_session;
+};
+
+int run_win32_worker_ui(const Win32UiAppHooks& hooks);
+#endif
+
+}  // namespace ff

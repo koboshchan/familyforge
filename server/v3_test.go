@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -590,4 +591,78 @@ func TestV3HeartbeatCancelAndConcurrentMixedFleetStress(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestPublicStatsOnlyNoResultsLeakAndWorkerAuthEnforced(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 18, 15, 0, 0, 0, time.UTC)
+	s := NewStateWithDir(map[string]string{}, "secretWorkerTok", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, true)
+	s.StartedAt = now.Add(-3665 * time.Second)
+	s.Now = func() time.Time { return now }
+	defer s.Close()
+	mux := s.buildMux()
+
+	// Seed a sensitive target, lease it, and report a secret elite + certified win
+	bSeed, _ := json.Marshal(V3SeedRequest{
+		Targets: []V3TargetSeedItem{{N: 266, MainL: 16.82302875, Tier: "general", Priority: 100}},
+		Jobs:    []V3JobSeedSpec{{Stage: StageCloseCertify, N: 266, Family: "motif_step_surgical", Seed: 7, MainL: 16.82302875}},
+	})
+	reqSeed := httptest.NewRequest("POST", "/api/v3/targets/seed", bytes.NewReader(bSeed))
+	reqSeed.Header.Set("Authorization", "Bearer secretWorkerTok")
+	mux.ServeHTTP(httptest.NewRecorder(), reqSeed)
+
+	bLease, _ := json.Marshal(V3LeaseRequest{
+		WorkerID:     "desktop-gpu-1",
+		DeviceType:   "rtx_4070_super",
+		Capabilities: &WorkerCapabilities{Roles: []string{StageCloseCertify}, Backend: "cuda", SupportsFP64: true},
+	})
+	reqLease := httptest.NewRequest("POST", "/api/v3/lease", bytes.NewReader(bLease))
+	reqLease.Header.Set("Authorization", "Bearer secretWorkerTok")
+	recLease := httptest.NewRecorder()
+	mux.ServeHTTP(recLease, reqLease)
+
+	// 1. Public "/" and "/api/public/stats" succeed WITHOUT auth
+	recRoot := httptest.NewRecorder()
+	mux.ServeHTTP(recRoot, httptest.NewRequest("GET", "/", nil))
+	if recRoot.Code != 200 || !strings.Contains(recRoot.Body.String(), "/api/public/stats") {
+		t.Fatalf("expected 200 public stats page on /, got %d", recRoot.Code)
+	}
+
+	recPub := httptest.NewRecorder()
+	mux.ServeHTTP(recPub, httptest.NewRequest("GET", "/api/public/stats", nil))
+	if recPub.Code != 200 {
+		t.Fatalf("expected 200 on /api/public/stats, got %d", recPub.Code)
+	}
+	pubBody := recPub.Body.String()
+	for _, forbidden := range []string{
+		"16.82302875", "best_L", "main_L", "gap_mm", "closest_to_main",
+		"certified_wins", "coords_b64", "blob_hash", "active_n", "266",
+	} {
+		if strings.Contains(pubBody, forbidden) {
+			t.Fatalf("public stats leaked forbidden results token %q: %s", forbidden, pubBody)
+		}
+	}
+	var parsed publicStatsPayload
+	if err := json.Unmarshal(recPub.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("invalid public stats json: %v", err)
+	}
+	if parsed.UptimeSec != 3665 || parsed.Fleet.OnlineWorkers != 1 || parsed.Jobs.ActiveLeases != 1 {
+		t.Fatalf("unexpected public stats values: %+v", parsed)
+	}
+
+	// 2. All worker & data endpoints MUST still enforce Bearer token auth (401 without token)
+	for _, ep := range []struct{ method, path string }{
+		{"POST", "/api/v3/lease"},
+		{"GET", "/api/v3/stats"},
+		{"GET", "/api/v3/elites?n=266"},
+		{"GET", "/api/v3/sync?since=0&wait=0"},
+		{"POST", "/api/v3/targets/seed"},
+		{"GET", "/api/v2/export/final.csv"},
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(ep.method, ep.path, nil))
+		if rec.Code != 401 {
+			t.Fatalf("expected 401 without token on %s %s, got %d", ep.method, ep.path, rec.Code)
+		}
+	}
 }

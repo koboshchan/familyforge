@@ -5,6 +5,7 @@
 #include "ff_geometry.hpp"
 #include "ff_json.hpp"
 #include "ff_v3_client.hpp"
+#include "ff_win32_ui.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -113,7 +114,9 @@ int parse_cuda_device_id(const std::string& dev) {
 
 struct WorkerArgs {
     std::string server_url = get_env_str("FAMILYFORGE_URL", "http://127.0.0.1:18379");
+    bool server_url_explicit = !get_env_str("FAMILYFORGE_URL", "").empty();
     std::string auth_token = get_env_str("FAMILYFORGE_TOKEN", get_env_str("AUTH_TOKEN", ""));
+    bool auth_token_explicit = false;
     std::filesystem::path checkpoint_dir = "./forge_ckpt";
     std::string worker_id;
     std::string role = "auto";
@@ -128,6 +131,12 @@ struct WorkerArgs {
     bool allow_auto_wave = true;
     bool seed_targets_if_empty = true;
     std::string self_bench_out;
+#ifdef FF_WIN32_GUI_SUBSYSTEM
+    bool ui_mode = true;
+#else
+    bool ui_mode = false;
+#endif
+    bool logout_saved_token = false;
 };
 
 struct WorkerPlan {
@@ -322,12 +331,18 @@ public:
         LocalCheckpointManager& ckpt,
         const WorkerPlan& plan,
         const MainBank& bank,
-        const WorkerArgs& args)
+        const WorkerArgs& args,
+        WorkerTelemetry* telemetry = nullptr)
         : client_(client),
           ckpt_(ckpt),
           plan_(plan),
           bank_(bank),
-          args_(args) {}
+          args_(args),
+          telemetry_(telemetry) {}
+
+    void request_stop() {
+        stop_.store(true);
+    }
 
     JsonValue run() {
         client_.start_background_sync(12);
@@ -390,12 +405,15 @@ private:
     };
 
     bool should_stop() const {
-        return stop_.load() || g_signal_stop.load();
+        if (stop_.load() || g_signal_stop.load()) return true;
+        if (telemetry_ && (telemetry_->quit_requested() || telemetry_->logout_requested())) return true;
+        return false;
     }
 
     void sleep_interruptible(double sec) {
         auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(sec);
-        while (!should_stop() && std::chrono::steady_clock::now() < end) {
+        while (!should_stop() && !(telemetry_ && telemetry_->is_paused()) &&
+               std::chrono::steady_clock::now() < end) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
@@ -545,6 +563,26 @@ private:
 
         try {
             while (!should_stop()) {
+                if (telemetry_ && telemetry_->is_paused()) {
+                    if (pending_upload.valid()) {
+                        pending_upload.get();
+                    }
+                    if (has_next && next_future.valid()) {
+                        has_next = false;
+                        try {
+                            auto pref = next_future.get();
+                            if (pref.has_value()) {
+                                std::string lid = pref->resp["lease_id"].as_string();
+                                client_.release_lease(lid);
+                                untrack_lease(lid);
+                                refund_job_slot();
+                            }
+                        } catch (...) {}
+                    }
+                    if (!telemetry_->wait_if_paused(stop_)) break;
+                    continue;
+                }
+
                 std::optional<PrefetchedGpuJob> fetched;
                 try {
                     if (has_next) {
@@ -579,13 +617,17 @@ private:
                 uint64_t seed = static_cast<uint64_t>(std::max<int64_t>(1, job["seed"].as_int(1)));
                 double L_main = get_main_L(n, job);
                 double L_ref = client_.mirror().get_best_L(n, L_main);
+                if (telemetry_) {
+                    double known_L = client_.mirror().get_best_L(n, 0.0);
+                    telemetry_->on_job_started(n, stage, L_main, known_L);
+                }
 
                 bool can_prefetch = false;
                 {
                     std::lock_guard<std::mutex> lk(mu_);
                     can_prefetch = (args_.max_jobs == 0 || claimed_jobs_ < args_.max_jobs);
                 }
-                if (can_prefetch && !should_stop()) {
+                if (can_prefetch && !should_stop() && !(telemetry_ && telemetry_->is_paused())) {
                     next_future = std::async(std::launch::async, [this]() { return prefetch_gpu_lease(); });
                     has_next = true;
                 }
@@ -672,6 +714,7 @@ private:
                 }
 
                 if (hb_dead) {
+                    if (telemetry_) telemetry_->on_job_aborted(n, stage);
                     untrack_lease(lease_id);
                     refund_job_slot();
                     continue;
@@ -710,6 +753,9 @@ private:
                 }
 
                 double best_L = (!L_top.empty() && std::isfinite(L_top[0]) && L_top[0] < 1e100) ? L_top[0] : 1e300;
+                if (telemetry_ && best_L < 1e100) {
+                    telemetry_->on_candidate_progress(n, stage, best_L, L_main);
+                }
                 int feas_cnt = 0;
                 for (double v : L_top) if (std::isfinite(v) && v < L_main * 1.05) ++feas_cnt;
 
@@ -758,9 +804,19 @@ private:
                         } catch (const std::exception& exc) {
                             std::fprintf(stderr, "[gpu:%s] report error on n=%d: %s\n", stage.c_str(), n, exc.what());
                             client_.release_lease(lease_id);
+                            if (telemetry_) telemetry_->on_job_aborted(n, stage);
                         }
                         untrack_lease(lease_id);
                         record_done(true, 0);
+                        if (telemetry_) {
+                            telemetry_->on_job_finished(
+                                n, stage,
+                                st["best_L"].as_double(0.0),
+                                L_main,
+                                static_cast<int>(st["attempts"].as_int(1)),
+                                st["wall_sec"].as_double(0.01),
+                                0);
+                        }
                     });
             }
 
@@ -792,6 +848,7 @@ private:
         auto fast_closer = make_fast_konig_sqp_closer();
 
         while (!should_stop()) {
+            if (telemetry_ && !telemetry_->wait_if_paused(stop_)) break;
             if (!try_claim_job_slot()) break;
 
             JsonValue resp;
@@ -822,6 +879,9 @@ private:
             uint64_t seed = static_cast<uint64_t>(std::max<int64_t>(1, job["seed"].as_int(1)));
             double L_main = get_main_L(n, job);
             auto t0 = std::chrono::steady_clock::now();
+            if (telemetry_) {
+                telemetry_->on_job_started(n, stage, L_main, client_.mirror().get_best_L(n, 0.0));
+            }
 
             try {
                 V3LeaseHeartbeater hb(
@@ -840,7 +900,8 @@ private:
                         n_inputs = static_cast<int>(items.size());
 
                         for (const auto& it : items) {
-                            if (should_stop() || hb.is_canceled() || hb.is_expired()) break;
+                            if (should_stop() || (telemetry_ && telemetry_->is_paused()) ||
+                                hb.is_canceled() || hb.is_expired()) break;
                             std::string in_hash = it["graph_hash"].as_string();
                             auto raw_b = client_.get_blob(it["blob_hash"].as_string());
                             Layout p_cand = decode_f64_layout(raw_b.data(), raw_b.size(), n);
@@ -850,6 +911,7 @@ private:
                                 p_cand, L_ref, 0.020, 20, 8, 105, args_.cpu_close_budget_sec);
 
                             best_L = std::min(best_L, cl.L_best);
+                            if (telemetry_) telemetry_->on_candidate_progress(n, stage, best_L, L_main);
                             std::string gh_out = layout_basin_hash(cl.p_best);
                             std::string bh_out = client_.upload_blob(encode_f64_layout(cl.p_best), n, "f64", true);
 
@@ -902,12 +964,15 @@ private:
                     }
 
                     if (hb.is_expired()) {
+                        if (telemetry_) telemetry_->on_job_aborted(n, stage);
                         untrack_lease(lease_id);
                         refund_job_slot();
                         continue;
                     }
-                    if (hb.is_canceled() && cands_out.arr_val.empty()) {
+                    if ((hb.is_canceled() || should_stop() || (telemetry_ && telemetry_->is_paused())) &&
+                        cands_out.arr_val.empty()) {
                         client_.release_lease(lease_id);
+                        if (telemetry_) telemetry_->on_job_aborted(n, stage);
                         untrack_lease(lease_id);
                         refund_job_slot();
                         continue;
@@ -934,6 +999,15 @@ private:
                     std::fflush(stdout);
                     untrack_lease(lease_id);
                     record_done(false, job_wins);
+                    if (telemetry_) {
+                        telemetry_->on_job_finished(
+                            n, STAGE_CLOSE_CERTIFY,
+                            (best_L < 1e100 ? best_L : 0.0),
+                            L_main,
+                            std::max(1, n_inputs),
+                            wall_sec,
+                            job_wins);
+                    }
 
                 } else if (stage == STAGE_FAMILY_SEARCH) {
                     int pack_sz = static_cast<int>(job["batch_size"].as_int(64));
@@ -947,8 +1021,9 @@ private:
                         bank_.layouts.empty() ? nullptr : &bank_,
                         2, 20, fast_closer);
 
-                    if (hb.is_expired() || hb.is_canceled() || should_stop()) {
+                    if (hb.is_expired() || hb.is_canceled() || should_stop() || (telemetry_ && telemetry_->is_paused())) {
                         if (!hb.is_expired()) client_.release_lease(lease_id);
+                        if (telemetry_) telemetry_->on_job_aborted(n, stage);
                         untrack_lease(lease_id);
                         refund_job_slot();
                         continue;
@@ -1021,8 +1096,18 @@ private:
                     std::fflush(stdout);
                     untrack_lease(lease_id);
                     record_done(false, fs_wins);
+                    if (telemetry_) {
+                        telemetry_->on_job_finished(
+                            n, STAGE_FAMILY_SEARCH,
+                            res_fs.seed_best_L,
+                            L_main,
+                            std::max(1, res_fs.attempts),
+                            wall_sec,
+                            fs_wins);
+                    }
                 } else {
                     client_.release_lease(lease_id);
+                    if (telemetry_) telemetry_->on_job_aborted(n, stage);
                     untrack_lease(lease_id);
                     refund_job_slot();
                 }
@@ -1030,6 +1115,7 @@ private:
                 std::fprintf(stderr, "[cpu-%d] job error on n=%d (%s): %s\n",
                              slot_id, n, stage.c_str(), exc.what());
                 client_.release_lease(lease_id);
+                if (telemetry_) telemetry_->on_job_aborted(n, stage);
                 untrack_lease(lease_id);
                 refund_job_slot();
             }
@@ -1041,6 +1127,7 @@ private:
     WorkerPlan plan_;
     const MainBank& bank_;
     WorkerArgs args_;
+    WorkerTelemetry* telemetry_ = nullptr;
 
     std::atomic<bool> stop_{false};
     std::mutex mu_;
@@ -1168,8 +1255,10 @@ int run_self_benchmark(const WorkerArgs& args) {
 void print_usage(const char* prog) {
     std::printf(
         "Usage: %s [options]\n"
-        "  --server-url <url>         FamilyForge v3 server URL (default: env FAMILYFORGE_URL or http://127.0.0.1:18379)\n"
-        "  --auth-token <token>       Bearer token (default: env FAMILYFORGE_TOKEN / AUTH_TOKEN)\n"
+        "  --ui                       Launch native Windows GUI (token login, live score/targets/stats, Start/Stop)\n"
+        "  --logout                   Clear locally saved (DPAPI) worker token before starting\n"
+        "  --server-url <url>         FamilyForge v3 server URL (default: env FAMILYFORGE_URL; https://forge.kjt.lol in --ui)\n"
+        "  --auth-token <token>       Bearer token (default: env FAMILYFORGE_TOKEN / AUTH_TOKEN or saved DPAPI token in --ui)\n"
         "  --checkpoint-dir <dir>     Local blob cache & elite checkpoint directory (default: ./forge_ckpt)\n"
         "  --worker-id <id>           Explicit worker ID\n"
         "  --role <role>              auto | gpu | cpu | hybrid | comma-separated stages\n"
@@ -1187,12 +1276,7 @@ void print_usage(const char* prog) {
         prog);
 }
 
-}  // namespace
-}  // namespace ff
-
-int main(int argc, char** argv) {
-    using namespace ff;
-
+int entry_main(int argc, char** argv) {
     WorkerArgs args;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1203,10 +1287,16 @@ int main(int argc, char** argv) {
         if (a == "--help" || a == "-h") {
             print_usage(argv[0]);
             return 0;
+        } else if (a == "--ui") {
+            args.ui_mode = true;
+        } else if (a == "--logout") {
+            args.logout_saved_token = true;
         } else if (a == "--server-url") {
             args.server_url = next_val();
+            args.server_url_explicit = true;
         } else if (a == "--auth-token") {
             args.auth_token = next_val();
+            args.auth_token_explicit = true;
         } else if (a == "--checkpoint-dir") {
             args.checkpoint_dir = next_val();
         } else if (a == "--worker-id") {
@@ -1251,10 +1341,11 @@ int main(int argc, char** argv) {
             return run_self_benchmark(args);
         }
 
-        if (args.auth_token.empty()) {
-            std::fprintf(stderr, "Error: --auth-token (or env FAMILYFORGE_TOKEN / AUTH_TOKEN) is required.\n");
-            return 2;
+#ifdef _WIN32
+        if (args.logout_saved_token) {
+            dpapi_clear_token();
         }
+#endif
 
         std::signal(SIGINT, on_posix_signal);
         std::signal(SIGTERM, on_posix_signal);
@@ -1270,8 +1361,117 @@ int main(int argc, char** argv) {
             args.worker_id = get_hostname_str() + "-native-" + dl + "-" + std::to_string(now_s % 100000);
         }
 
-        LocalCheckpointManager ckpt(args.checkpoint_dir);
+        MainBank bank;
+        auto csv_path = resolve_merged_csv_path(args.merged_csv);
+        if (std::filesystem::exists(csv_path)) {
+            bank = load_main_merged_csv(csv_path.string());
+        }
+
         JsonValue primary_caps = !plan.gpu_roles.empty() ? plan.gpu_caps : plan.cpu_caps;
+
+#ifdef _WIN32
+        if (args.ui_mode) {
+            if (!args.server_url_explicit) {
+                args.server_url = "https://forge.kjt.lol";
+            }
+
+            std::string eff_role = (!plan.gpu_roles.empty() && !plan.cpu_roles.empty())
+                ? "hybrid"
+                : (!plan.gpu_roles.empty() ? "gpu" : "cpu");
+
+            Win32UiAppHooks hooks;
+            hooks.server_url = args.server_url;
+            hooks.initial_token = args.logout_saved_token ? "" : args.auth_token;
+            hooks.cpu_threads = plan.cpu_workers;
+            hooks.role_label = eff_role;
+            hooks.has_gpu = plan.has_gpu && !plan.gpu_roles.empty();
+            hooks.gpu_device_id = plan.gpu_profile.device_id;
+            hooks.initial_main_score = (bank.official_score > 0.1) ? bank.official_score : 22.06121074;
+
+            hooks.verify_token = [&](const std::string& tok, JsonValue* st_out) -> std::string {
+                try {
+                    FamilyForgeV3Client probe(
+                        args.server_url, tok, args.checkpoint_dir,
+                        args.worker_id, plan.device_label, primary_caps, 12000);
+                    JsonValue st = probe.get_stats();
+                    if (st_out) *st_out = std::move(st);
+                    return "";
+                } catch (const std::exception& exc) {
+                    std::string msg = exc.what();
+                    if (msg.find("401") != std::string::npos) {
+                        return "Invalid worker token (401 Unauthorized).";
+                    }
+                    return "Connection error: " + msg.substr(0, 72);
+                }
+            };
+
+            struct RunningUiSession {
+                std::shared_ptr<WorkerTelemetry> tel_ptr;
+                LocalCheckpointManager ckpt;
+                FamilyForgeV3Client client;
+                NativeWorkerRunner runner;
+                std::atomic<bool> poll_stop{false};
+                std::thread worker_thread;
+                std::thread stats_thread;
+
+                RunningUiSession(
+                    const WorkerArgs& a,
+                    const std::string& tok,
+                    const WorkerPlan& pl,
+                    const MainBank& bk,
+                    const JsonValue& caps,
+                    std::shared_ptr<WorkerTelemetry> tel)
+                    : tel_ptr(std::move(tel)),
+                      ckpt(a.checkpoint_dir),
+                      client(a.server_url, tok, a.checkpoint_dir, a.worker_id, pl.device_label, caps),
+                      runner(client, ckpt, pl, bk, a, tel_ptr.get()) {}
+            };
+
+            hooks.start_worker_session = [&](const std::string& tok, std::shared_ptr<WorkerTelemetry> tel) -> std::function<void()> {
+                auto sess = std::make_shared<RunningUiSession>(args, tok, plan, bank, primary_caps, tel);
+                if (args.seed_targets_if_empty && !bank.layouts.empty()) {
+                    try { seed_server_targets_if_needed(sess->client, bank); } catch (...) {}
+                }
+                sess->worker_thread = std::thread([sess]() {
+                    try { (void)sess->runner.run(); } catch (...) {}
+                });
+                sess->stats_thread = std::thread([sess]() {
+                    auto& t = *sess->tel_ptr;
+                    while (!sess->poll_stop.load() && !t.quit_requested() && !t.logout_requested()) {
+                        for (int i = 0; i < 40; ++i) {
+                            if (sess->poll_stop.load() || t.quit_requested() || t.logout_requested()) return;
+                            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        }
+                        try {
+                            JsonValue st = sess->client.get_stats();
+                            t.apply_server_stats(st);
+                        } catch (...) {}
+                    }
+                });
+                return [sess]() {
+                    sess->poll_stop.store(true);
+                    sess->runner.request_stop();
+                    sess->client.stop_background_sync();
+                    if (sess->stats_thread.joinable()) sess->stats_thread.join();
+                    if (sess->worker_thread.joinable()) sess->worker_thread.join();
+                };
+            };
+
+            return run_win32_worker_ui(hooks);
+        }
+#else
+        if (args.ui_mode) {
+            std::fprintf(stderr, "Error: --ui native Win32 window is only available on Windows builds.\n");
+            return 2;
+        }
+#endif
+
+        if (args.auth_token.empty()) {
+            std::fprintf(stderr, "Error: --auth-token (or env FAMILYFORGE_TOKEN / AUTH_TOKEN) is required.\n");
+            return 2;
+        }
+
+        LocalCheckpointManager ckpt(args.checkpoint_dir);
         FamilyForgeV3Client client(
             args.server_url,
             args.auth_token,
@@ -1282,12 +1482,6 @@ int main(int argc, char** argv) {
 
         if (!client.health()) {
             throw std::runtime_error("FamilyForge v3 server health check failed: " + args.server_url);
-        }
-
-        MainBank bank;
-        auto csv_path = resolve_merged_csv_path(args.merged_csv);
-        if (std::filesystem::exists(csv_path)) {
-            bank = load_main_merged_csv(csv_path.string());
         }
 
         if (args.seed_targets_if_empty && !bank.layouts.empty()) {
@@ -1325,3 +1519,16 @@ int main(int argc, char** argv) {
         return 1;
     }
 }
+
+}  // namespace
+}  // namespace ff
+
+#if defined(_WIN32) && defined(FF_WIN32_GUI_SUBSYSTEM)
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+    return ff::entry_main(__argc, __argv);
+}
+#else
+int main(int argc, char** argv) {
+    return ff::entry_main(argc, argv);
+}
+#endif

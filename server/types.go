@@ -280,5 +280,6 @@ type State struct {
 	stopFlusher chan struct{}
 	flusherDone chan struct{}
 
-	Now func() time.Time // injectable clock for deterministic tests
+	StartedAt time.Time
+	Now       func() time.Time // injectable clock for deterministic tests
 }

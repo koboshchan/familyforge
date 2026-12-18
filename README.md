@@ -4,8 +4,8 @@ FamilyForge is a distributed heterogeneous CPU + GPU solver for 2D unit-square p
 
 This repository contains:
 
-- **`native/`** — Drop-in pure C++17 + CUDA C++ worker (`familyforge_v3_native`), with zero Python or PyTorch dependencies at runtime.
-- **`server/`** — Pure Go v3 coordinator (`familyforge-server`) providing capability-aware leasing, content-addressed gzip blob storage, UCB auto-wave scheduling, and long-poll `/api/v3/sync` state replication.
+- **`native/`** — Drop-in pure C++17 + CUDA C++ worker (`familyforge_v3_native`, plus native Win32 desktop GUI `familyforge_v3_gui` / `--ui` on Windows), with zero Python or PyTorch dependencies at runtime.
+- **`server/`** — Pure Go v3 coordinator (`familyforge-server`) providing capability-aware leasing, content-addressed gzip blob storage, UCB auto-wave scheduling, long-poll `/api/v3/sync` state replication, and a public aggregate stats page (`/` and `/api/public/stats`).
 - **`python/`** — Reference Python/PyTorch worker (`familyforge-worker`) implementing the same v3 wire protocol.
 
 ---
@@ -109,6 +109,11 @@ export FAMILYFORGE_TOKEN="<your-shared-token>"
 # Dedicated GPU squeeze worker or CPU-only search/close worker
 ./native/build/familyforge_v3_native --role gpu --checkpoint-dir ./forge_ckpt
 ./native/build/familyforge_v3_native --role cpu --cpu-workers 16 --checkpoint-dir ./forge_ckpt
+
+# Native Windows GUI (DPAPI-encrypted token login, live score/stats/recent targets, Start/Stop)
+.\native\build\familyforge_v3_gui.exe
+# or from console build:
+.\native\build\familyforge_v3_native.exe --ui --role hybrid
 ```
 
 Pass `--merged-csv /path/to/baseline.csv` if you have a local baseline table (`id,n,square_id,x,y,angle`) for automatic target anomaly seeding and strict-improvement comparisons.

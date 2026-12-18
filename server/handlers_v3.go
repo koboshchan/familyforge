@@ -1229,6 +1229,30 @@ func (s *State) handleV3Stats(w http.ResponseWriter, r *http.Request) {
 	dedup := s.Dedup
 	eliteGroups := len(s.V2.Elites)
 
+	evaluatedTargets := 0
+	exactTies := 0
+	nonDustWins := 0
+	targetsScoreDelta := 0.0
+	for n, tm := range s.Targets {
+		if tm == nil || n <= 0 {
+			continue
+		}
+		pool := s.V2.Elites[n]
+		if tm.CompletedJobs > 0 || len(pool) > 0 {
+			evaluatedTargets++
+		}
+		if tm.MainL > 0 && len(pool) > 0 {
+			bestL := pool[0].L
+			diff := bestL - tm.MainL
+			if diff <= -1e-6 {
+				nonDustWins++
+				targetsScoreDelta += (bestL*bestL - tm.MainL*tm.MainL) / float64(n)
+			} else if math.Abs(diff) < 1e-6 {
+				exactTies++
+			}
+		}
+	}
+
 	opsCopy := make(map[string]OperatorStats, len(s.V2.OpStats))
 	for k, v := range s.V2.OpStats {
 		if v != nil {
@@ -1247,6 +1271,13 @@ func (s *State) handleV3Stats(w http.ResponseWriter, r *http.Request) {
 			"total_targets":        totalTargets,
 			"total_requeues":       totalRequeues,
 			"auto_wave":            autoWave,
+		},
+		"sweep_summary": map[string]any{
+			"total_targets":       totalTargets,
+			"evaluated_targets":   evaluatedTargets,
+			"exact_ties":          exactTies,
+			"non_dust_wins":       nonDustWins,
+			"targets_score_delta": targetsScoreDelta,
 		},
 		"fleet": map[string]any{
 			"online_workers":   onlineCount,

@@ -7,6 +7,7 @@
 #include "ff_json.hpp"
 #include "ff_sha256.hpp"
 #include "ff_v3_client.hpp"
+#include "ff_win32_ui.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -123,6 +124,28 @@ int main() {
         std::printf("[test_native_core] CUDA Stage-1 (%.0f/s) + Stage-2 FP64 (%.0f/s) verified on %s\n",
                     s1.gpu_layouts_per_sec, s2.gpu_layouts_per_sec, prof.name.c_str());
     }
+
+    // 10. WorkerTelemetry snapshot + Windows DPAPI encrypted token roundtrip
+    WorkerTelemetry tel;
+    tel.configure_hardware(16, "hybrid", true, 0, 22.06121074);
+    tel.on_job_started(266, "close_certify", 16.82302875, 16.82302923);
+    tel.on_job_finished(266, "close_certify", 16.82302923, 16.82302875, 4, 1.0, 0);
+    auto snap = tel.snapshot();
+    FF_CHECK(snap.jobs_done == 1 && !snap.recent.empty() && snap.recent[0].n == 266 && !snap.recent[0].running);
+    tel.set_paused(true);
+    FF_CHECK(tel.is_paused());
+    tel.set_paused(false);
+    FF_CHECK(!tel.is_paused());
+
+#ifdef _WIN32
+    auto tmp_dpapi = std::filesystem::temp_directory_path() / "ff_test_tok.dpapi";
+    dpapi_clear_token(tmp_dpapi);
+    FF_CHECK(dpapi_load_token(tmp_dpapi).empty());
+    FF_CHECK(dpapi_save_token("test-ephemeral-token-value-123", tmp_dpapi));
+    FF_CHECK(dpapi_load_token(tmp_dpapi) == "test-ephemeral-token-value-123");
+    dpapi_clear_token(tmp_dpapi);
+    FF_CHECK(dpapi_load_token(tmp_dpapi).empty());
+#endif
 
     std::cout << "[test_native_core] ALL TESTS PASSED\n";
     return 0;

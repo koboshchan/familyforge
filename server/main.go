@@ -792,9 +792,13 @@ func (s *State) handleV2ExportFinalCSV(w http.ResponseWriter, r *http.Request) {
 
 func (s *State) buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
-	// Live browser dashboard (token prompted client-side, zero public data leakage)
-	mux.HandleFunc("/", s.handleDashboard)
-	mux.HandleFunc("/dashboard", s.handleDashboard)
+	// Public aggregate operational stats page (no results/packings/scores/per-n L exposed)
+	mux.HandleFunc("/", s.handlePublicRoot)
+	mux.HandleFunc("/api/public/stats", s.handlePublicStats)
+
+	// Token-authenticated admin dashboard
+	mux.HandleFunc("/dashboard", s.handleAdminDashboard)
+	mux.HandleFunc("/admin", s.handleAdminDashboard)
 
 	// Legacy v1 endpoints
 	mux.HandleFunc("/exchange", s.handle)

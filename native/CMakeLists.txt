@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 if(MSVC)
     add_compile_definitions(NOMINMAX _CRT_SECURE_NO_WARNINGS)
     add_compile_options(
+        $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
         $<$<COMPILE_LANGUAGE:CXX>:/W3>
         $<$<COMPILE_LANGUAGE:CXX>:/EHsc>
         $<$<COMPILE_LANGUAGE:CXX>:/O2>
@@ -60,6 +61,7 @@ add_library(ff_core STATIC
     src/konig_splice.cpp
     src/families_cpu.cpp
     src/close_cpu.cpp
+    src/win32_ui.cpp
 )
 target_include_directories(ff_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
@@ -71,7 +73,7 @@ else()
 endif()
 
 if(WIN32)
-    target_link_libraries(ff_core PUBLIC winhttp ws2_32)
+    target_link_libraries(ff_core PUBLIC winhttp ws2_32 user32 gdi32 comctl32 crypt32 shell32 ole32)
 else()
     find_package(CURL REQUIRED)
     find_package(Threads REQUIRED)
@@ -80,6 +82,12 @@ endif()
 
 add_executable(familyforge_v3_native src/worker_main.cpp)
 target_link_libraries(familyforge_v3_native PRIVATE ff_core)
+
+if(WIN32)
+    add_executable(familyforge_v3_gui WIN32 src/worker_main.cpp)
+    target_compile_definitions(familyforge_v3_gui PRIVATE FF_WIN32_GUI_SUBSYSTEM=1)
+    target_link_libraries(familyforge_v3_gui PRIVATE ff_core)
+endif()
 
 enable_testing()
 add_executable(ff_native_core_tests tests/test_native_core.cpp)
