@@ -1485,11 +1485,31 @@ CudaGPUProfile detect_cuda_profile_native(int n, int device_id, int batch_overri
     device_id = std::clamp(device_id, 0, count - 1);
     FF_CUDA_CHECK(cudaSetDevice(device_id));
 
-    cudaDeviceProp props{};
-    FF_CUDA_CHECK(cudaGetDeviceProperties(&props, device_id));
-
-    size_t free_b = 0, total_b = props.totalGlobalMem;
-    cudaMemGetInfo(&free_b, &total_b);
+    struct CachedDeviceInfo {
+        bool valid = false;
+        int dev = -1;
+        cudaDeviceProp props{};
+        size_t free_b = 0;
+        size_t total_b = 0;
+        std::chrono::steady_clock::time_point last_mem_query{};
+    };
+    thread_local CachedDeviceInfo cache;
+    auto now_tp = std::chrono::steady_clock::now();
+    if (!cache.valid || cache.dev != device_id) {
+        FF_CUDA_CHECK(cudaGetDeviceProperties(&cache.props, device_id));
+        cache.dev = device_id;
+        cache.total_b = cache.props.totalGlobalMem;
+        cache.free_b = cache.total_b;
+        cudaMemGetInfo(&cache.free_b, &cache.total_b);
+        cache.last_mem_query = now_tp;
+        cache.valid = true;
+    } else if (std::chrono::duration<double>(now_tp - cache.last_mem_query).count() >= 30.0) {
+        cudaMemGetInfo(&cache.free_b, &cache.total_b);
+        cache.last_mem_query = now_tp;
+    }
+    const cudaDeviceProp& props = cache.props;
+    size_t free_b = cache.free_b;
+    size_t total_b = cache.total_b;
 
     double vram_gb = static_cast<double>(total_b) / (1024.0 * 1024.0 * 1024.0);
     double free_gb = static_cast<double>(free_b) / (1024.0 * 1024.0 * 1024.0);
@@ -1627,10 +1647,6 @@ Stage1CudaOutput relax_stage1_only_cuda(
         }
         k_stage1_sat_adam_fused_f32<<<B, BLOCK_THREADS, sh_s1>>>(
             d_p, d_m1, d_v2, d_nbr, d_Ls, d_Lt, B, n, K, t_start, t_end, steps, ramp_steps);
-        // Pace WDDM command queue submissions (~80 steps per slice) to stay well below Windows 2s TDR watchdog.
-        if ((((t_start - 1) / rebuild_every) & 3) == 3 && t_end < steps) {
-            FF_CUDA_CHECK(cudaStreamSynchronize(nullptr));
-        }
     }
 
     if (K > 0) {
@@ -1869,8 +1885,6 @@ Stage2CudaOutput relax_stage2_only_cuda(
                 std::swap(d_lpr, d_new_lpr);
             }
             k_scale_rho_f64<<<(B + 127) / 128, 128>>>(d_rho, B, 3.5);
-            // Flush per-outer FP64 L-BFGS batch (~25ms slice) so Windows WDDM never sees a ~590-kernel unpaced burst.
-            FF_CUDA_CHECK(cudaStreamSynchronize(nullptr));
         }
     }
 

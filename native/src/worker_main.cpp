@@ -40,6 +40,8 @@
 #include <shellapi.h>
 #include <io.h>
 #include <share.h>
+#include <cwchar>
+#include "cuda_helper_win32.hpp"
 #else
 #include <unistd.h>
 #endif
@@ -174,6 +176,19 @@ WorkerPlan resolve_worker_plan_native(const WorkerArgs& args) {
 
     bool want_cpu_device = (args.device_str == "cpu");
     int dev_id = parse_cuda_device_id(args.device_str);
+#ifdef _WIN32
+    if (!want_cpu_device && args.ui_mode) {
+        try {
+            if (cuda_ipc::global_cuda_helper().is_available()) {
+                plan.gpu_profile = cuda_ipc::global_cuda_helper().detect_profile(200, dev_id, args.batch_size);
+                plan.has_gpu = plan.gpu_profile.available;
+            }
+        } catch (const std::exception& exc) {
+            std::fprintf(stderr, "[gui] initial CUDA helper probe error: %s\n", exc.what());
+            std::fflush(stderr);
+        }
+    } else
+#endif
     if (!want_cpu_device && cuda_is_available_native()) {
         plan.gpu_profile = detect_cuda_profile_native(200, dev_id, args.batch_size);
         plan.has_gpu = plan.gpu_profile.available;
@@ -406,6 +421,11 @@ public:
             client_.release_lease(lid);
         }
         client_.stop_background_sync();
+#ifdef _WIN32
+        if (args_.ui_mode) {
+            cuda_ipc::global_cuda_helper().reset();
+        }
+#endif
 
         JsonValue summary = JsonValue::object();
         summary["completed_jobs"] = completed_jobs_;
@@ -667,7 +687,6 @@ private:
                     has_next = true;
                 }
 
-                CudaGPUProfile prof = detect_cuda_profile_native(n, plan_.gpu_profile.device_id, args_.batch_size);
                 auto t0 = std::chrono::steady_clock::now();
 
                 std::vector<Layout> p_top;
@@ -679,6 +698,13 @@ private:
                 bool hb_dead = false;
 
                 try {
+#ifdef _WIN32
+                    CudaGPUProfile prof = args_.ui_mode
+                        ? cuda_ipc::global_cuda_helper().detect_profile(n, plan_.gpu_profile.device_id, args_.batch_size)
+                        : detect_cuda_profile_native(n, plan_.gpu_profile.device_id, args_.batch_size);
+#else
+                    CudaGPUProfile prof = detect_cuda_profile_native(n, plan_.gpu_profile.device_id, args_.batch_size);
+#endif
                     V3LeaseHeartbeater hb(
                         &client_, lease_id, n,
                         std::min(60.0, std::max(20.0, args_.lease_ttl_sec / 4.0)),
@@ -692,7 +718,13 @@ private:
                             continue;
                         }
                         launch = tick();
+#ifdef _WIN32
+                        auto rel = args_.ui_mode
+                            ? cuda_ipc::global_cuda_helper().relax_stage2(fetched->refine_inputs, L_ref, prof)
+                            : relax_stage2_only_cuda(fetched->refine_inputs, L_ref, prof);
+#else
                         auto rel = relax_stage2_only_cuda(fetched->refine_inputs, L_ref, prof);
+#endif
                         done = tick();
                         p_top = std::move(rel.p_top);
                         L_top = std::move(rel.L_top);
@@ -733,7 +765,13 @@ private:
                         }
 
                         launch = tick();
+#ifdef _WIN32
+                        auto rel = args_.ui_mode
+                            ? cuda_ipc::global_cuda_helper().relax_stage1(pack, L_ref, prof, B, 0, seed)
+                            : relax_stage1_only_cuda(pack, L_ref, prof, B, 0, seed);
+#else
                         auto rel = relax_stage1_only_cuda(pack, L_ref, prof, B, 0, seed);
+#endif
                         done = tick();
                         p_top = std::move(rel.p_top);
                         L_top = std::move(rel.L_top);
@@ -760,9 +798,18 @@ private:
                     if (pending_upload.valid()) {
                         try { pending_upload.get(); } catch (...) {}
                     }
-                    bool reset_ok = cuda_reset_device_native(plan_.gpu_profile.device_id);
-                    std::fprintf(stderr, "[gpu] CUDA context recovery after error: %s\n", reset_ok ? "ok" : "failed");
-                    std::fflush(stderr);
+#ifdef _WIN32
+                    if (args_.ui_mode) {
+                        cuda_ipc::global_cuda_helper().reset();
+                        std::fprintf(stderr, "[gpu] Isolated CUDA helper reset; will respawn fresh helper after backoff\n");
+                        std::fflush(stderr);
+                    } else
+#endif
+                    {
+                        bool reset_ok = cuda_reset_device_native(plan_.gpu_profile.device_id);
+                        std::fprintf(stderr, "[gpu] CUDA context recovery after error: %s\n", reset_ok ? "ok" : "failed");
+                        std::fflush(stderr);
+                    }
                     sleep_interruptible(3.0);
                     continue;
                 }
@@ -1408,6 +1455,13 @@ std::string resolve_stable_worker_id(const std::filesystem::path& ckpt_dir, cons
 }
 
 int entry_main(int argc, char** argv) {
+#ifdef _WIN32
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--cuda-helper") == 0) {
+            return cuda_ipc::run_cuda_helper_stdio();
+        }
+    }
+#endif
     WorkerArgs args;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1783,6 +1837,11 @@ LONG WINAPI on_unhandled_seh(EXCEPTION_POINTERS* ep) {
 }  // namespace
 
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+    if (const wchar_t* cmdline = GetCommandLineW()) {
+        if (std::wcsstr(cmdline, L"--cuda-helper") != nullptr) {
+            return ff::cuda_ipc::run_cuda_helper_stdio();
+        }
+    }
     {
         std::error_code ec;
         auto log_dir = ff::default_dpapi_token_path().parent_path();
