@@ -1,6 +1,6 @@
 FROM golang:1.23-alpine AS builder
 WORKDIR /src
-COPY go.mod *.go ./
+COPY go.mod go.sum *.go ./
 RUN go test -v ./... && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/familyforge-server .
 
 FROM alpine:latest

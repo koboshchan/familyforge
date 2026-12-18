@@ -809,7 +809,6 @@ func (s *State) buildMux() *http.ServeMux {
 		}
 		fmt.Fprint(w, "5,10,11,17,18,19,52,55,101")
 	})
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok\n") })
 
 	// Legacy v2 endpoints (100% compatible with running Colab clients)
 	mux.HandleFunc("/api/v2/jobs/seed", s.handleV2Seed)
@@ -821,18 +820,24 @@ func (s *State) buildMux() *http.ServeMux {
 	mux.HandleFunc("/api/v2/export/final.csv", s.handleV2ExportFinalCSV)
 
 	// v3 Heterogeneous Staged Pipeline & Live State Sync endpoints
-	mux.HandleFunc("/api/v3/targets/seed", s.handleV3TargetsSeed)
-	mux.HandleFunc("/api/v3/lease", s.handleV3Lease)
-	mux.HandleFunc("/api/v3/heartbeat", s.handleV3Heartbeat)
-	mux.HandleFunc("/api/v3/release", s.handleV3Release)
-	mux.HandleFunc("/api/v3/candidates", s.handleV3Candidates)
-	mux.HandleFunc("/api/v3/report", s.handleV3Report)
-	mux.HandleFunc("/api/v3/blobs", s.handleV3BlobUpload)
-	mux.HandleFunc("/api/v3/blobs/", s.handleV3BlobDownload)
-	mux.HandleFunc("/api/v3/sync", s.handleV3Sync)
+	// Share only the finite worker operations with the WebSocket transport.
+	workerMux := http.NewServeMux()
+	for _, m := range []*http.ServeMux{mux, workerMux} {
+		m.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok\n") })
+		m.HandleFunc("/api/v3/targets/seed", s.handleV3TargetsSeed)
+		m.HandleFunc("/api/v3/lease", s.handleV3Lease)
+		m.HandleFunc("/api/v3/heartbeat", s.handleV3Heartbeat)
+		m.HandleFunc("/api/v3/release", s.handleV3Release)
+		m.HandleFunc("/api/v3/candidates", s.handleV3Candidates)
+		m.HandleFunc("/api/v3/report", s.handleV3Report)
+		m.HandleFunc("/api/v3/blobs", s.handleV3BlobUpload)
+		m.HandleFunc("/api/v3/blobs/", s.handleV3BlobDownload)
+		m.HandleFunc("/api/v3/sync", s.handleV3Sync)
+		m.HandleFunc("/api/v3/stats", s.handleV3Stats)
+	}
+	mux.HandleFunc("/api/v3/ws", s.workerSocket(workerMux))
 	mux.HandleFunc("/api/v3/events", s.handleV3SSE)
 	mux.HandleFunc("/api/v3/elites", s.handleV3Elites)
-	mux.HandleFunc("/api/v3/stats", s.handleV3Stats)
 	mux.HandleFunc("/api/v3/export/final.csv", s.handleV2ExportFinalCSV)
 	return mux
 }

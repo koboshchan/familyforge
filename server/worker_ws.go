@@ -1,0 +1,152 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+// Each binary message is a one-line JSON header followed by LF and the
+// unchanged body. IDs allow long polls and uploads to finish out of order.
+const wsHeaderLimit = 4096
+
+type workerRequest struct {
+	ID     int64  `json:"id"`
+	Method string `json:"method"`
+	Path   string `json:"path"`
+}
+
+type workerReply struct {
+	ID     int64 `json:"id"`
+	Status int   `json:"status"`
+	Gzip   bool  `json:"gzip,omitempty"`
+}
+
+type workerResponse struct {
+	header http.Header
+	status int
+	bytes.Buffer
+}
+
+func (w *workerResponse) Header() http.Header  { return w.header }
+func (w *workerResponse) WriteHeader(code int) { w.status = code }
+
+func serveWorkerCall(ctx context.Context, mux http.Handler, handshake *http.Request, head workerRequest, body []byte) (out *workerResponse) {
+	out = &workerResponse{header: make(http.Header), status: http.StatusOK}
+	defer func() {
+		// The WebSocket dispatch goroutine is outside net/http's panic guard.
+		if recover() != nil {
+			log.Print("worker WebSocket handler panicked")
+			out.Reset()
+			out.header = make(http.Header)
+			http.Error(out, "worker operation failed", http.StatusInternalServerError)
+		}
+	}()
+	u, err := url.ParseRequestURI(head.Path)
+	if err != nil || u.IsAbs() || u.Host != "" || !strings.HasPrefix(head.Path, "/") || (head.Method != "GET" && head.Method != "POST") {
+		http.Error(out, "invalid worker operation", http.StatusBadRequest)
+		return
+	}
+	r, err := http.NewRequestWithContext(ctx, head.Method, head.Path, bytes.NewReader(body))
+	if err != nil {
+		http.Error(out, "bad request", http.StatusBadRequest)
+		return
+	}
+	r.Header.Set("Authorization", handshake.Header.Get("Authorization"))
+	r.Header.Set("X-Worker-ID", handshake.Header.Get("X-Worker-ID"))
+	r.Header.Set("Accept-Encoding", "gzip")
+	mux.ServeHTTP(out, r)
+	return
+}
+
+func (s *State) workerSocket(mux http.Handler) http.HandlerFunc {
+	upgrader := websocket.Upgrader{HandshakeTimeout: 10 * time.Second}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := s.auth(r); !ok || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		ctx, cancel := context.WithCancel(r.Context())
+		var calls sync.WaitGroup
+		defer func() { cancel(); c.Close(); calls.Wait() }()
+		c.SetReadLimit(MaxV2BodyBytes + wsHeaderLimit + 1)
+		refresh := func(string) error { return c.SetReadDeadline(time.Now().Add(90 * time.Second)) }
+		c.SetPongHandler(refresh)
+		go func() {
+			ticker := time.NewTicker(25 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if c.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second)) != nil {
+						c.Close()
+						return
+					}
+				}
+			}
+		}()
+		var writer sync.Mutex
+		slots := make(chan struct{}, 64)
+		var inFlight atomic.Int64
+		for {
+			_ = refresh("")
+			kind, data, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			line, body, found := bytes.Cut(data, []byte{'\n'})
+			var head workerRequest
+			if kind != websocket.BinaryMessage || !found || len(line) > wsHeaderLimit || json.Unmarshal(line, &head) != nil || head.ID <= 0 {
+				_ = c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseProtocolError, "invalid worker frame"), time.Now().Add(time.Second))
+				return
+			}
+			if inFlight.Add(int64(len(data))) > 2*MaxV2BodyBytes+2*wsHeaderLimit+2 {
+				_ = c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseMessageTooBig, "too many bytes pending"), time.Now().Add(time.Second))
+				return
+			}
+			slots <- struct{}{}
+			calls.Add(1)
+			go func() {
+				defer calls.Done()
+				defer func() { <-slots; inFlight.Add(-int64(len(data))) }()
+				out := serveWorkerCall(ctx, mux, r, head, body)
+				if ctx.Err() != nil {
+					return
+				}
+				meta, _ := json.Marshal(workerReply{head.ID, out.status, out.header.Get("Content-Encoding") == "gzip"})
+				writer.Lock()
+				defer writer.Unlock()
+				_ = c.SetWriteDeadline(time.Now().Add(30 * time.Second))
+				msg, err := c.NextWriter(websocket.BinaryMessage)
+				if err == nil {
+					_, err = fmt.Fprintf(msg, "%s\n", meta)
+				}
+				if err == nil {
+					_, err = msg.Write(out.Bytes())
+				}
+				if err == nil {
+					err = msg.Close()
+				}
+				if err != nil {
+					c.Close()
+				}
+			}()
+		}
+	}
+}
