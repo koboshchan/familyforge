@@ -718,8 +718,7 @@ func (s *State) handleV3BaselineMergedCSV(w http.ResponseWriter, r *http.Request
 		http.Error(w, "GET required", http.StatusMethodNotAllowed)
 		return
 	}
-	if _, ok := s.auth(r); !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
 	csvPath := s.baselineCSVFilePath()
@@ -770,8 +769,7 @@ func (s *State) handleV3BaselineRefresh(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	if _, ok := s.auth(r); !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 48*1024*1024)

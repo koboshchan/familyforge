@@ -88,7 +88,10 @@ public:
     LiveStateMirror& mirror() { return mirror_; }
 
     bool health();
+    JsonValue get_worker_session();
     JsonValue get_stats();
+    bool is_admin_session() const { return is_admin_.load(); }
+    void set_admin_session(bool v) { is_admin_.store(v); }
     JsonValue seed_targets(
         const JsonValue& targets,
         const JsonValue& jobs = JsonValue::array(),
@@ -148,6 +151,7 @@ private:
 
     std::mutex upload_mu_;
     std::unordered_set<std::string> uploaded_hashes_;
+    std::atomic<bool> is_admin_{false};
 
     std::atomic<bool> sync_stop_{false};
     std::mutex sync_lifecycle_mu_;

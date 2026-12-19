@@ -515,6 +515,7 @@ func (s *State) reclaimExpiredLocked(now time.Time) int {
 			j.Status = "pending"
 			j.LeaseID = ""
 			j.WorkerID = ""
+			j.TokenID = ""
 			j.ExpiresAt = time.Time{}
 			j.RequeueCount++
 			cp := *j
@@ -575,6 +576,7 @@ func (s *State) releaseLeaseLocked(leaseID, workerID string, now time.Time) bool
 			j3.Status = "pending"
 			j3.LeaseID = ""
 			j3.WorkerID = ""
+			j3.TokenID = ""
 			j3.ExpiresAt = time.Time{}
 			cp3 := *j3
 			recs = append(recs, walRecord{Op: "v3_job_upsert", V3Job: &cp3})
@@ -1224,6 +1226,7 @@ func (s *State) canCrossEliteGraftLocked(n int) bool {
 // leaseV3JobLocked assigns the highest-value hardware-matched staged job to a v3 worker.
 func (s *State) leaseV3JobLocked(
 	workerID string,
+	tokenID string,
 	caps WorkerCapabilities,
 	famAllow map[string]bool,
 	ttlSec int,
@@ -1241,6 +1244,7 @@ func (s *State) leaseV3JobLocked(
 		j.Status = "leased"
 		j.LeaseID = "ls3_" + randHex(8)
 		j.WorkerID = workerID
+		j.TokenID = tokenID
 		j.LeasedAt = now
 		j.ExpiresAt = now.Add(time.Duration(ttlSec) * time.Second)
 		cp := *j
@@ -1368,6 +1372,7 @@ func (s *State) leaseV3JobLocked(
 					Status:     "leased",
 					LeaseID:    "ls3_" + randHex(8),
 					WorkerID:   workerID,
+					TokenID:    tokenID,
 					LeasedAt:   now,
 					ExpiresAt:  now.Add(time.Duration(ttlSec) * time.Second),
 				}
@@ -1479,6 +1484,7 @@ func (s *State) leaseV3JobLocked(
 				Status:     "leased",
 				LeaseID:    leaseID,
 				WorkerID:   workerID,
+				TokenID:    tokenID,
 				LeasedAt:   now,
 				ExpiresAt:  exp,
 			}
@@ -1512,6 +1518,7 @@ func (s *State) leaseV3JobLocked(
 					Status:    "leased",
 					LeaseID:   "ls3_" + randHex(8),
 					WorkerID:  workerID,
+					TokenID:   tokenID,
 					LeasedAt:  now,
 					ExpiresAt: now.Add(time.Duration(ttlSec) * time.Second),
 				}
@@ -1584,6 +1591,7 @@ func (s *State) leaseV3JobLocked(
 						Status:    "leased",
 						LeaseID:   "ls3_" + randHex(8),
 						WorkerID:  workerID,
+						TokenID:   tokenID,
 						LeasedAt:  now,
 						ExpiresAt: now.Add(time.Duration(ttlSec) * time.Second),
 					}

@@ -620,7 +620,7 @@ private:
     }
 
     std::vector<Layout> gather_parents(int n, const JsonValue& lease_resp, FamilyForgeV3Client& cl, const MainBank& bank) {
-        std::vector<Layout> parents = cl.fetch_parent_arrays(n, lease_resp, 10);
+        std::vector<Layout> parents = cl.fetch_parent_arrays(n, lease_resp, 14);
         auto loc = ckpt_.load_elites(n, 2, 6);
         for (auto& p : loc) parents.push_back(std::move(p));
 
@@ -653,6 +653,7 @@ private:
     }
 
     void maybe_hot_reload_baseline() {
+        if (!client_.is_admin_session()) return;
         std::string srv_sha = client_.mirror().baseline_sha();
         if (srv_sha.empty()) srv_sha = gpu_client_.mirror().baseline_sha();
         if (!srv_sha.empty() && srv_sha != shared_bank_.sha()) {
@@ -1907,13 +1908,19 @@ int entry_main(int argc, char** argv) {
                     FamilyForgeV3Client probe(
                         args.server_url, tok, args.checkpoint_dir,
                         args.worker_id, plan.device_label, primary_caps, 12000);
-                    JsonValue st = probe.get_stats();
+                    JsonValue st = probe.get_worker_session();
+                    if (probe.is_admin_session()) {
+                        try { st = probe.get_stats(); } catch (...) {}
+                    }
                     if (st_out) *st_out = std::move(st);
                     return "";
                 } catch (const std::exception& exc) {
                     std::string msg = exc.what();
                     if (msg.find("401") != std::string::npos) {
-                        return "Invalid worker token (401 Unauthorized).";
+                        return "Invalid or revoked worker token (401 Unauthorized).";
+                    }
+                    if (msg.find("403") != std::string::npos) {
+                        return "Access denied for this token (403 Forbidden).";
                     }
                     return "Connection error: " + msg.substr(0, 72);
                 }
@@ -1949,9 +1956,18 @@ int entry_main(int argc, char** argv) {
 
             hooks.start_worker_session = [&](const std::string& tok, std::shared_ptr<WorkerTelemetry> tel) -> std::function<void()> {
                 auto sess = std::make_shared<RunningUiSession>(args, tok, plan, shared_bank_ptr, primary_caps, tel);
-                sync_baseline_from_server_if_needed(sess->client, *sess->sb_ptr, args.checkpoint_dir);
-                if (args.seed_targets_if_empty && !sess->sb_ptr->empty()) {
-                    try { seed_server_targets_if_needed(sess->client, *sess->sb_ptr->get()); } catch (...) {}
+                try {
+                    JsonValue s0 = sess->client.get_worker_session();
+                    if (sess->gpu_client_owner) {
+                        sess->gpu_client_owner->set_admin_session(sess->client.is_admin_session());
+                    }
+                    tel->apply_server_stats(s0);
+                } catch (...) {}
+                if (sess->client.is_admin_session()) {
+                    sync_baseline_from_server_if_needed(sess->client, *sess->sb_ptr, args.checkpoint_dir);
+                    if (args.seed_targets_if_empty && !sess->sb_ptr->empty()) {
+                        try { seed_server_targets_if_needed(sess->client, *sess->sb_ptr->get()); } catch (...) {}
+                    }
                 }
                 sess->worker_thread = std::thread([sess]() {
                     try { (void)sess->runner.run(); } catch (...) {}
@@ -1964,9 +1980,14 @@ int entry_main(int argc, char** argv) {
                             std::this_thread::sleep_for(std::chrono::milliseconds(100));
                         }
                         try {
-                            JsonValue st = sess->client.get_stats();
-                            t.apply_server_stats(st);
-                            sync_baseline_from_server_if_needed(sess->client, *sess->sb_ptr, ckpt_dir, &st);
+                            if (sess->client.is_admin_session()) {
+                                JsonValue st = sess->client.get_stats();
+                                t.apply_server_stats(st);
+                                sync_baseline_from_server_if_needed(sess->client, *sess->sb_ptr, ckpt_dir, &st);
+                            } else {
+                                JsonValue st = sess->client.get_worker_session();
+                                t.apply_server_stats(st);
+                            }
                         } catch (...) {}
                     }
                 });
@@ -2007,9 +2028,12 @@ int entry_main(int argc, char** argv) {
             throw std::runtime_error("FamilyForge v3 server health check failed: " + args.server_url);
         }
 
-        sync_baseline_from_server_if_needed(client, shared_bank, args.checkpoint_dir);
-        if (args.seed_targets_if_empty && !shared_bank.empty()) {
-            seed_server_targets_if_needed(client, *shared_bank.get());
+        JsonValue sess_info = client.get_worker_session();
+        if (client.is_admin_session()) {
+            sync_baseline_from_server_if_needed(client, shared_bank, args.checkpoint_dir);
+            if (args.seed_targets_if_empty && !shared_bank.empty()) {
+                seed_server_targets_if_needed(client, *shared_bank.get());
+            }
         }
 
         std::unique_ptr<FamilyForgeV3Client> gpu_client_owner;
@@ -2017,6 +2041,7 @@ int entry_main(int argc, char** argv) {
             gpu_client_owner = std::make_unique<FamilyForgeV3Client>(
                 args.server_url, args.auth_token, args.checkpoint_dir,
                 args.worker_id, plan.device_label, primary_caps);
+            gpu_client_owner->set_admin_session(client.is_admin_session());
         }
 
         auto join_roles = [](const std::vector<std::string>& r) {
@@ -2028,10 +2053,13 @@ int entry_main(int argc, char** argv) {
             return s + "]";
         };
 
-        std::printf("[v3-native] Connected to %s as %s\n"
+        std::string sess_role = sess_info["role"].as_string();
+        if (sess_role.empty()) sess_role = client.is_admin_session() ? "admin" : "worker";
+        std::printf("[v3-native] Connected to %s as %s (role=%s)\n"
                     "            GPU roles=%s (%s) | CPU roles=%s (%d threads / %d cores) | main_bank=%zu (score=%.9f)\n",
                     args.server_url.c_str(),
                     args.worker_id.c_str(),
+                    sess_role.c_str(),
                     join_roles(plan.gpu_roles).c_str(),
                     plan.device_label.c_str(),
                     join_roles(plan.cpu_roles).c_str(),

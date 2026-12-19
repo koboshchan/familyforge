@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <deque>
+#include <filesystem>
 #include <future>
 #include <map>
 #include <mutex>
@@ -91,6 +93,31 @@ struct WorkerSocket::Impl {
         check(curl_easy_setopt(c, CURLOPT_USERAGENT,
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 familyforge-client/3.0"));
+#ifndef _WIN32
+        {
+            static const std::string ca_bundle = []() -> std::string {
+                for (const char* env_k : {"CURL_CA_BUNDLE", "SSL_CERT_FILE"}) {
+                    if (const char* v = std::getenv(env_k); v && *v) {
+                        std::error_code ec;
+                        if (std::filesystem::exists(v, ec)) return std::string(v);
+                    }
+                }
+                for (const char* cand : {
+                         "/etc/ssl/certs/ca-certificates.crt",
+                         "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+                         "/etc/pki/tls/certs/ca-bundle.crt",
+                         "/etc/ssl/cert.pem",
+                         "/usr/local/share/certs/ca-root-nss.crt"}) {
+                    std::error_code ec;
+                    if (std::filesystem::exists(cand, ec)) return std::string(cand);
+                }
+                return {};
+            }();
+            if (!ca_bundle.empty()) {
+                check(curl_easy_setopt(c, CURLOPT_CAINFO, ca_bundle.c_str()));
+            }
+        }
+#endif
         check(curl_easy_setopt(c, CURLOPT_CONNECT_ONLY, 2L));
         check(curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L));
         check(curl_easy_setopt(c, CURLOPT_TCP_NODELAY, 1L));

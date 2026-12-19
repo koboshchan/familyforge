@@ -182,6 +182,7 @@ type V3Job struct {
 	SeedCount         int             `json:"seed_count,omitempty"`
 	InputItems        []CandidateItem `json:"input_items,omitempty"`
 	ParentV2ID        string          `json:"parent_v2_id,omitempty"`
+	TokenID           string          `json:"token_id,omitempty"`
 	CreatedAt         time.Time       `json:"created_at"`
 	Status            string          `json:"status"` // pending, leased, completed
 	LeaseID           string          `json:"lease_id,omitempty"`
@@ -253,6 +254,7 @@ type V3MetaSnapshot struct {
 	BaselineUpdatedAt string                          `json:"baseline_updated_at,omitempty"`
 	BaselineMainL     map[int]float64                 `json:"baseline_main_L,omitempty"`
 	BaselineBlobs     map[int]string                  `json:"baseline_blobs,omitempty"`
+	WorkerTokens      map[string]*WorkerTokenRecord   `json:"worker_tokens,omitempty"`
 }
 
 type SyncEvent struct {
@@ -293,6 +295,12 @@ type State struct {
 	BaselineMainL     map[int]float64
 	BaselineBlobs     map[int]string
 	baselineMtime     time.Time
+
+	WorkerTokens    map[string]*WorkerTokenRecord
+	tokenBlobGrants map[string]map[string]time.Time
+	wsMu            sync.Mutex
+	wsNextID        uint64
+	wsConns         map[string]map[uint64]func()
 
 	Blobs  *BlobStore
 	Events *EventBus

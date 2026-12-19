@@ -17,25 +17,26 @@ import (
 )
 
 type walRecord struct {
-	Seq     int64            `json:"seq"`
-	Op      string           `json:"op"`
-	N       int              `json:"n,omitempty"`
-	ID      string           `json:"id,omitempty"`
-	V2Job   *Job             `json:"v2_job,omitempty"`
-	V3Job   *V3Job           `json:"v3_job,omitempty"`
-	Refine  []CandidateItem  `json:"refine,omitempty"`
-	Elites  []EliteCandidate `json:"elites,omitempty"`
-	BestL   float64          `json:"best_L,omitempty"`
-	Win     *EliteCandidate  `json:"win,omitempty"`
-	Basin   *BasinRecord     `json:"basin,omitempty"`
-	OpStat  *OperatorStats   `json:"op_stat,omitempty"`
-	Worker  *WorkerInfo      `json:"worker,omitempty"`
-	Target  *TargetMeta      `json:"target,omitempty"`
-	Bandit  *BanditArm       `json:"bandit,omitempty"`
-	Requeue *int             `json:"requeue,omitempty"`
-	Dedup   *DedupStats      `json:"dedup,omitempty"`
-	AutoW   *bool            `json:"auto_wave,omitempty"`
-	SeedCur *int64           `json:"seed_cur,omitempty"`
+	Seq         int64              `json:"seq"`
+	Op          string             `json:"op"`
+	N           int                `json:"n,omitempty"`
+	ID          string             `json:"id,omitempty"`
+	V2Job       *Job               `json:"v2_job,omitempty"`
+	V3Job       *V3Job             `json:"v3_job,omitempty"`
+	Refine      []CandidateItem    `json:"refine,omitempty"`
+	Elites      []EliteCandidate   `json:"elites,omitempty"`
+	BestL       float64            `json:"best_L,omitempty"`
+	Win         *EliteCandidate    `json:"win,omitempty"`
+	Basin       *BasinRecord       `json:"basin,omitempty"`
+	OpStat      *OperatorStats     `json:"op_stat,omitempty"`
+	Worker      *WorkerInfo        `json:"worker,omitempty"`
+	Target      *TargetMeta        `json:"target,omitempty"`
+	Bandit      *BanditArm         `json:"bandit,omitempty"`
+	Requeue     *int               `json:"requeue,omitempty"`
+	Dedup       *DedupStats        `json:"dedup,omitempty"`
+	AutoW       *bool              `json:"auto_wave,omitempty"`
+	SeedCur     *int64             `json:"seed_cur,omitempty"`
+	WorkerToken *WorkerTokenRecord `json:"worker_token,omitempty"`
 }
 
 func randHex(nBytes int) string {
@@ -112,6 +113,7 @@ func NewStateWithDir(tokens map[string]string, sharedToken, v1Path, v2Path, data
 		NextAutoSeed:  2026121700,
 		BaselineMainL: map[int]float64{},
 		BaselineBlobs: map[int]string{},
+		WorkerTokens:  map[string]*WorkerTokenRecord{},
 		Blobs:         NewBlobStore(dataDir),
 		Events:        NewEventBus(EventRingSize),
 		StartedAt:     time.Now().UTC(),
@@ -188,6 +190,9 @@ func (s *State) ensureMapsLocked() {
 	}
 	if s.BaselineBlobs == nil {
 		s.BaselineBlobs = map[int]string{}
+	}
+	if s.WorkerTokens == nil {
+		s.WorkerTokens = map[string]*WorkerTokenRecord{}
 	}
 	if s.NextAutoSeed <= 0 {
 		s.NextAutoSeed = 2026121700
@@ -325,6 +330,9 @@ func (s *State) loadOrMigrateState(autoWaveDefault bool) {
 				}
 				if len(snap.BaselineBlobs) > 0 {
 					s.BaselineBlobs = snap.BaselineBlobs
+				}
+				if len(snap.WorkerTokens) > 0 {
+					s.WorkerTokens = snap.WorkerTokens
 				}
 				s.ensureMapsLocked()
 				loadedV3 = true
@@ -750,6 +758,11 @@ func (s *State) applyWalRecordLocked(rec *walRecord) {
 		if rec.SeedCur != nil && *rec.SeedCur > 0 {
 			s.NextAutoSeed = *rec.SeedCur
 		}
+	case "worker_token_set":
+		if rec.WorkerToken != nil && rec.WorkerToken.ID != "" {
+			cp := *rec.WorkerToken
+			s.WorkerTokens[cp.ID] = &cp
+		}
 	}
 }
 
@@ -854,6 +867,13 @@ func (s *State) cloneSnapshotLocked() V3MetaSnapshot {
 	for n, h := range s.BaselineBlobs {
 		baseBlobs[n] = h
 	}
+	workerToks := make(map[string]*WorkerTokenRecord, len(s.WorkerTokens))
+	for k, wt := range s.WorkerTokens {
+		if wt != nil {
+			cp := *wt
+			workerToks[k] = &cp
+		}
+	}
 
 	return V3MetaSnapshot{
 		WalSeq: s.WalSeq,
@@ -881,6 +901,7 @@ func (s *State) cloneSnapshotLocked() V3MetaSnapshot {
 		BaselineUpdatedAt: s.BaselineUpdatedAt,
 		BaselineMainL:     baseMainL,
 		BaselineBlobs:     baseBlobs,
+		WorkerTokens:      workerToks,
 	}
 }
 

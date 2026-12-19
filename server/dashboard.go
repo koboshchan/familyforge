@@ -651,6 +651,30 @@ const dashboardHTML = `<!DOCTYPE html>
     </div>
   </div>
 
+  <div class="card" style="overflow-x:auto;margin-bottom:16px">
+    <h2>Personal Worker Tokens (Friends — Mint &amp; Revoke)</h2>
+    <div class="bar" style="margin-bottom:10px">
+      <input id="mintName" type="text" placeholder="Contributor name (e.g. alice-desktop)" style="width:260px">
+      <button onclick="mintWorkerToken()">Mint Worker Token</button>
+      <span id="mintOut" style="color:var(--green)"></span>
+    </div>
+    <table id="tblTokens">
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Prefix</th>
+          <th>Status</th>
+          <th>Last Worker</th>
+          <th>Last Seen</th>
+          <th>Leased / Done</th>
+          <th>Layouts</th>
+          <th>Action</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+
 <script>
 let seq = 0, syncing = false;
 const tokInput = document.getElementById('tok');
@@ -716,6 +740,7 @@ async function refreshStats() {
     ).join('');
 
     if (!syncing) pollSync(d.server_seq);
+    refreshTokens();
   } catch (e) {
     const pill = document.getElementById('statusPill');
     pill.textContent = e.message;
@@ -754,6 +779,57 @@ async function downloadCSV() {
   a.href = URL.createObjectURL(blob);
   a.download = 'final.csv';
   a.click();
+}
+function escHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+async function refreshTokens() {
+  const tok = (localStorage.getItem('ff_token') || '').trim();
+  if (!tok) return;
+  try {
+    const r = await fetch('/api/v3/admin/tokens', { headers: headers() });
+    if (!r.ok) return;
+    const d = await r.json();
+    const tb = document.querySelector('#tblTokens tbody');
+    const list = d.tokens || [];
+    tb.innerHTML = list.length ? list.map(t =>
+      '<tr><td><b>' + escHtml(t.name) + '</b></td>' +
+      '<td><code>' + escHtml(t.token_prefix) + '...</code></td>' +
+      '<td><span class="pill ' + (t.active ? 'on' : 'off') + '">' + (t.active ? 'active' : 'revoked') + '</span></td>' +
+      '<td>' + escHtml(t.last_worker_id || '-') + '</td>' +
+      '<td>' + escHtml(t.last_seen || '-') + '</td>' +
+      '<td>' + Number(t.jobs_leased||0) + ' / ' + Number(t.jobs_completed||0) + '</td>' +
+      '<td>' + Number(t.total_layouts||0).toLocaleString() + '</td>' +
+      '<td>' + (t.active ? '<button onclick="revokeWorkerToken(\'' + escHtml(t.id) + '\',\'' + escHtml(t.name) + '\')" style="border-color:var(--red);color:var(--red);padding:3px 8px">Revoke</button>' : '-') + '</td></tr>'
+    ).join('') : '<tr><td colspan="8" style="color:var(--muted)">No personal worker tokens minted yet</td></tr>';
+  } catch (_) {}
+}
+async function mintWorkerToken() {
+  const inp = document.getElementById('mintName');
+  const name = (inp.value || '').trim();
+  if (!name) { alert('Enter a contributor name first'); return; }
+  const r = await fetch('/api/v3/admin/tokens', {
+    method: 'POST',
+    headers: Object.assign({ 'Content-Type': 'application/json' }, headers()),
+    body: JSON.stringify({ name })
+  });
+  if (!r.ok) { alert('Mint failed: ' + await r.text()); return; }
+  const d = await r.json();
+  inp.value = '';
+  const out = document.getElementById('mintOut');
+  out.innerHTML = 'Minted for <b>' + escHtml(d.token_record.name) + '</b> (copy now — shown once): <input readonly value="' + escHtml(d.token) + '" style="width:360px;color:var(--green)" onclick="this.select()">';
+  refreshTokens();
+}
+async function revokeWorkerToken(id, name) {
+  if (!confirm('Revoke worker token for ' + name + '? Active WebSocket connections and leases for this token will terminate immediately.')) return;
+  const r = await fetch('/api/v3/admin/tokens/revoke', {
+    method: 'POST',
+    headers: Object.assign({ 'Content-Type': 'application/json' }, headers()),
+    body: JSON.stringify({ id })
+  });
+  if (!r.ok) { alert('Revoke failed: ' + await r.text()); return; }
+  refreshTokens();
+  refreshStats();
 }
 setInterval(refreshStats, 15000);
 if (tokInput.value) refreshStats();

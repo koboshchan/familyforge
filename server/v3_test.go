@@ -15,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 func makeRawBlobF64(n int, seed float64) []byte {
@@ -980,5 +982,339 @@ func TestAutoBaselineRefreshThroughputWindowInterleaveAndWalCompaction(t *testin
 	}
 	if st, err := os.Stat(s.walPath()); err == nil && st.Size() > 0 {
 		t.Fatalf("expected rotated wal.ndjson to be removed/empty after FlushSnapshot, got size=%d", st.Size())
+	}
+}
+
+func TestLLMsTxtAndRevocableWorkerOnlyTokensWithWSRevocation(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	s := NewStateWithDir(map[string]string{}, "adminSecretToken999", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, false)
+	s.Now = func() time.Time { return now }
+	defer s.Close()
+	mux := s.buildMux()
+
+	doCall := func(method, path, tok, wid string, body any) *httptest.ResponseRecorder {
+		var rdr io.Reader
+		if body != nil {
+			if raw, ok := body.([]byte); ok {
+				rdr = bytes.NewReader(raw)
+			} else {
+				b, _ := json.Marshal(body)
+				rdr = bytes.NewReader(b)
+			}
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		if wid != "" {
+			req.Header.Set("X-Worker-ID", wid)
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. Verify public GET /llms.txt is served without auth, has onboarding steps, and leaks zero secrets
+	wLLMs := doCall("GET", "/llms.txt", "", "", nil)
+	if wLLMs.Code != http.StatusOK || !strings.HasPrefix(wLLMs.Header().Get("Content-Type"), "text/plain") {
+		t.Fatalf("expected 200 text/plain on /llms.txt, got %d (%s)", wLLMs.Code, wLLMs.Header().Get("Content-Type"))
+	}
+	llmsBody := wLLMs.Body.String()
+	for _, mustHave := range []string{
+		"https://github.com/koboshchan/familyforge/releases/latest",
+		"familyforge-worker-windows-x64-cuda.zip",
+		"familyforge-worker-macos-arm64-metal.tar.gz",
+		"familyforge-worker-linux-x86_64-cuda.tar.gz",
+		"SHA256SUMS.txt",
+		"FAMILYFORGE_TOKEN",
+		"https://forge.kjt.lol",
+	} {
+		if !strings.Contains(llmsBody, mustHave) {
+			t.Fatalf("/llms.txt missing expected string %q", mustHave)
+		}
+	}
+	if strings.Contains(llmsBody, "adminSecretToken999") {
+		t.Fatalf("/llms.txt leaked admin token!")
+	}
+
+	// 2. Seed baseline + two blobs (one for leased n=101, one unleased secret blob for n=500)
+	csvBase := makeSyntheticMergedCSV1000(map[int]float64{101: 10.625, 102: 10.700, 500: 22.800})
+	if w := doCall("POST", "/api/v3/baseline/refresh?sha=abcdef1234567890", "adminSecretToken999", "admin", csvBase); w.Code != 200 {
+		t.Fatalf("baseline refresh failed: %d %s", w.Code, w.Body.String())
+	}
+	wUnleasedBlob := doCall("POST", "/api/v3/blobs?n=500&dtype=f64", "adminSecretToken999", "admin", makeRawBlobF64(500, 9.9))
+	var unleasedOut struct {
+		BlobHash string `json:"blob_hash"`
+	}
+	_ = json.Unmarshal(wUnleasedBlob.Body.Bytes(), &unleasedOut)
+	if unleasedOut.BlobHash == "" {
+		t.Fatalf("expected unleased blob hash")
+	}
+
+	// Seed two pending jobs on n=101 (one for Alice, one for admin to test cross-token isolation)
+	wSeed := doCall("POST", "/api/v3/targets/seed", "adminSecretToken999", "admin", V3SeedRequest{
+		Targets: []V3TargetSeedItem{{N: 101, MainL: 10.625, Tier: "k2_plus_1_bump", Priority: 120}},
+		Jobs: []V3JobSeedSpec{
+			{Stage: StageSqueezeBroad, N: 101, Family: "motif_step_surgical", Seed: 11, BatchSize: 64, Priority: 130, MainL: 10.625},
+			{Stage: StageSqueezeBroad, N: 101, Family: "motif_step_surgical", Seed: 22, BatchSize: 64, Priority: 125, MainL: 10.625},
+		},
+	})
+	if wSeed.Code != 200 {
+		t.Fatalf("seed failed: %d %s", wSeed.Code, wSeed.Body.String())
+	}
+
+	// 3. Mint named per-person worker token for "Alice Friend"
+	wMint := doCall("POST", "/api/v3/admin/tokens", "adminSecretToken999", "admin", MintTokenRequest{Name: "Alice Friend"})
+	if wMint.Code != http.StatusCreated {
+		t.Fatalf("mint token failed: %d %s", wMint.Code, wMint.Body.String())
+	}
+	var mintResp struct {
+		Token       string                `json:"token"`
+		TokenRecord WorkerTokenPublicView `json:"token_record"`
+	}
+	_ = json.Unmarshal(wMint.Body.Bytes(), &mintResp)
+	if !strings.HasPrefix(mintResp.Token, "ffw_") || !mintResp.TokenRecord.Active || mintResp.TokenRecord.Role != RoleWorker {
+		t.Fatalf("unexpected minted token response: %+v", mintResp)
+	}
+	aliceTok := mintResp.Token
+	aliceID := mintResp.TokenRecord.ID
+
+	// Listing tokens must show public view ONLY (never raw token or token_hash!)
+	wList := doCall("GET", "/api/v3/admin/tokens", "adminSecretToken999", "admin", nil)
+	if wList.Code != 200 || strings.Contains(wList.Body.String(), aliceTok) || strings.Contains(wList.Body.String(), "token_hash") {
+		t.Fatalf("token list leaked raw token or hash: %s", wList.Body.String())
+	}
+
+	// Public stats must NOT leak contributor token names, prefixes, or IDs
+	wPub := doCall("GET", "/api/public/stats", "", "", nil)
+	if strings.Contains(wPub.Body.String(), "Alice Friend") || strings.Contains(wPub.Body.String(), aliceID) || strings.Contains(wPub.Body.String(), mintResp.TokenRecord.TokenPrefix) {
+		t.Fatalf("public stats leaked worker token metadata: %s", wPub.Body.String())
+	}
+
+	// 4. Worker token succeeds on /api/v3/worker/session (while admin gets role="admin")
+	wSessW := doCall("GET", "/api/v3/worker/session", aliceTok, "alice-pc", nil)
+	if wSessW.Code != 200 {
+		t.Fatalf("worker session failed: %d %s", wSessW.Code, wSessW.Body.String())
+	}
+	var sessMap map[string]any
+	_ = json.Unmarshal(wSessW.Body.Bytes(), &sessMap)
+	if sessMap["role"] != RoleWorker || sessMap["principal_name"] != "Alice Friend" {
+		t.Fatalf("unexpected worker session payload: %+v", sessMap)
+	}
+	wSessA := doCall("GET", "/api/v3/worker/session", "adminSecretToken999", "admin", nil)
+	var sessAdmin map[string]any
+	_ = json.Unmarshal(wSessA.Body.Bytes(), &sessAdmin)
+	if wSessA.Code != 200 || sessAdmin["role"] != RoleAdmin {
+		t.Fatalf("expected admin role on worker/session, got %d %+v", wSessA.Code, sessAdmin)
+	}
+
+	// 5. Worker token gets 403 Forbidden on ALL admin, detail, bulk CSV, elite, SSE, and unleased blob endpoints!
+	for _, ep := range []struct{ method, path string }{
+		{"GET", "/api/v3/stats"},
+		{"GET", "/api/v2/stats"},
+		{"GET", "/api/v3/admin/tokens"},
+		{"POST", "/api/v3/admin/tokens"},
+		{"POST", "/api/v3/admin/tokens/revoke"},
+		{"GET", "/api/v3/baseline/merged.csv"},
+		{"POST", "/api/v3/baseline/refresh"},
+		{"GET", "/api/v3/elites?n=101"},
+		{"GET", "/api/v2/elites?n=101"},
+		{"GET", "/api/v3/export/final.csv"},
+		{"GET", "/api/v2/export/final.csv"},
+		{"POST", "/api/v3/targets/seed"},
+		{"POST", "/api/v2/jobs/seed"},
+		{"GET", "/api/v3/events"},
+		{"GET", "/api/v3/blobs/" + unleasedOut.BlobHash},
+		{"HEAD", "/api/v3/blobs/" + unleasedOut.BlobHash},
+	} {
+		rec := doCall(ep.method, ep.path, aliceTok, "alice-pc", nil)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 Forbidden for worker-only token on %s %s, got %d: %s", ep.method, ep.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 6. Worker token leases job 1, downloads granted donor blobs, uploads survivor blob, downloads own blob, and reports!
+	wLeaseAlice := doCall("POST", "/api/v3/lease", aliceTok, "alice-pc", V3LeaseRequest{
+		WorkerID:   "alice-pc",
+		DeviceType: "RTX_4070",
+		Capabilities: &WorkerCapabilities{
+			Roles:        []string{StageSqueezeBroad},
+			Backend:      "cuda",
+			VRAMGB:       12,
+			SupportsFP64: true,
+		},
+	})
+	if wLeaseAlice.Code != 200 {
+		t.Fatalf("alice lease failed: %d %s", wLeaseAlice.Code, wLeaseAlice.Body.String())
+	}
+	var aliceLease struct {
+		Job            *V3Job           `json:"job"`
+		LeaseID        string           `json:"lease_id"`
+		BaselineSHA    string           `json:"baseline_sha"`
+		Elites         []EliteCandidate `json:"elites"`
+		NeighborElites []EliteCandidate `json:"neighbor_elites"`
+	}
+	_ = json.Unmarshal(wLeaseAlice.Body.Bytes(), &aliceLease)
+	if aliceLease.Job == nil || aliceLease.LeaseID == "" || len(aliceLease.Elites) == 0 || len(aliceLease.NeighborElites) == 0 {
+		t.Fatalf("expected job + granted donor elites for Alice, got %+v", aliceLease)
+	}
+	if aliceLease.BaselineSHA != "abcdef12" {
+		t.Fatalf("expected truncated 8-char baseline_sha for worker token, got %q", aliceLease.BaselineSHA)
+	}
+
+	// Granted donor blob download MUST succeed (200), while unleased n=500 blob MUST STILL be 403!
+	grantedDonorHash := aliceLease.Elites[0].BlobHash
+	if wDL := doCall("GET", "/api/v3/blobs/"+grantedDonorHash, aliceTok, "alice-pc", nil); wDL.Code != 200 {
+		t.Fatalf("expected 200 downloading lease-granted donor blob, got %d", wDL.Code)
+	}
+	if wDLBad := doCall("GET", "/api/v3/blobs/"+unleasedOut.BlobHash, aliceTok, "alice-pc", nil); wDLBad.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 downloading unleased n=500 blob, got %d", wDLBad.Code)
+	}
+
+	// Admin leases job 2 -> verify Alice CANNOT heartbeat, release, stream candidates, or report on Admin's lease!
+	wLeaseAdmin := doCall("POST", "/api/v3/lease", "adminSecretToken999", "admin-gpu", V3LeaseRequest{
+		WorkerID:     "admin-gpu",
+		Capabilities: &WorkerCapabilities{Roles: []string{StageSqueezeBroad}, Backend: "cuda", SupportsFP64: true},
+	})
+	var adminLease struct {
+		LeaseID string `json:"lease_id"`
+	}
+	_ = json.Unmarshal(wLeaseAdmin.Body.Bytes(), &adminLease)
+	if w := doCall("POST", "/api/v3/heartbeat", aliceTok, "admin-gpu", HeartbeatRequest{LeaseID: adminLease.LeaseID, WorkerID: "admin-gpu"}); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when worker token heartbeats another principal's lease, got %d", w.Code)
+	}
+	if w := doCall("POST", "/api/v3/release", aliceTok, "admin-gpu", V3ReleaseRequest{LeaseID: adminLease.LeaseID, WorkerID: "admin-gpu"}); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when worker token releases another principal's lease, got %d", w.Code)
+	}
+	if w := doCall("POST", "/api/v3/report", aliceTok, "admin-gpu", V3ReportRequest{LeaseID: adminLease.LeaseID, WorkerID: "admin-gpu", N: 101, Complete: true}); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when worker token reports another principal's lease, got %d", w.Code)
+	}
+
+	// Alice uploads survivor blob & reports her own lease
+	wAliceBlob := doCall("POST", "/api/v3/blobs?n=101&dtype=f64", aliceTok, "alice-pc", makeRawBlobF64(101, 3.14))
+	if wAliceBlob.Code != 200 {
+		t.Fatalf("alice blob upload failed: %d", wAliceBlob.Code)
+	}
+	var aliceUp struct {
+		BlobHash string `json:"blob_hash"`
+	}
+	_ = json.Unmarshal(wAliceBlob.Body.Bytes(), &aliceUp)
+	if wRep := doCall("POST", "/api/v3/report", aliceTok, "alice-pc", V3ReportRequest{
+		LeaseID:  aliceLease.LeaseID,
+		WorkerID: "alice-pc",
+		N:        101,
+		Family:   "motif_step_surgical",
+		Stage:    StageSqueezeBroad,
+		Complete: true,
+		Candidates: []EliteCandidate{
+			{L: 10.630, RawL: 10.630, GraphHash: "alice_b1", BlobHash: aliceUp.BlobHash},
+		},
+		Stats: &ReportStats{Attempts: 512, WallSec: 0.25, Throughput: 2048},
+	}); wRep.Code != 200 {
+		t.Fatalf("alice report failed: %d %s", wRep.Code, wRep.Body.String())
+	}
+
+	// Verify /api/v3/sync for worker token omits top_elites and redacts blob_hash/worker_id/family
+	s.Events.Publish(now, "elite_improved", 101, map[string]any{
+		"L":          10.620,
+		"graph_hash": "g101",
+		"blob_hash":  unleasedOut.BlobHash,
+		"worker_id":  "secret-admin-worker",
+		"family":     "secret_family",
+		"closed":     true,
+	})
+	wSync := doCall("GET", "/api/v3/sync?since=0&wait=0", aliceTok, "alice-pc", nil)
+	if wSync.Code != 200 {
+		t.Fatalf("alice sync failed: %d", wSync.Code)
+	}
+	syncStr := wSync.Body.String()
+	for _, mustNot := range []string{"top_elites", unleasedOut.BlobHash, "secret-admin-worker", "secret_family"} {
+		if strings.Contains(syncStr, mustNot) {
+			t.Fatalf("worker /api/v3/sync leaked %q: %s", mustNot, syncStr)
+		}
+	}
+
+	// 7. Connect Alice via live persistent WebSocket (/api/v3/ws), lease a job, then REVOKE Alice's token ->
+	// verify active WebSocket disconnects immediately, leased job is reclaimed to pending, and token gets 401!
+	doCall("POST", "/api/v3/targets/seed", "adminSecretToken999", "admin", V3SeedRequest{
+		Jobs: []V3JobSeedSpec{{Stage: StageSqueezeBroad, N: 101, Family: "motif_step_surgical", Seed: 33, BatchSize: 64, Priority: 140, MainL: 10.625}},
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v3/ws"
+	hdr := http.Header{}
+	hdr.Set("Authorization", "Bearer "+aliceTok)
+	hdr.Set("X-Worker-ID", "alice-ws")
+	wsConn, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+	if err != nil {
+		t.Fatalf("worker websocket dial failed: %v", err)
+	}
+	defer wsConn.Close()
+
+	// Lease job over WebSocket
+	leasePayload, _ := json.Marshal(V3LeaseRequest{
+		WorkerID:     "alice-ws",
+		Capabilities: &WorkerCapabilities{Roles: []string{StageSqueezeBroad}, Backend: "cuda", SupportsFP64: true},
+	})
+	headBytes, _ := json.Marshal(workerRequest{ID: 1, Method: "POST", Path: "/api/v3/lease"})
+	frame := append(append(headBytes, '\n'), leasePayload...)
+	if err := wsConn.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+		t.Fatalf("ws write lease failed: %v", err)
+	}
+	_, replyBytes, err := wsConn.ReadMessage()
+	if err != nil {
+		t.Fatalf("ws read lease failed: %v", err)
+	}
+	_, bodyPart, _ := bytes.Cut(replyBytes, []byte{'\n'})
+	var wsLease struct {
+		Job     *V3Job `json:"job"`
+		LeaseID string `json:"lease_id"`
+	}
+	_ = json.Unmarshal(bodyPart, &wsLease)
+	if wsLease.Job == nil || wsLease.LeaseID == "" {
+		t.Fatalf("expected ws lease job, got %s", string(bodyPart))
+	}
+
+	// Revoke Alice's token via Admin API!
+	wRev := doCall("POST", "/api/v3/admin/tokens/revoke", "adminSecretToken999", "admin", RevokeTokenRequest{ID: aliceID})
+	if wRev.Code != 200 {
+		t.Fatalf("revoke failed: %d %s", wRev.Code, wRev.Body.String())
+	}
+	var revResp struct {
+		ReleasedLeases    int `json:"released_leases"`
+		DisconnectedConns int `json:"disconnected_conns"`
+	}
+	_ = json.Unmarshal(wRev.Body.Bytes(), &revResp)
+	if revResp.ReleasedLeases != 1 || revResp.DisconnectedConns != 1 {
+		t.Fatalf("expected 1 released lease and 1 disconnected WS on revoke, got %+v", revResp)
+	}
+
+	// Verify active WebSocket connection sees immediate close/error
+	_ = wsConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := wsConn.ReadMessage(); err == nil {
+		t.Fatalf("expected revoked WebSocket connection to close immediately")
+	}
+
+	// Verify job was returned to pending and revoked token now gets 401 Unauthorized everywhere
+	s.Lock()
+	requeuedJob := s.V3Jobs[wsLease.Job.ID]
+	s.Unlock()
+	if requeuedJob == nil || requeuedJob.Status != "pending" || requeuedJob.TokenID != "" {
+		t.Fatalf("expected revoked token's job returned to pending, got %+v", requeuedJob)
+	}
+	if wAfter := doCall("GET", "/api/v3/worker/session", aliceTok, "alice-ws", nil); wAfter.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized after revocation, got %d", wAfter.Code)
+	}
+
+	// 8. Verify snapshot + reload preserves WorkerTokens (including revoked state and stats)
+	if err := s.FlushSnapshot(); err != nil {
+		t.Fatalf("FlushSnapshot failed: %v", err)
+	}
+	s2 := NewStateWithDir(map[string]string{}, "adminSecretToken999", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, false)
+	defer s2.Close()
+	recReload := s2.WorkerTokens[aliceID]
+	if recReload == nil || recReload.RevokedAt == "" || recReload.JobsCompleted != 1 || recReload.TotalLayouts != 512 {
+		t.Fatalf("expected reloaded WorkerTokenRecord with revoked state and stats, got %+v", recReload)
 	}
 }

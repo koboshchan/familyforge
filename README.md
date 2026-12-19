@@ -5,8 +5,19 @@ FamilyForge is a distributed heterogeneous CPU + GPU solver for 2D unit-square p
 This repository contains:
 
 - **`native/`** — Drop-in pure C++17 + CUDA C++ (Linux/Windows) / Apple Metal (macOS Apple Silicon) worker (`familyforge_v3_native`, plus native Win32 desktop GUI `familyforge_v3_gui` / `--ui` on Windows), with zero Python or PyTorch dependencies at runtime.
-- **`server/`** — Go v3 coordinator (`familyforge-server`) providing capability-aware leasing, persistent multiplexed `/api/v3/ws` worker WebSockets, content-addressed gzip blob storage, UCB auto-wave scheduling, `/api/v3/sync` state replication, and a public aggregate stats page (`/` and `/api/public/stats`).
+- **`server/`** — Go v3 coordinator (`familyforge-server`) providing capability-aware leasing, persistent multiplexed `/api/v3/ws` worker WebSockets, per-person revocable worker-only Bearer tokens (`ffw_...`), content-addressed gzip blob storage, UCB auto-wave scheduling, `/api/v3/sync` state replication, an AI assistant setup guide (`/llms.txt`), and a public aggregate stats page (`/` and `/api/public/stats`).
 - **`python/`** — Reference Python/PyTorch worker (`familyforge-worker`) implementing the same v3 wire protocol.
+
+---
+
+## Prebuilt Downloads & Quickstart
+
+Self-contained prebuilt binaries (with zero external Python, CUDA Toolkit, or Homebrew runtime dependencies) are automatically built and published by GitHub Actions on [**GitHub Releases (`releases/latest`)**](https://github.com/koboshchan/familyforge/releases/latest):
+
+- **Windows 10/11 (`x64`, NVIDIA CUDA + CPU fallback):** `familyforge-worker-windows-x64-cuda.zip` (`familyforge_v3_gui.exe` + `familyforge_v3_native.exe` + bundled runtime DLLs)
+- **macOS Apple Silicon (`arm64`, Metal GPU + CPU):** `familyforge-worker-macos-arm64-metal.tar.gz` (`familyforge_v3_native`)
+- **Linux (`x86_64`, NVIDIA CUDA + CPU fallback):** `familyforge-worker-linux-x86_64-cuda.tar.gz` (`familyforge_v3_native`)
+- **AI Assistant Onboarding Guide:** Point any coding agent or LLM assistant to `https://forge.kjt.lol/llms.txt` to detect hardware, verify `SHA256SUMS.txt`, configure a personal `ffw_...` worker token, and launch the worker.
 
 ---
 

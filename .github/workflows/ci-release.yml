@@ -1,0 +1,424 @@
+name: CI & Release Binaries
+
+on:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "v[0-9]*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ci-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  server-tests:
+    name: Go Server Tests (Race + Vet)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: server/go.sum
+      - name: Vet, Test (-race), and Build Server
+        working-directory: server
+        run: |
+          go vet ./...
+          go test -race -v -count=1 ./...
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o familyforge-server .
+
+  build-linux-x64-cuda:
+    name: Linux x86_64 Worker (CUDA + Static Deps)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Minimal CUDA 12.6 & Static Libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl ninja-build libssl-dev zlib1g-dev libmpfr-dev libgmp-dev
+          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-12-6 cuda-cudart-dev-12-6 cuda-driver-dev-12-6
+
+      - name: Configure, Build, and Run CTests
+        run: |
+          export PATH="/usr/local/cuda-12.6/bin:$PATH"
+          cmake -S native -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.6/bin/nvcc \
+            '-DCMAKE_CUDA_ARCHITECTURES=75-real;80-real;86-real;89-real;90' \
+            -DFF_PORTABLE_BINARY=ON \
+            -DFF_STATIC_DEPS=ON
+          cmake --build build -j "$(nproc)"
+          ctest --test-dir build --output-on-failure
+          ./build/familyforge_v3_native --help >/dev/null
+
+      - name: Verify Self-Contained Linking, Strip & Scan for Secrets
+        run: |
+          echo "=== Dynamic libraries (ldd) ==="
+          ldd build/familyforge_v3_native
+          if ldd build/familyforge_v3_native | grep -E 'lib(mpfr|gmp|ssl|crypto|curl|cudart)\.'; then
+            echo "ERROR: Linux binary dynamically linked non-system dependency!"
+            exit 1
+          fi
+          strip build/familyforge_v3_native
+          ./build/familyforge_v3_native --help >/dev/null
+          python3 - <<'PY'
+          import pathlib, re, sys
+          data = pathlib.Path("build/familyforge_v3_native").read_bytes()
+          patterns = [
+              rb"ffw_[0-9a-f]{24,}",
+              rb"ghp_[A-Za-z0-9]{20,}",
+              rb"github_pat_[A-Za-z0-9_]{20,}",
+              rb"AKIA[0-9A-Z]{16}",
+              rb"FAMILYFORGE_SHARED_TOKEN=[A-Za-z0-9_-]{8,}",
+              rb"BEGIN [A-Z ]*PRIVATE KEY",
+          ]
+          for pat in patterns:
+              if re.search(pat, data):
+                  sys.exit(f"ERROR: Secret pattern {pat!r} detected in binary!")
+          print("Binary secret scan clean.")
+          PY
+
+      - name: Package Linux Release Archive
+        run: |
+          mkdir -p stage_linux dist
+          cp build/familyforge_v3_native stage_linux/familyforge_v3_native
+          chmod 0755 stage_linux/familyforge_v3_native
+          cat > stage_linux/QUICKSTART.txt <<'EOF'
+          FamilyForge Native Worker — Linux x86_64 (NVIDIA CUDA + CPU fallback)
+          =====================================================================
+          1. Save your personal worker token (ffw_...) safely:
+               mkdir -p ~/.config/familyforge && chmod 700 ~/.config/familyforge
+               printf '%s' "<YOUR_FFW_TOKEN>" > ~/.config/familyforge/token
+               chmod 600 ~/.config/familyforge/token
+
+          2. Run with NVIDIA GPU + CPU hybrid (or --role cpu if no NVIDIA GPU):
+               FAMILYFORGE_TOKEN="$(cat ~/.config/familyforge/token)" \
+               ./familyforge_v3_native --server-url https://forge.kjt.lol --role hybrid
+
+          Full AI assistant & manual setup guide: https://forge.kjt.lol/llms.txt
+          Live public fleet telemetry:            https://forge.kjt.lol/
+          EOF
+          tar -C stage_linux -czf dist/familyforge-worker-linux-x86_64-cuda.tar.gz \
+            familyforge_v3_native QUICKSTART.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-linux-x64-cuda
+          path: dist/familyforge-worker-linux-x86_64-cuda.tar.gz
+          if-no-files-found: error
+
+  build-macos-arm64-metal:
+    name: macOS arm64 Worker (Apple Metal + Static Deps)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Static Build Dependencies via Homebrew
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          uname -a
+          brew install ninja openssl@3 mpfr gmp
+
+      - name: Configure, Build, and Run CTests
+        run: |
+          cmake -S native -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DFF_ENABLE_METAL=ON \
+            -DFF_PORTABLE_BINARY=ON \
+            -DFF_STATIC_DEPS=ON
+          cmake --build build -j "$(sysctl -n hw.ncpu)"
+          ctest --test-dir build --output-on-failure
+          ./build/familyforge_v3_native --help >/dev/null
+
+      - name: Verify Zero Homebrew Dylibs, Strip, Codesign & Scan for Secrets
+        run: |
+          echo "=== Mach-O linked libraries (otool -L) ==="
+          otool -L build/familyforge_v3_native
+          if otool -L build/familyforge_v3_native | grep -E '(/opt/homebrew|/usr/local)'; then
+            echo "ERROR: macOS binary links external Homebrew/usr-local dylib!"
+            exit 1
+          fi
+          strip -x build/familyforge_v3_native
+          codesign --force --sign - build/familyforge_v3_native
+          ./build/familyforge_v3_native --help >/dev/null
+          python3 - <<'PY'
+          import pathlib, re, sys
+          data = pathlib.Path("build/familyforge_v3_native").read_bytes()
+          patterns = [
+              rb"ffw_[0-9a-f]{24,}",
+              rb"ghp_[A-Za-z0-9]{20,}",
+              rb"github_pat_[A-Za-z0-9_]{20,}",
+              rb"AKIA[0-9A-Z]{16}",
+              rb"FAMILYFORGE_SHARED_TOKEN=[A-Za-z0-9_-]{8,}",
+              rb"BEGIN [A-Z ]*PRIVATE KEY",
+          ]
+          for pat in patterns:
+              if re.search(pat, data):
+                  sys.exit(f"ERROR: Secret pattern {pat!r} detected in binary!")
+          print("Binary secret scan clean.")
+          PY
+
+      - name: Package macOS Apple Silicon Release Archive
+        run: |
+          mkdir -p stage_mac dist
+          cp build/familyforge_v3_native stage_mac/familyforge_v3_native
+          chmod 0755 stage_mac/familyforge_v3_native
+          cat > stage_mac/QUICKSTART.txt <<'EOF'
+          FamilyForge Native Worker — macOS Apple Silicon (arm64 Metal + CPU)
+          ===================================================================
+          1. Clear Gatekeeper quarantine if downloaded via browser:
+               xattr -d com.apple.quarantine ./familyforge_v3_native 2>/dev/null || true
+               chmod +x ./familyforge_v3_native
+
+          2. Save your personal worker token (ffw_...) safely:
+               mkdir -p ~/.config/familyforge && chmod 700 ~/.config/familyforge
+               printf '%s' "<YOUR_FFW_TOKEN>" > ~/.config/familyforge/token
+               chmod 600 ~/.config/familyforge/token
+
+          3. Run with Apple Metal GPU + multi-core CPU hybrid:
+               FAMILYFORGE_TOKEN="$(cat ~/.config/familyforge/token)" \
+               ./familyforge_v3_native --server-url https://forge.kjt.lol --role hybrid
+
+          Full AI assistant & manual setup guide: https://forge.kjt.lol/llms.txt
+          Live public fleet telemetry:            https://forge.kjt.lol/
+          EOF
+          tar -C stage_mac -czf dist/familyforge-worker-macos-arm64-metal.tar.gz \
+            familyforge_v3_native QUICKSTART.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-macos-arm64-metal
+          path: dist/familyforge-worker-macos-arm64-metal.tar.gz
+          if-no-files-found: error
+
+  build-windows-x64-cuda:
+    name: Windows x64 GUI + CLI Worker (CUDA + Bundled DLLs)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install MPFR/GMP (MSYS2 UCRT64) & Minimal CUDA 12.6
+        shell: pwsh
+        run: |
+          & "C:\msys64\usr\bin\pacman.exe" -Sy --noconfirm --needed `
+            mingw-w64-ucrt-x86_64-mpfr mingw-w64-ucrt-x86_64-gmp
+          if ($LASTEXITCODE -ne 0) { throw "MSYS2 pacman failed" }
+
+          $cudaUrl = "https://developer.download.nvidia.com/compute/cuda/12.6.3/network_installers/cuda_12.6.3_windows_network.exe"
+          curl.exe -fL --retry 3 -o "$env:TEMP\cuda_setup.exe" $cudaUrl
+          if ($LASTEXITCODE -ne 0) { throw "CUDA download failed" }
+
+          $proc = Start-Process -FilePath "$env:TEMP\cuda_setup.exe" -ArgumentList "-s nvcc_12.6 cudart_12.6" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "CUDA installer failed with code $($proc.ExitCode)" }
+
+          $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6"
+          if (-not (Test-Path "$cudaRoot\bin\nvcc.exe")) {
+            throw "nvcc.exe not found under $cudaRoot"
+          }
+          "CUDA_PATH=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$cudaRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Configure, Build GUI + CLI, and Run CTests
+        shell: pwsh
+        run: |
+          $nvcc = ($env:CUDA_PATH -replace '\\', '/') + "/bin/nvcc.exe"
+          cmake -S native -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_CUDA_COMPILER=$nvcc" `
+            '-DCMAKE_CUDA_ARCHITECTURES=75-real;80-real;86-real;89-real;90' `
+            -DFF_PORTABLE_BINARY=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cmake --build build -j 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          ctest --test-dir build --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          .\build\familyforge_v3_native.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Bundle Runtime DLLs, Verify Imports & Scan for Secrets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path stage_win, dist | Out-Null
+          Copy-Item "build\familyforge_v3_gui.exe" "stage_win\"
+          Copy-Item "build\familyforge_v3_native.exe" "stage_win\"
+
+          foreach ($dll in @("libmpfr-6.dll", "libgmp-10.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll")) {
+            $src = "C:\msys64\ucrt64\bin\$dll"
+            if (-not (Test-Path $src)) { throw "Missing required runtime DLL: $src" }
+            Copy-Item $src "stage_win\"
+          }
+
+          $crtDirs = @()
+          if ($env:VCToolsRedistDir) {
+            $crtDirs += Get-ChildItem -Path $env:VCToolsRedistDir -Recurse -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match "\\x64\\" }
+          }
+          if ($crtDirs.Count -eq 0) {
+            $crtDirs += Get-ChildItem -Path "C:\Program Files*\Microsoft Visual Studio\2022\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory -ErrorAction SilentlyContinue
+          }
+          if ($crtDirs.Count -eq 0) { throw "Could not locate MSVC x64 CRT Redistributable directory" }
+          $crtDir = ($crtDirs | Sort-Object FullName -Descending | Select-Object -First 1).FullName
+          foreach ($crtDll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
+            if (-not (Test-Path "$crtDir\$crtDll")) { throw "Missing MSVC CRT DLL: $crtDir\$crtDll" }
+            Copy-Item "$crtDir\$crtDll" "stage_win\"
+          }
+
+          $sysAllow = @(
+            "KERNEL32.dll","USER32.dll","GDI32.dll","COMCTL32.dll","CRYPT32.dll","SHELL32.dll",
+            "ole32.dll","WS2_32.dll","ADVAPI32.dll","Secur32.dll","bcrypt.dll","SHLWAPI.dll",
+            "IPHLPAPI.DLL","DNSAPI.dll","WINMM.dll","IMM32.dll"
+          )
+          foreach ($exe in @("stage_win\familyforge_v3_gui.exe", "stage_win\familyforge_v3_native.exe")) {
+            $out = & dumpbin.exe /dependents $exe
+            foreach ($line in $out) {
+              if ($line -match "^\s+([A-Za-z0-9_.-]+\.dll)\s*$") {
+                $d = $Matches[1]
+                if ($d -notmatch "^api-ms-win-" -and ($sysAllow -notcontains $d)) {
+                  if (-not (Test-Path "stage_win\$d")) {
+                    throw "Unbundled non-system DLL dependency '$d' in $exe"
+                  }
+                }
+              }
+            }
+          }
+
+          python -c @"
+          import pathlib, re, sys
+          patterns = [
+              rb'ffw_[0-9a-f]{24,}',
+              rb'ghp_[A-Za-z0-9]{20,}',
+              rb'github_pat_[A-Za-z0-9_]{20,}',
+              rb'AKIA[0-9A-Z]{16}',
+              rb'FAMILYFORGE_SHARED_TOKEN=[A-Za-z0-9_-]{8,}',
+              rb'BEGIN [A-Z ]*PRIVATE KEY',
+          ]
+          for p in pathlib.Path('stage_win').glob('*'):
+              data = p.read_bytes()
+              for pat in patterns:
+                  if re.search(pat, data):
+                      sys.exit(f'ERROR: Secret pattern {pat!r} detected in {p}!')
+          print('Windows package secret scan clean.')
+          "@
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          @"
+          FamilyForge Native Worker — Windows 10/11 x64 (Desktop GUI + CLI, NVIDIA CUDA + CPU)
+          ====================================================================================
+          1. Keep all files in this folder together (familyforge_v3_gui.exe, familyforge_v3_native.exe, and *.dll).
+          2. Double-click familyforge_v3_gui.exe.
+          3. Confirm Server URL is https://forge.kjt.lol, paste your personal worker token (ffw_...), and click Start.
+             (Your token is encrypted locally with Windows DPAPI; adjust the CPU Threads slider anytime.)
+
+          Headless CLI alternative (PowerShell):
+            `$env:FAMILYFORGE_TOKEN = "<YOUR_FFW_TOKEN>"
+            .\familyforge_v3_native.exe --server-url https://forge.kjt.lol --role hybrid
+
+          Full AI assistant & manual setup guide: https://forge.kjt.lol/llms.txt
+          Live public fleet telemetry:            https://forge.kjt.lol/
+          "@ | Out-File -FilePath "stage_win\QUICKSTART.txt" -Encoding utf8
+
+          Compress-Archive -Path "stage_win\*" -DestinationPath "dist\familyforge-worker-windows-x64-cuda.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-windows-x64-cuda
+          path: dist/familyforge-worker-windows-x64-cuda.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release Assets
+    runs-on: ubuntu-24.04
+    needs:
+      - server-tests
+      - build-linux-x64-cuda
+      - build-macos-arm64-metal
+      - build-windows-x64-cuda
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: raw-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt & Publish Release
+        run: |
+          mkdir -p release-assets
+          cp raw-artifacts/familyforge-worker-windows-x64-cuda.zip release-assets/
+          cp raw-artifacts/familyforge-worker-macos-arm64-metal.tar.gz release-assets/
+          cp raw-artifacts/familyforge-worker-linux-x86_64-cuda.tar.gz release-assets/
+          (
+            cd release-assets
+            sha256sum \
+              familyforge-worker-windows-x64-cuda.zip \
+              familyforge-worker-macos-arm64-metal.tar.gz \
+              familyforge-worker-linux-x86_64-cuda.tar.gz > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+          SHORT_SHA="${GITHUB_SHA::8}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            REL_TAG="${GITHUB_REF_NAME}"
+            REL_TITLE="FamilyForge Worker ${REL_TAG}"
+          else
+            REL_TAG="latest-build"
+            REL_TITLE="FamilyForge Worker (Latest Main — ${SHORT_SHA})"
+            git push --force origin "${GITHUB_SHA}:refs/tags/${REL_TAG}"
+          fi
+
+          cat > notes.md <<EOF
+          Self-contained prebuilt FamilyForge v3 worker binaries built from commit \`${GITHUB_SHA}\` (zero secrets baked in; verified by CI).
+
+          ### Downloads
+          - **Windows 10/11 (\`x64\`, Desktop GUI + CLI, NVIDIA CUDA + CPU fallback):** \`familyforge-worker-windows-x64-cuda.zip\`
+          - **macOS Apple Silicon (\`arm64\`, M1/M2/M3/M4 native Metal GPU + CPU):** \`familyforge-worker-macos-arm64-metal.tar.gz\`
+          - **Linux (\`x86_64\`, NVIDIA CUDA \`sm_75..sm_90+\` + CPU fallback):** \`familyforge-worker-linux-x86_64-cuda.tar.gz\`
+          - **Checksums:** \`SHA256SUMS.txt\`
+
+          ### Onboarding & Personal Worker Tokens
+          - Point any AI coding assistant to **https://forge.kjt.lol/llms.txt** for step-by-step hardware detection, checksum verification, and launch instructions.
+          - Sign in with your personal revocable \`ffw_...\` worker token against \`https://forge.kjt.lol\`.
+          EOF
+
+          if gh release view "${REL_TAG}" >/dev/null 2>&1; then
+            gh release upload "${REL_TAG}" release-assets/* --clobber
+            gh release edit "${REL_TAG}" \
+              --target "${GITHUB_SHA}" \
+              --title "${REL_TITLE}" \
+              --notes-file notes.md \
+              --prerelease=false \
+              --draft=false \
+              --latest
+          else
+            gh release create "${REL_TAG}" release-assets/* \
+              --target "${GITHUB_SHA}" \
+              --title "${REL_TITLE}" \
+              --notes-file notes.md \
+              --latest
+          fi

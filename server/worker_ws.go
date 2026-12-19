@@ -79,7 +79,8 @@ func serveWorkerCall(ctx context.Context, mux http.Handler, handshake *http.Requ
 func (s *State) workerSocket(mux http.Handler) http.HandlerFunc {
 	upgrader := websocket.Upgrader{HandshakeTimeout: 10 * time.Second}
 	return func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := s.auth(r); !ok || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+		principal, ok := s.authPrincipal(r)
+		if !ok || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -88,8 +89,17 @@ func (s *State) workerSocket(mux http.Handler) http.HandlerFunc {
 			return
 		}
 		ctx, cancel := context.WithCancel(r.Context())
+		connID := s.registerWSConn(principal.TokenID, func() {
+			cancel()
+			_ = c.Close()
+		})
 		var calls sync.WaitGroup
-		defer func() { cancel(); c.Close(); calls.Wait() }()
+		defer func() {
+			s.unregisterWSConn(principal.TokenID, connID)
+			cancel()
+			c.Close()
+			calls.Wait()
+		}()
 		c.SetReadLimit(MaxV2BodyBytes + wsHeaderLimit + 1)
 		refresh := func(string) error { return c.SetReadDeadline(time.Now().Add(90 * time.Second)) }
 		c.SetPongHandler(refresh)
@@ -120,6 +130,10 @@ func (s *State) workerSocket(mux http.Handler) http.HandlerFunc {
 			_ = refresh("")
 			kind, data, err := c.ReadMessage()
 			if err != nil {
+				return
+			}
+			if !s.isPrincipalActive(principal) {
+				_ = writeControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "token revoked"), time.Second)
 				return
 			}
 			line, body, found := bytes.Cut(data, []byte{'\n'})

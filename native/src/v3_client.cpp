@@ -383,8 +383,30 @@ bool FamilyForgeV3Client::health() {
     return resp.status == 200 && lower_trim(resp.body_text()) == "ok";
 }
 
+JsonValue FamilyForgeV3Client::get_worker_session() {
+    try {
+        JsonValue sess = request_json("GET", "/api/v3/worker/session");
+        std::string role = sess["role"].as_string();
+        is_admin_.store(role == "admin");
+        if (sess.contains("baseline") && sess["baseline"].is_object()) {
+            std::string bsha = sess["baseline"]["sha"].as_string();
+            if (!bsha.empty()) mirror_.set_baseline_sha(bsha);
+        }
+        return sess;
+    } catch (const std::exception& exc) {
+        std::string msg = exc.what();
+        if (msg.find("HTTP 404") != std::string::npos) {
+            JsonValue st = get_stats();
+            is_admin_.store(true);
+            return st;
+        }
+        throw;
+    }
+}
+
 JsonValue FamilyForgeV3Client::get_stats() {
     JsonValue st = request_json("GET", "/api/v3/stats");
+    is_admin_.store(true);
     if (st.contains("baseline") && st["baseline"].is_object()) {
         std::string bsha = st["baseline"]["sha"].as_string();
         if (!bsha.empty()) mirror_.set_baseline_sha(bsha);

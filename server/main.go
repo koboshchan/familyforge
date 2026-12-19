@@ -161,8 +161,7 @@ func (s *State) handleV2Seed(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	if _, ok := s.auth(r); !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
 	var req SeedRequest
@@ -294,11 +293,11 @@ func (s *State) handleV2Lease(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	authDev, ok := s.auth(r)
+	p, ok := s.requireAdmin(w, r)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	authDev := p.WorkerID
 	var req LeaseRequest
 	if err := readJSON(w, r, &req); err != nil {
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
@@ -415,11 +414,11 @@ func (s *State) handleV2Heartbeat(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	authDev, ok := s.auth(r)
+	p, ok := s.requireAdmin(w, r)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	authDev := p.WorkerID
 	var req HeartbeatRequest
 	if err := readJSON(w, r, &req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
@@ -515,11 +514,11 @@ func (s *State) handleV2Report(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	authDev, ok := s.auth(r)
+	p, ok := s.requireAdmin(w, r)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	authDev := p.WorkerID
 	var req ReportRequest
 	if err := readJSON(w, r, &req); err != nil {
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
@@ -658,8 +657,7 @@ func (s *State) handleV2Elites(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GET required", http.StatusMethodNotAllowed)
 		return
 	}
-	if _, ok := s.auth(r); !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
 	n, err := strconv.Atoi(r.URL.Query().Get("n"))
@@ -687,8 +685,7 @@ func (s *State) handleV2Stats(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GET required", http.StatusMethodNotAllowed)
 		return
 	}
-	if _, ok := s.auth(r); !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
 	s.Lock()
@@ -750,8 +747,7 @@ func (s *State) handleV2ExportFinalCSV(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GET required", http.StatusMethodNotAllowed)
 		return
 	}
-	if _, ok := s.auth(r); !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
 	s.Lock()
@@ -788,25 +784,27 @@ func (s *State) handleV2ExportFinalCSV(w http.ResponseWriter, r *http.Request) {
 
 func (s *State) buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
-	// Public aggregate stats + best-current scores/n/summary (never layouts, coordinates, hashes, or solver families)
+	// Public aggregate stats + best-current scores/n/summary + AI onboarding instructions (never secrets, layouts, coordinates, hashes, or solver families)
 	mux.HandleFunc("/", s.handlePublicRoot)
 	mux.HandleFunc("/api/public/stats", s.handlePublicStats)
+	mux.HandleFunc("/llms.txt", s.handleLLMsTxt)
 
-	// Token-authenticated admin dashboard
+	// Token-authenticated admin dashboard & per-person revocable worker token management
 	mux.HandleFunc("/dashboard", s.handleAdminDashboard)
 	mux.HandleFunc("/admin", s.handleAdminDashboard)
+	mux.HandleFunc("/api/v3/admin/tokens", s.handleV3AdminTokens)
+	mux.HandleFunc("/api/v3/admin/tokens/revoke", s.handleV3AdminTokensRevoke)
 
-	// Legacy v1 endpoints
+	// Legacy v1 endpoints (admin only)
 	mux.HandleFunc("/exchange", s.handle)
 	mux.HandleFunc("/targets", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := s.auth(r); !ok {
-			http.Error(w, "unauthorized", 401)
+		if _, ok := s.requireAdmin(w, r); !ok {
 			return
 		}
 		fmt.Fprint(w, "5,10,11,17,18,19,52,55,101")
 	})
 
-	// Legacy v2 endpoints (100% compatible with running Colab clients)
+	// Legacy v2 endpoints (admin only)
 	mux.HandleFunc("/api/v2/jobs/seed", s.handleV2Seed)
 	mux.HandleFunc("/api/v2/lease", s.handleV2Lease)
 	mux.HandleFunc("/api/v2/heartbeat", s.handleV2Heartbeat)
@@ -820,6 +818,7 @@ func (s *State) buildMux() *http.ServeMux {
 	workerMux := http.NewServeMux()
 	for _, m := range []*http.ServeMux{mux, workerMux} {
 		m.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok\n") })
+		m.HandleFunc("/api/v3/worker/session", s.handleV3WorkerSession)
 		m.HandleFunc("/api/v3/targets/seed", s.handleV3TargetsSeed)
 		m.HandleFunc("/api/v3/lease", s.handleV3Lease)
 		m.HandleFunc("/api/v3/heartbeat", s.handleV3Heartbeat)

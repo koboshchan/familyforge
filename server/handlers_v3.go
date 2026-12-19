@@ -46,8 +46,7 @@ func (s *State) handleV3TargetsSeed(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	if _, ok := s.auth(r); !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
 	var req V3SeedRequest
@@ -314,9 +313,8 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	authDev, ok := s.auth(r)
+	p, ok := s.requireWorkerOrAdmin(w, r)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	var req V3LeaseRequest
@@ -326,7 +324,7 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 	}
 	workerID := strings.TrimSpace(req.WorkerID)
 	if workerID == "" {
-		workerID = authDev
+		workerID = p.WorkerID
 	}
 	ttl := req.LeaseTTLSec
 	if ttl <= 0 {
@@ -380,13 +378,25 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 		wi.Capabilities = &capsCopy
 	}
 
-	picked, recs := s.leaseV3JobLocked(workerID, caps, famAllow, ttl, req.AllowAutoWave, now)
+	picked, recs := s.leaseV3JobLocked(workerID, p.TokenID, caps, famAllow, ttl, req.AllowAutoWave, now)
 	if picked == nil {
 		wi.ActiveStage, wi.ActiveN = s.activeWorkerStageLocked(workerID)
 		cpW := *wi
-		s.appendWalLocked(walRecord{Op: "worker_set", Worker: &cpW})
+		emptyRecs := []walRecord{{Op: "worker_set", Worker: &cpW}}
+		if p.TokenID != "" {
+			if tokRec := s.WorkerTokens[p.TokenID]; tokRec != nil && tokRec.RevokedAt == "" {
+				tokRec.LastSeen = now.Format(time.RFC3339)
+				tokRec.LastWorkerID = workerID
+				cpT := *tokRec
+				emptyRecs = append(emptyRecs, walRecord{Op: "worker_token_set", WorkerToken: &cpT})
+			}
+		}
+		s.appendWalBatchLocked(emptyRecs...)
 		seq := s.Events.CurrentSeq()
 		baseSHA := s.BaselineSHA
+		if p.Role == RoleWorker && len(baseSHA) > 8 {
+			baseSHA = baseSHA[:8]
+		}
 		s.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"job":          nil,
@@ -406,13 +416,51 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 	}
 	cpW := *wi
 	recs = append(recs, walRecord{Op: "worker_set", Worker: &cpW})
-	s.appendWalBatchLocked(recs...)
 
 	radius := req.EliteRadius
 	if radius <= 0 {
 		radius = 2
 	}
 	exact, nbrs := s.collectElitesMetaLocked(picked.N, radius, req.EliteLimit)
+	if p.TokenID != "" {
+		if tokRec := s.WorkerTokens[p.TokenID]; tokRec != nil && tokRec.RevokedAt == "" {
+			tokRec.LastSeen = now.Format(time.RFC3339)
+			tokRec.LastWorkerID = workerID
+			tokRec.JobsLeased++
+			cpT := *tokRec
+			recs = append(recs, walRecord{Op: "worker_token_set", WorkerToken: &cpT})
+		}
+		grantHashes := make([]string, 0, 2+len(picked.InputItems)+len(exact)+len(nbrs))
+		if picked.SeedBlobHash != "" {
+			grantHashes = append(grantHashes, picked.SeedBlobHash)
+		}
+		for _, it := range picked.InputItems {
+			if it.BlobHash != "" {
+				grantHashes = append(grantHashes, it.BlobHash)
+			}
+		}
+		for i := range exact {
+			if exact[i].BlobHash != "" {
+				grantHashes = append(grantHashes, exact[i].BlobHash)
+			}
+		}
+		for i := range nbrs {
+			if nbrs[i].BlobHash != "" {
+				grantHashes = append(grantHashes, nbrs[i].BlobHash)
+			}
+		}
+		s.grantTokenBlobsLocked(p.TokenID, now, grantHashes...)
+	}
+	if p.Role == RoleWorker {
+		for i := range exact {
+			exact[i].WorkerID = ""
+		}
+		for i := range nbrs {
+			nbrs[i].WorkerID = ""
+		}
+	}
+	s.appendWalBatchLocked(recs...)
+
 	bestL := s.BestL[picked.N]
 	mainL := picked.MainL
 	if mainL <= 0 {
@@ -425,6 +473,9 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 	}
 	seq := s.Events.CurrentSeq()
 	baseSHA := s.BaselineSHA
+	if p.Role == RoleWorker && len(baseSHA) > 8 {
+		baseSHA = baseSHA[:8]
+	}
 	s.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -447,9 +498,8 @@ func (s *State) handleV3Heartbeat(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	authDev, ok := s.auth(r)
+	p, ok := s.requireWorkerOrAdmin(w, r)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	var req HeartbeatRequest
@@ -459,7 +509,7 @@ func (s *State) handleV3Heartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 	workerID := strings.TrimSpace(req.WorkerID)
 	if workerID == "" {
-		workerID = authDev
+		workerID = p.WorkerID
 	}
 	ext := req.ExtendSec
 	if ext <= 0 {
@@ -471,7 +521,17 @@ func (s *State) handleV3Heartbeat(w http.ResponseWriter, r *http.Request) {
 	s.reclaimExpiredLocked(now)
 
 	j3 := s.findLeasedV3JobLocked(req.LeaseID)
-	if j3 == nil || j3.WorkerID != workerID {
+	if j3 == nil {
+		s.Unlock()
+		http.Error(w, "lease expired or owned by another worker", http.StatusConflict)
+		return
+	}
+	if p.Role == RoleWorker && j3.TokenID != p.TokenID {
+		s.Unlock()
+		http.Error(w, "forbidden: lease owned by another token", http.StatusForbidden)
+		return
+	}
+	if j3.WorkerID != workerID {
 		s.Unlock()
 		http.Error(w, "lease expired or owned by another worker", http.StatusConflict)
 		return
@@ -533,9 +593,8 @@ func (s *State) handleV3Release(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	authDev, ok := s.auth(r)
+	p, ok := s.requireWorkerOrAdmin(w, r)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	var req V3ReleaseRequest
@@ -545,9 +604,16 @@ func (s *State) handleV3Release(w http.ResponseWriter, r *http.Request) {
 	}
 	workerID := strings.TrimSpace(req.WorkerID)
 	if workerID == "" {
-		workerID = authDev
+		workerID = p.WorkerID
 	}
 	s.Lock()
+	if p.Role == RoleWorker {
+		if j3 := s.findLeasedV3JobLocked(req.LeaseID); j3 != nil && j3.TokenID != p.TokenID {
+			s.Unlock()
+			http.Error(w, "forbidden: lease owned by another token", http.StatusForbidden)
+			return
+		}
+	}
 	released := s.releaseLeaseLocked(req.LeaseID, workerID, s.now())
 	s.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{"released": released})
@@ -577,9 +643,8 @@ func (s *State) handleV3Candidates(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	authDev, ok := s.auth(r)
+	p, ok := s.requireWorkerOrAdmin(w, r)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	var req V3StreamCandidatesRequest
@@ -593,7 +658,7 @@ func (s *State) handleV3Candidates(w http.ResponseWriter, r *http.Request) {
 	}
 	workerID := strings.TrimSpace(req.WorkerID)
 	if workerID == "" {
-		workerID = authDev
+		workerID = p.WorkerID
 	}
 	for i := range req.Candidates {
 		if err := s.validateV3Candidate(req.N, &req.Candidates[i]); err != nil {
@@ -604,9 +669,17 @@ func (s *State) handleV3Candidates(w http.ResponseWriter, r *http.Request) {
 
 	s.Lock()
 	now := s.now()
+	j := s.findLeasedV3JobLocked(req.LeaseID)
+	if p.Role == RoleWorker {
+		if j == nil || j.TokenID != p.TokenID || j.N != req.N {
+			s.Unlock()
+			http.Error(w, "forbidden: active matching lease required for worker token", http.StatusForbidden)
+			return
+		}
+	}
 	stage := req.Stage
 	if stage == "" {
-		if j := s.findLeasedV3JobLocked(req.LeaseID); j != nil {
+		if j != nil {
 			stage = j.Stage
 		} else {
 			stage = StageSqueezeRefine
@@ -646,9 +719,8 @@ func (s *State) handleV3Report(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	authDev, ok := s.auth(r)
+	p, ok := s.requireWorkerOrAdmin(w, r)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	var req V3ReportRequest
@@ -662,7 +734,7 @@ func (s *State) handleV3Report(w http.ResponseWriter, r *http.Request) {
 	}
 	workerID := strings.TrimSpace(req.WorkerID)
 	if workerID == "" {
-		workerID = authDev
+		workerID = p.WorkerID
 	}
 	if req.SeedBlobHash != "" && !s.Blobs.Has(req.SeedBlobHash) {
 		http.Error(w, "seed_blob_hash not found on server", http.StatusBadRequest)
@@ -685,7 +757,16 @@ func (s *State) handleV3Report(w http.ResponseWriter, r *http.Request) {
 	var parentPrio float64 = 100.0
 	var seedVal int64
 
-	if j3 := s.findLeasedV3JobLocked(req.LeaseID); j3 != nil {
+	j3 := s.findLeasedV3JobLocked(req.LeaseID)
+	if p.Role == RoleWorker {
+		if j3 == nil || j3.TokenID != p.TokenID || j3.N != req.N {
+			s.Unlock()
+			http.Error(w, "forbidden: active matching lease required for worker token", http.StatusForbidden)
+			return
+		}
+	}
+
+	if j3 != nil {
 		leaseMatched = true
 		if stage == "" {
 			stage = j3.Stage
@@ -701,6 +782,7 @@ func (s *State) handleV3Report(w http.ResponseWriter, r *http.Request) {
 			j3.Status = "completed"
 			j3.CompletedAt = now
 			j3.LeaseID = ""
+			j3.TokenID = ""
 			j3.ExpiresAt = time.Time{}
 			cp3 := *j3
 			recs = append(recs, walRecord{Op: "v3_job_upsert", V3Job: &cp3})
@@ -773,6 +855,21 @@ func (s *State) handleV3Report(w http.ResponseWriter, r *http.Request) {
 	}
 	cpW := *wi
 	recs = append(recs, walRecord{Op: "worker_set", Worker: &cpW})
+
+	if p.TokenID != "" {
+		if tokRec := s.WorkerTokens[p.TokenID]; tokRec != nil && tokRec.RevokedAt == "" {
+			tokRec.LastSeen = now.Format(time.RFC3339)
+			tokRec.LastWorkerID = workerID
+			if req.Complete {
+				tokRec.JobsCompleted++
+			}
+			if req.Stats != nil && req.Stats.Attempts > 0 {
+				tokRec.TotalLayouts += req.Stats.Attempts
+			}
+			cpT := *tokRec
+			recs = append(recs, walRecord{Op: "worker_token_set", WorkerToken: &cpT})
+		}
+	}
 
 	// Update OpStats
 	fam := normalizeFamilyName(req.Family)
@@ -849,8 +946,8 @@ func (s *State) handleV3BlobUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	if _, ok := s.auth(r); !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	p, ok := s.requireWorkerOrAdmin(w, r)
+	if !ok {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, MaxBlobBytes)
@@ -890,6 +987,11 @@ func (s *State) handleV3BlobUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "store failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if p.TokenID != "" {
+		s.Lock()
+		s.grantTokenBlobsLocked(p.TokenID, s.now(), hash)
+		s.Unlock()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"blob_hash": hash,
 		"byte_len":  len(raw),
@@ -901,12 +1003,21 @@ func (s *State) handleV3BlobDownload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GET required", http.StatusMethodNotAllowed)
 		return
 	}
-	if _, ok := s.auth(r); !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	p, ok := s.requireWorkerOrAdmin(w, r)
+	if !ok {
 		return
 	}
 	hash := strings.TrimPrefix(r.URL.Path, "/api/v3/blobs/")
 	hash = strings.ToLower(strings.TrimSpace(hash))
+	if p.Role != RoleAdmin {
+		s.Lock()
+		allowed := s.canPrincipalReadBlobLocked(p, hash, s.now())
+		s.Unlock()
+		if !allowed {
+			http.Error(w, "forbidden: blob not granted to active worker lease", http.StatusForbidden)
+			return
+		}
+	}
 	if r.Method == http.MethodHead {
 		if s.Blobs.Has(hash) {
 			w.WriteHeader(http.StatusOK)
@@ -945,8 +1056,8 @@ func (s *State) handleV3Sync(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GET required", http.StatusMethodNotAllowed)
 		return
 	}
-	if _, ok := s.auth(r); !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	p, ok := s.requireWorkerOrAdmin(w, r)
+	if !ok {
 		return
 	}
 	since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
@@ -966,6 +1077,31 @@ func (s *State) handleV3Sync(w http.ResponseWriter, r *http.Request) {
 		r.Context().Done(),
 	)
 
+	if p.Role == RoleWorker && len(events) > 0 {
+		redacted := make([]SyncEvent, len(events))
+		for i, ev := range events {
+			cpEv := ev
+			if len(ev.Data) > 0 {
+				cleanData := make(map[string]any, len(ev.Data))
+				for k, v := range ev.Data {
+					switch k {
+					case "blob_hash", "blob_id", "worker_id", "family", "csv_text", "coords_b64":
+						continue
+					case "baseline_sha":
+						if sVal, ok := v.(string); ok && len(sVal) > 8 {
+							cleanData[k] = sVal[:8]
+							continue
+						}
+					}
+					cleanData[k] = v
+				}
+				cpEv.Data = cleanData
+			}
+			redacted[i] = cpEv
+		}
+		events = redacted
+	}
+
 	resp := map[string]any{
 		"server_seq":  curSeq,
 		"full_resync": fullResync,
@@ -973,7 +1109,11 @@ func (s *State) handleV3Sync(w http.ResponseWriter, r *http.Request) {
 	}
 	s.Lock()
 	if s.BaselineSHA != "" {
-		resp["baseline_sha"] = s.BaselineSHA
+		bsha := s.BaselineSHA
+		if p.Role == RoleWorker && len(bsha) > 8 {
+			bsha = bsha[:8]
+		}
+		resp["baseline_sha"] = bsha
 	}
 	s.Unlock()
 
@@ -985,14 +1125,17 @@ func (s *State) handleV3Sync(w http.ResponseWriter, r *http.Request) {
 				bestSnap[n] = l
 			}
 		}
-		elitesSnap := make(map[int][]EliteCandidate, len(s.V2.Elites))
-		for n, pool := range s.V2.Elites {
-			if filterN > 0 && filterN != n {
-				continue
-			}
-			lim := minInt(4, len(pool))
-			if lim > 0 {
-				elitesSnap[n] = stripPoolForStorage(pool[:lim])
+		var elitesSnap map[int][]EliteCandidate
+		if p.Role == RoleAdmin {
+			elitesSnap = make(map[int][]EliteCandidate, len(s.V2.Elites))
+			for n, pool := range s.V2.Elites {
+				if filterN > 0 && filterN != n {
+					continue
+				}
+				lim := minInt(4, len(pool))
+				if lim > 0 {
+					elitesSnap[n] = stripPoolForStorage(pool[:lim])
+				}
 			}
 		}
 		closedSnap := make(map[int][]string)
@@ -1006,7 +1149,9 @@ func (s *State) handleV3Sync(w http.ResponseWriter, r *http.Request) {
 		}
 		s.Unlock()
 		resp["best_L"] = bestSnap
-		resp["top_elites"] = elitesSnap
+		if p.Role == RoleAdmin {
+			resp["top_elites"] = elitesSnap
+		}
 		resp["closed_basins"] = closedSnap
 	}
 
@@ -1018,8 +1163,7 @@ func (s *State) handleV3SSE(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GET required", http.StatusMethodNotAllowed)
 		return
 	}
-	if _, ok := s.auth(r); !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -1080,8 +1224,7 @@ func (s *State) handleV3Elites(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GET required", http.StatusMethodNotAllowed)
 		return
 	}
-	if _, ok := s.auth(r); !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
 	n, err := strconv.Atoi(r.URL.Query().Get("n"))
@@ -1118,8 +1261,7 @@ func (s *State) handleV3Stats(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST/GET mismatch", http.StatusMethodNotAllowed)
 		return
 	}
-	if _, ok := s.auth(r); !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
 
