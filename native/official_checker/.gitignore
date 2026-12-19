@@ -1,0 +1,5 @@
+checker
+checker-sanitize
+*.sqlite*
+*-mismatches.json
+fuzz-cases.json
