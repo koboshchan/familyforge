@@ -15,7 +15,8 @@ const (
 	DefaultRefineMinBatch  = 24
 	DefaultRefineMaxWaitS  = 8.0
 	BackpressureMaxRefine  = 2048
-	BackpressureMaxClose   = 512
+	BackpressureMaxClose   = 192
+	MaxPendingClosePerN    = 12
 	HighFP64ThresholdTFLOP = 2.5 // A100 (9.7), V100 (7.8), H100 (34) vs L4/T4/4070S (<0.6)
 	OnlineWindowSec        = 420 // > v2 225s heartbeat interval (900s TTL / 4) so active Colab v2 workers stay online
 )
@@ -195,13 +196,13 @@ type BasinRecord struct {
 }
 
 type TargetMeta struct {
-	N              int      `json:"n"`
-	MainL          float64  `json:"main_L"`
-	Tier           string   `json:"tier"`
-	BasePriority   float64  `json:"base_priority"`
-	Families       []string `json:"families"`
-	WaveCursor     int      `json:"wave_cursor"`
-	CompletedJobs  int      `json:"completed_jobs"`
+	N             int      `json:"n"`
+	MainL         float64  `json:"main_L"`
+	Tier          string   `json:"tier"`
+	BasePriority  float64  `json:"base_priority"`
+	Families      []string `json:"families"`
+	WaveCursor    int      `json:"wave_cursor"`
+	CompletedJobs int      `json:"completed_jobs"`
 }
 
 type BanditArm struct {
@@ -226,18 +227,18 @@ type DedupStats struct {
 }
 
 type V3MetaSnapshot struct {
-	WalSeq        int64                         `json:"wal_seq"`
-	V2            V2Store                       `json:"v2"`
-	V3Jobs        map[string]*V3Job             `json:"v3_jobs"`
-	V3JobOrder    []string                      `json:"v3_job_order"`
-	RefineBuffer  map[int][]CandidateItem       `json:"refine_buffer"`
-	Basins        map[int]map[string]*BasinRecord `json:"basins"`
-	BestL         map[int]float64               `json:"best_L"`
-	Targets       map[int]*TargetMeta           `json:"targets"`
-	Bandit        map[string]*BanditArm         `json:"bandit"`
-	Dedup         DedupStats                    `json:"dedup"`
-	AutoWave      bool                          `json:"auto_wave"`
-	NextAutoSeed  int64                         `json:"next_auto_seed"`
+	WalSeq       int64                           `json:"wal_seq"`
+	V2           V2Store                         `json:"v2"`
+	V3Jobs       map[string]*V3Job               `json:"v3_jobs"`
+	V3JobOrder   []string                        `json:"v3_job_order"`
+	RefineBuffer map[int][]CandidateItem         `json:"refine_buffer"`
+	Basins       map[int]map[string]*BasinRecord `json:"basins"`
+	BestL        map[int]float64                 `json:"best_L"`
+	Targets      map[int]*TargetMeta             `json:"targets"`
+	Bandit       map[string]*BanditArm           `json:"bandit"`
+	Dedup        DedupStats                      `json:"dedup"`
+	AutoWave     bool                            `json:"auto_wave"`
+	NextAutoSeed int64                           `json:"next_auto_seed"`
 }
 
 type SyncEvent struct {

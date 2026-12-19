@@ -88,6 +88,128 @@ func (s *State) totalRefineItemsLocked() int {
 	return tot
 }
 
+func (s *State) pendingRefineBatchesLocked() int {
+	batches := 0
+	for _, list := range s.RefineBuffer {
+		if len(list) > 0 {
+			batches += (len(list) + DefaultRefineMinBatch - 1) / DefaultRefineMinBatch
+		}
+	}
+	return batches
+}
+
+func closeJobBestItemL(j *V3Job) float64 {
+	best := math.Inf(1)
+	for _, it := range j.InputItems {
+		if it.L > 0 && it.L < best {
+			best = it.L
+		}
+	}
+	return best
+}
+
+func (s *State) closeMarginForNLocked(n int, mainL float64, pendingClose int) float64 {
+	margin := 0.012 + 0.0008*math.Sqrt(float64(n))
+	if pendingClose < 8 {
+		margin += 0.015
+	}
+	kWall := math.Ceil(math.Sqrt(float64(n)))
+	if mainL > 0 && math.Abs(mainL-kWall) < 1e-7 && s.closedEliteCountLocked(n) >= 2 {
+		margin = 0.004
+	}
+	return margin
+}
+
+func (s *State) isCloseCandidateCompetitiveLocked(n int, candL float64, pendingClose int) bool {
+	if candL <= 0 || math.IsNaN(candL) || math.IsInf(candL, 0) {
+		return false
+	}
+	mainL := s.mainLForLocked(n)
+	refL := mainL
+	if bc := s.bestClosedLForLocked(n); !math.IsInf(bc, 0) && !math.IsNaN(bc) && bc < refL {
+		refL = bc
+	}
+	if refL <= 0 {
+		return true
+	}
+	if s.closedEliteCountLocked(n) < 2 && (mainL <= 0 || candL <= mainL+0.10) {
+		return true
+	}
+	return candL <= refL+s.closeMarginForNLocked(n, mainL, pendingClose)
+}
+
+func (s *State) evictPendingCloseJobLocked(j *V3Job) []walRecord {
+	if j == nil {
+		return nil
+	}
+	delete(s.V3Jobs, j.ID)
+	recs := []walRecord{{Op: "v3_job_delete", ID: j.ID}}
+	for _, it := range j.InputItems {
+		if br := s.getBasinLocked(j.N, it.GraphHash); br != nil && br.Status == BasinClosing {
+			br.Status = BasinRefined
+			cpB := *br
+			recs = append(recs, walRecord{Op: "basin_upsert", N: j.N, Basin: &cpB})
+		}
+	}
+	return recs
+}
+
+// pruneStaleCloseQueueLocked drops superseded/overtaken pending close_certify jobs
+// and enforces per-n (MaxPendingClosePerN) and global (BackpressureMaxClose) priority caps
+// so fresh competitive candidates always evict stale low-priority tail jobs instead of wedging the queue.
+func (s *State) pruneStaleCloseQueueLocked() []walRecord {
+	var recs []walRecord
+	byN := map[int][]*V3Job{}
+	var all []*V3Job
+
+	for _, j := range s.V3Jobs {
+		if j == nil || j.Status != "pending" || j.Stage != StageCloseCertify {
+			continue
+		}
+		if len(j.InputItems) > 0 {
+			sup, _ := s.checkJobSupersededLocked(j)
+			bestItL := closeJobBestItemL(j)
+			if sup || !s.isCloseCandidateCompetitiveLocked(j.N, bestItL, 16) {
+				if sup {
+					s.Dedup.SkippedCloseDups++
+				}
+				recs = append(recs, s.evictPendingCloseJobLocked(j)...)
+				continue
+			}
+		}
+		byN[j.N] = append(byN[j.N], j)
+	}
+
+	for _, list := range byN {
+		sort.Slice(list, func(i, k int) bool {
+			if list[i].Priority != list[k].Priority {
+				return list[i].Priority > list[k].Priority
+			}
+			return list[i].CreatedAt.Before(list[k].CreatedAt)
+		})
+		for idx, j := range list {
+			if idx >= MaxPendingClosePerN {
+				recs = append(recs, s.evictPendingCloseJobLocked(j)...)
+			} else {
+				all = append(all, j)
+			}
+		}
+	}
+
+	if len(all) > BackpressureMaxClose {
+		sort.Slice(all, func(i, k int) bool {
+			if all[i].Priority != all[k].Priority {
+				return all[i].Priority > all[k].Priority
+			}
+			return all[i].CreatedAt.Before(all[k].CreatedAt)
+		})
+		for _, j := range all[BackpressureMaxClose:] {
+			recs = append(recs, s.evictPendingCloseJobLocked(j)...)
+		}
+	}
+	return recs
+}
+
 func (s *State) pendingV3StageCountLocked(stage string, onlyWithSeedBlob bool) int {
 	cnt := 0
 	for _, j := range s.V3Jobs {
@@ -259,6 +381,11 @@ func (s *State) reclaimExpiredLocked(now time.Time) int {
 	if reclaimed > 0 {
 		rq := s.V2.TotalRequeues
 		recs = append(recs, walRecord{Op: "counters_set", Requeue: &rq})
+	}
+	if pruneRecs := s.pruneStaleCloseQueueLocked(); len(pruneRecs) > 0 {
+		recs = append(recs, pruneRecs...)
+	}
+	if len(recs) > 0 {
 		s.appendWalBatchLocked(recs...)
 	}
 	return reclaimed
@@ -648,28 +775,15 @@ func (s *State) ingestCandidatesLocked(
 			}
 		}
 
-		// Enqueue unclosed competitive Stage 2 / legacy_v2 survivors into CPU close_certify!
-		if !isClosed && c.BlobHash != "" && s.pendingV3StageCountLocked(StageCloseCertify, false) < BackpressureMaxClose {
+		// Enqueue unclosed competitive Stage 2 / legacy_v2 survivors into CPU close_certify
+		// (priority-evicting stale low-priority tail jobs when the queue is full instead of dropping fresh winners!)
+		if !isClosed && c.BlobHash != "" {
 			alreadyClosingOrClosed := prevBasinStatus == BasinClosing || prevBasinStatus == BasinClosed || prevBasinStatus == BasinCertified
 			if alreadyClosingOrClosed && (prevBasinL > 0 && c.L >= prevBasinL-1e-6) {
 				s.Dedup.SkippedCloseDups++
 			} else {
-				refL := mainL
-				if bc := s.bestClosedLForLocked(n); !math.IsInf(bc, 0) && !math.IsNaN(bc) && bc < refL {
-					refL = bc
-				}
-				closeMargin := 0.025 + 0.003*math.Sqrt(float64(n))
-				if s.pendingV3StageCountLocked(StageCloseCertify, false) < 4 {
-					closeMargin += 0.045
-				}
-				// On integer-wall targets (main_L == ceil(sqrt(n))) that already have >=2 closed elites,
-				// require Stage-2 L <= k + 0.004 so CPUs don't waste LP time snapping +0.02 rattle states back to k.
-				kWall := math.Ceil(math.Sqrt(float64(n)))
-				if mainL > 0 && math.Abs(mainL-kWall) < 1e-7 && s.closedEliteCountLocked(n) >= 2 {
-					closeMargin = 0.004
-				}
-				allowBaseline := s.closedEliteCountLocked(n) < 2 && (mainL <= 0 || c.L <= mainL+0.15)
-				if (refL > 0 && c.L <= refL+closeMargin) || allowBaseline || refL <= 0 {
+				pendClose := s.pendingV3StageCountLocked(StageCloseCertify, false)
+				if s.isCloseCandidateCompetitiveLocked(n, c.L, pendClose) {
 					br.Status = BasinClosing
 					cpB3 := *br
 					walRecs = append(walRecs, walRecord{Op: "basin_upsert", N: n, Basin: &cpB3})
@@ -716,6 +830,12 @@ func (s *State) ingestCandidatesLocked(
 			cpJ := *cj
 			walRecs = append(walRecs, walRecord{Op: "v3_job_upsert", V3Job: &cpJ})
 			downstreamJobs++
+		}
+	}
+
+	if len(toClose) > 0 || stage == StageCloseCertify {
+		if pruneRecs := s.pruneStaleCloseQueueLocked(); len(pruneRecs) > 0 {
+			walRecs = append(walRecs, pruneRecs...)
 		}
 	}
 
@@ -970,16 +1090,26 @@ func (s *State) leaseV3JobLocked(
 		return j
 	}
 
-	// 1. StageCloseCertify (highest priority: turn refined basins into certified wins)
+	// 1. StageCloseCertify (highest priority: turn refined basins into certified wins, with gentle aging so valid jobs never starve)
 	if hasRole(caps.Roles, StageCloseCertify) {
+		if pruneRecs := s.pruneStaleCloseQueueLocked(); len(pruneRecs) > 0 {
+			recs = append(recs, pruneRecs...)
+		}
 		var picked *V3Job
+		pickedScore := math.Inf(-1)
 		for _, id := range s.V3JobOrder {
 			j := s.V3Jobs[id]
 			if j == nil || j.Status != "pending" || j.Stage != StageCloseCertify || !inNRange(j.N) {
 				continue
 			}
-			if picked == nil || j.Priority > picked.Priority {
+			ageBoost := 0.0
+			if !j.CreatedAt.IsZero() && now.After(j.CreatedAt) {
+				ageBoost = math.Min(45.0, now.Sub(j.CreatedAt).Seconds()*0.15)
+			}
+			sc := j.Priority + ageBoost
+			if picked == nil || sc > pickedScore {
 				picked = j
+				pickedScore = sc
 			}
 		}
 		if picked != nil {
@@ -1226,7 +1356,8 @@ func (s *State) leaseV3JobLocked(
 		if activeGPUs*6 > maxSeedQueue {
 			maxSeedQueue = activeGPUs * 6
 		}
-		if pendingClose == 0 && pendingSeedPacks < maxSeedQueue && s.totalRefineItemsLocked() < BackpressureMaxRefine {
+		dedicatedFS := !hasRole(caps.Roles, StageCloseCertify)
+		if (pendingClose == 0 || dedicatedFS) && pendingSeedPacks < maxSeedQueue && s.totalRefineItemsLocked() < BackpressureMaxRefine {
 			var picked *V3Job
 			for _, id := range s.V3JobOrder {
 				j := s.V3Jobs[id]

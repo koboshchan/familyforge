@@ -678,3 +678,75 @@ func TestPublicStatsOnlyNoResultsLeakAndWorkerAuthEnforced(t *testing.T) {
 		}
 	}
 }
+
+func TestCloseCertifyQueuePruningPriorityEvictionAndPublicLayout(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 18, 22, 0, 0, 0, time.UTC)
+	s := NewStateWithDir(map[string]string{}, "tok", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, true)
+	s.Now = func() time.Time { return now }
+	defer s.Close()
+	mux := s.buildMux()
+
+	s.Lock()
+	s.Targets[963] = &TargetMeta{N: 963, MainL: 31.500, Tier: "high_n_excess", BasePriority: 120}
+	// Seed 2 closed elites at 31.498 so target is past initial baseline allowance and refL = 31.498
+	s.V2.Elites[963] = []EliteCandidate{
+		{N: 963, L: 31.498, Closed: true, GraphHash: "el1"},
+		{N: 963, L: 31.499, Closed: true, GraphHash: "el2"},
+	}
+	s.BestL[963] = 31.498
+
+	// Insert 20 competitive jobs (within margin) + 5 stale uncompetitive jobs (+0.09 worse than refL)
+	for i := 0; i < 20; i++ {
+		candL := 31.500 + float64(i)*0.001 // 31.500 .. 31.519 (all within ~0.037 margin)
+		gh := "comp_h_" + itoa(i)
+		s.upsertBasinLocked(963, gh, BasinClosing, candL, "bh", "motif_step_surgical", "w1", now)
+		s.enqueueCloseCertifyLocked(963, 31.500, []CandidateItem{{GraphHash: gh, BlobHash: "bh", L: candL, Family: "motif_step_surgical"}}, now)
+	}
+	for i := 0; i < 5; i++ {
+		candL := 31.590 + float64(i)*0.005 // +0.092 above refL -> stale uncompetitive!
+		gh := "stale_h_" + itoa(i)
+		s.upsertBasinLocked(963, gh, BasinClosing, candL, "bh", "motif_step_surgical", "w1", now)
+		s.enqueueCloseCertifyLocked(963, 31.500, []CandidateItem{{GraphHash: gh, BlobHash: "bh", L: candL, Family: "motif_step_surgical"}}, now)
+	}
+	// Also populate RefineBuffer with 30 items -> should report 2 pending squeeze_refine batches
+	refItems := make([]CandidateItem, 30)
+	for i := range refItems {
+		refItems[i] = CandidateItem{GraphHash: "rf_" + itoa(i), BlobHash: "bh", L: 31.51}
+	}
+	s.RefineBuffer[963] = refItems
+
+	pruned := s.pruneStaleCloseQueueLocked()
+	pendAfter := s.pendingV3StageCountLocked(StageCloseCertify, false)
+	// Verify per-n cap (MaxPendingClosePerN = 12) and stale eviction reset BasinClosing -> BasinRefined
+	staleBasin := s.getBasinLocked(963, "stale_h_0")
+	s.Unlock()
+
+	if len(pruned) == 0 || pendAfter != MaxPendingClosePerN {
+		t.Fatalf("expected pending close_certify pruned to MaxPendingClosePerN=%d, got %d (recs=%d)", MaxPendingClosePerN, pendAfter, len(pruned))
+	}
+	if staleBasin == nil || staleBasin.Status != BasinRefined {
+		t.Fatalf("expected evicted stale basin to reset to BasinRefined, got %+v", staleBasin)
+	}
+
+	// Verify /api/public/stats reports RefineBuffer batches under squeeze_refine.pending and HTML has unclipped layout
+	recPub := httptest.NewRecorder()
+	mux.ServeHTTP(recPub, httptest.NewRequest("GET", "/api/public/stats", nil))
+	var pub publicStatsPayload
+	if err := json.Unmarshal(recPub.Body.Bytes(), &pub); err != nil {
+		t.Fatalf("public stats unmarshal: %v", err)
+	}
+	if pub.Jobs.Stages[StageSqueezeRefine].Pending != 2 {
+		t.Fatalf("expected squeeze_refine pending=2 from 30 RefineBuffer items, got %d", pub.Jobs.Stages[StageSqueezeRefine].Pending)
+	}
+	if pub.Jobs.Stages[StageCloseCertify].Pending != MaxPendingClosePerN {
+		t.Fatalf("expected close_certify pending=%d, got %d", MaxPendingClosePerN, pub.Jobs.Stages[StageCloseCertify].Pending)
+	}
+
+	recHTML := httptest.NewRecorder()
+	mux.ServeHTTP(recHTML, httptest.NewRequest("GET", "/", nil))
+	html := recHTML.Body.String()
+	if !strings.Contains(html, "minmax(400px,0.95fr)") || strings.Contains(html, "0.72fr 1.55fr") {
+		t.Fatalf("expected unclipped stage-table grid layout in public HTML")
+	}
+}

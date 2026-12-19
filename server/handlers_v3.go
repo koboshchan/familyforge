@@ -1096,6 +1096,7 @@ func (s *State) handleV3Stats(w http.ResponseWriter, r *http.Request) {
 			sc.Completed++
 		}
 	}
+	stages[StageSqueezeRefine].Pending += s.pendingRefineBatchesLocked()
 
 	hasFP64, activeGPUs, activeCPUs := s.fleetCapabilitiesLocked(now)
 	onlineCutoff := now.Add(-OnlineWindowSec * time.Second)

@@ -25,13 +25,13 @@ type publicWorkerRow struct {
 }
 
 type publicFleetStats struct {
-	OnlineWorkers            int               `json:"online_workers"`
-	RegisteredWorkers        int               `json:"registered_workers"`
-	ActiveGPUs               int               `json:"active_gpus"`
-	ActiveCPUs               int               `json:"active_cpus"`
-	LiveThroughputPerSec     float64           `json:"live_throughput_per_sec"`
-	TotalLayoutsEvaluated    int64             `json:"total_layouts_evaluated"`
-	Workers                  []publicWorkerRow `json:"workers"`
+	OnlineWorkers         int               `json:"online_workers"`
+	RegisteredWorkers     int               `json:"registered_workers"`
+	ActiveGPUs            int               `json:"active_gpus"`
+	ActiveCPUs            int               `json:"active_cpus"`
+	LiveThroughputPerSec  float64           `json:"live_throughput_per_sec"`
+	TotalLayoutsEvaluated int64             `json:"total_layouts_evaluated"`
+	Workers               []publicWorkerRow `json:"workers"`
 }
 
 type publicJobStats struct {
@@ -84,7 +84,9 @@ func (s *State) handlePublicStats(w http.ResponseWriter, r *http.Request) {
 		}
 		switch j2.Status {
 		case "pending":
-			pendingQueue++
+			if len(s.Targets) == 0 {
+				pendingQueue++
+			}
 		case "leased":
 			activeLeases++
 		case "completed":
@@ -111,6 +113,12 @@ func (s *State) handlePublicStats(w http.ResponseWriter, r *http.Request) {
 			sc.Completed++
 			stageWindowDone++
 		}
+	}
+
+	refineBatches := s.pendingRefineBatchesLocked()
+	if refineBatches > 0 {
+		stages[StageSqueezeRefine].Pending += refineBatches
+		pendingQueue += refineBatches
 	}
 
 	const publicRecentWindowSec = 600 // Hide stale workers not seen for >10 minutes
@@ -237,7 +245,7 @@ const publicStatsHTML = `<!DOCTYPE html>
 <style>
   :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --green:#3fb950; --blue:#58a6ff; }
   * { box-sizing:border-box; }
-  body { margin:0; padding:24px; background:var(--bg); color:var(--fg); font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; max-width:1280px; margin-inline:auto; }
+  body { margin:0; padding:24px; background:var(--bg); color:var(--fg); font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; max-width:1440px; margin-inline:auto; }
   .head { display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:12px; margin-bottom:6px; }
   h1 { font-size:19px; margin:0; display:flex; align-items:center; gap:10px; }
   .sub { color:var(--muted); margin-bottom:20px; }
@@ -249,10 +257,10 @@ const publicStatsHTML = `<!DOCTYPE html>
   .card h2 { font-size:11.5px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:0 0 8px; }
   .kpi { font-size:24px; font-weight:700; }
   .kpi-sub { color:var(--muted); font-size:12px; margin-top:4px; }
-  .two { display:grid; grid-template-columns:0.72fr 1.55fr; gap:12px; }
-  @media (max-width:900px) { .two { grid-template-columns:1fr; } }
+  .two { display:grid; grid-template-columns:minmax(400px,0.95fr) minmax(0,1.45fr); gap:12px; align-items:start; }
+  @media (max-width:1140px) { .two { grid-template-columns:1fr; } }
   table { width:100%; border-collapse:collapse; font-size:12px; }
-  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--border); white-space:nowrap; }
+  th, td { text-align:left; padding:6px 7px; border-bottom:1px solid var(--border); white-space:nowrap; }
   th { color:var(--muted); font-weight:600; }
   td.num, th.num { text-align:right; }
 </style>
@@ -291,7 +299,7 @@ const publicStatsHTML = `<!DOCTYPE html>
     <div class="card" style="overflow-x:auto">
       <h2>Pipeline Stage Queues</h2>
       <table>
-        <thead><tr><th>Stage</th><th class="num">Pending</th><th class="num">Active</th><th class="num">Window Done</th></tr></thead>
+        <thead><tr><th>Stage</th><th class="num">Pending</th><th class="num">Active</th><th class="num">Recent</th></tr></thead>
         <tbody id="tblStages"></tbody>
       </table>
     </div>

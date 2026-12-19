@@ -239,6 +239,10 @@ func (s *State) loadOrMigrateState(autoWaveDefault bool) {
 
 	if loadedV3 {
 		s.rehydrateCertifiedCSVsLocked()
+		if pruneRecs := s.pruneStaleCloseQueueLocked(); len(pruneRecs) > 0 {
+			log.Printf("[scheduler] Pruned %d stale/uncompetitive close_certify WAL entries on startup", len(pruneRecs))
+			s.appendWalBatchLocked(pruneRecs...)
+		}
 		s.recomputeDedupCountsLocked()
 		return
 	}
