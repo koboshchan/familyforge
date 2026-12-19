@@ -1080,13 +1080,56 @@ private:
                     if (job.contains("input_items") && job["input_items"].is_array()) {
                         const auto& items = job["input_items"].arr_val;
                         n_inputs = static_cast<int>(items.size());
+                        const auto closed_set = client_.mirror().get_closed_basins(n);
 
-                        for (const auto& it : items) {
+                        // Prefetch next blob asynchronously for multi-item jobs & overlap blob uploads
+                        struct PendingUpload {
+                            std::future<std::string> bh_fut;
+                            JsonValue entry;
+                            bool beats = false;
+                        };
+                        std::vector<PendingUpload> pending_uploads;
+                        pending_uploads.reserve(items.size());
+
+                        std::future<std::vector<uint8_t>> prefetch_fut;
+                        size_t prefetch_idx = items.size();
+                        auto start_prefetch = [&](size_t idx) {
+                            while (idx < items.size()) {
+                                std::string ih = items[idx]["graph_hash"].as_string();
+                                std::string bh = items[idx]["blob_hash"].as_string();
+                                if (!bh.empty() && (ih.empty() || closed_set.find(ih) == closed_set.end())) {
+                                    prefetch_idx = idx;
+                                    prefetch_fut = std::async(std::launch::async, [this, bh]() {
+                                        return client_.get_blob(bh);
+                                    });
+                                    return;
+                                }
+                                ++idx;
+                            }
+                            prefetch_idx = items.size();
+                        };
+                        if (items.size() > 1) start_prefetch(0);
+
+                        for (size_t item_i = 0; item_i < items.size(); ++item_i) {
+                            const auto& it = items[item_i];
                             if (should_stop() ||
                                 (telemetry_ && (telemetry_->is_paused() || !telemetry_->is_cpu_slot_active(slot_id))) ||
                                 hb.is_canceled() || hb.is_expired()) break;
                             std::string in_hash = it["graph_hash"].as_string();
-                            auto raw_b = client_.get_blob(it["blob_hash"].as_string());
+                            if (!in_hash.empty() && closed_set.find(in_hash) != closed_set.end()) {
+                                continue;
+                            }
+
+                            std::vector<uint8_t> raw_b;
+                            if (prefetch_idx == item_i && prefetch_fut.valid()) {
+                                raw_b = prefetch_fut.get();
+                            } else {
+                                raw_b = client_.get_blob(it["blob_hash"].as_string());
+                            }
+                            if (item_i + 1 < items.size() && prefetch_idx <= item_i) {
+                                start_prefetch(item_i + 1);
+                            }
+
                             Layout p_cand = decode_f64_layout(raw_b.data(), raw_b.size(), n);
                             double L_ref = client_.mirror().get_best_L(n, L_main);
 
@@ -1096,12 +1139,16 @@ private:
                             best_L = std::min(best_L, cl.L_best);
                             if (telemetry_) telemetry_->on_candidate_progress(n, stage, best_L, L_main);
                             std::string gh_out = layout_basin_hash(cl.p_best);
-                            std::string bh_out = client_.upload_blob(encode_f64_layout(cl.p_best), n, "f64", true);
+                            auto encoded_out = encode_f64_layout(cl.p_best);
+                            auto up_fut = std::async(std::launch::async, [this, enc = std::move(encoded_out), n]() {
+                                return client_.upload_blob(enc, n, "f64", true);
+                            });
 
                             NativeCertReport cr;
                             bool beats = false;
-                            // Always run native 106-bit certification check when competitive or beating main
-                            if (cl.L_best < L_main - 1e-10) {
+                            // Run native C++ official MPFR+GMP interval-escalating certification check
+                            // (overlapped with WebSocket blob upload!) whenever competitive or beating main.
+                            if (cl.L_best <= L_main + 1e-4) {
                                 cr = certify_single_candidate_native(n, cl.p_best, L_main);
                                 beats = cr.certified && cr.beats_main;
                             }
@@ -1117,7 +1164,6 @@ private:
                             entry["family"] = ifam;
                             entry["genome"] = it["genome"].as_string();
                             entry["graph_hash"] = gh_out;
-                            entry["blob_hash"] = bh_out;
                             entry["stage"] = STAGE_CLOSE_CERTIFY;
                             entry["closed"] = true;
                             entry["certified_literal"] = cr.certified ? cr.L_literal : "";
@@ -1138,11 +1184,20 @@ private:
                                             slot_id, n, ifam.c_str(),
                                             cr.L_literal.substr(0, 14).c_str(), cr.delta_mm);
                                 std::fflush(stdout);
+                            }
+                            pending_uploads.push_back({std::move(up_fut), std::move(entry), beats});
+                        }
+                        if (prefetch_fut.valid()) {
+                            try { (void)prefetch_fut.get(); } catch (...) {}
+                        }
+                        for (auto& pu : pending_uploads) {
+                            pu.entry["blob_hash"] = pu.bh_fut.get();
+                            if (pu.beats) {
                                 JsonValue single_arr = JsonValue::array();
-                                single_arr.push_back(entry);
+                                single_arr.push_back(pu.entry);
                                 client_.stream_candidates(lease_id, n, fam, STAGE_CLOSE_CERTIFY, single_arr);
                             }
-                            cands_out.push_back(std::move(entry));
+                            cands_out.push_back(std::move(pu.entry));
                         }
                     }
 

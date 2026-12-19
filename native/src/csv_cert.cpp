@@ -1,4 +1,5 @@
 #include "ff_cert.hpp"
+#include "ff_official_checker.hpp"
 
 #include <algorithm>
 #include <array>
@@ -365,9 +366,68 @@ NativeCertReport certify_single_candidate_native(int n, const Layout& p, double 
     }
 
     static constexpr double SAFETY_FACTORS[4] = {1.0, 1.0 + 1e-11, 1.0 + 1e-9, 1.0 + 1e-7};
-    // Interval safety pad in 106-bit dd_t (~1e-28 >> 2^-105)
-    static constexpr double IV_PAD = 1e-15;
 
+    // Primary path: C++ port of the official MPFR+GMP interval-escalating checker
+    // (203-bit MPFR L measurement, float broadphase/SAT, outward-rounded interval
+    // escalation at 169/336/668/1664 bits, and exact rational ties-to-even 50-decimal L).
+    if (official_checker::is_available()) {
+        for (double sf : SAFETY_FACTORS) {
+            std::string csv_candidate = format_final_csv_single(n, p, sf);
+            official_checker::OfficialTask task;
+            task.n = n;
+            task.rows.reserve(static_cast<size_t>(n));
+
+            // Parse exact exported `id,x,y,deg` rows (stripping `s` prefix and converting
+            // `deg` -> 75-digit radians identically to `union.parse_text`)
+            std::istringstream iss(csv_candidate);
+            std::string line;
+            std::getline(iss, line);  // skip `id,x,y,deg`
+            int sid = 0;
+            while (std::getline(iss, line)) {
+                if (line.empty()) continue;
+                size_t c1 = line.find(',');
+                size_t c2 = (c1 == std::string::npos) ? std::string::npos : line.find(',', c1 + 1);
+                size_t c3 = (c2 == std::string::npos) ? std::string::npos : line.find(',', c2 + 1);
+                if (c3 == std::string::npos) break;
+                std::string sx = line.substr(c1 + 1, c2 - (c1 + 1));
+                std::string sy = line.substr(c2 + 1, c3 - (c2 + 1));
+                std::string sdeg = line.substr(c3 + 1);
+                if (!sx.empty() && sx[0] == 's') sx.erase(0, 1);
+                if (!sy.empty() && sy[0] == 's') sy.erase(0, 1);
+                if (!sdeg.empty() && sdeg[0] == 's') sdeg.erase(0, 1);
+                while (!sdeg.empty() && (sdeg.back() == '\r' || sdeg.back() == '\n')) sdeg.pop_back();
+                std::string srad = official_checker::deg_str_to_rad_75(sdeg);
+                task.rows.push_back({std::to_string(sid), std::move(sx), std::move(sy), std::move(srad)});
+                ++sid;
+            }
+            if (static_cast<int>(task.rows.size()) != n) continue;
+
+            auto res = official_checker::evaluate_group(task);
+            if (res.reason != "ok" || res.L.empty()) continue;
+
+            double L_val = std::strtod(res.L.c_str(), nullptr);
+            if (!std::isfinite(L_val) || L_val <= 0.0) continue;
+
+            rep.certified = true;
+            rep.safety_factor = sf;
+            rep.L_double = L_val;
+            rep.L_literal = res.L;
+            rep.L_pandas = res.L;  // `s`-prefixed strings survive whole-file pandas roundtrip verbatim
+            if (main_L > 0.0) {
+                double delta_L = main_L - L_val;
+                rep.beats_main = (delta_L > 2e-15);
+                rep.delta_mm = delta_L * 1000.0;
+                rep.is_dust = (delta_L < 1e-6);
+            }
+            if (rep.beats_main) {
+                rep.csv_text = std::move(csv_candidate);
+            }
+            return rep;
+        }
+        return rep;
+    }
+
+    // Fallback when built without MPFR/GMP development libraries: 106-bit dd_t SAT certifier
     for (double sf : SAFETY_FACTORS) {
         std::vector<dd_t> x(n), y(n), c(n), s(n), h(n);
         dd_t lo_x{1e30, 0.0}, hi_x{-1e30, 0.0}, lo_y{1e30, 0.0}, hi_y{-1e30, 0.0};

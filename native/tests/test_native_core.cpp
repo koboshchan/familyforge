@@ -5,6 +5,7 @@
 #include "ff_geometry.hpp"
 #include "ff_gzip.hpp"
 #include "ff_json.hpp"
+#include "ff_official_checker.hpp"
 #include "ff_sha256.hpp"
 #include "ff_v3_client.hpp"
 #include "ff_win32_ui.hpp"
@@ -72,11 +73,28 @@ int main() {
     FF_CHECK(layout_basin_hash(grid15) == "axis_wall_n0015_k04");
     FF_CHECK(layout_basin_hash(grid15_rattler) == "axis_wall_n0015_k04");
 
-    // 5. 106-bit certifier & CSV formatter on synthetic feasible packing
+    // 5. Certifier & integrated C++ official checker (MPFR+GMP when available) on synthetic feasible packing
     Layout p26 = make_tilted_fixture(26, 1.05, 0.12);
     double L26_init = bounding_extent(p26);
     auto rep26 = certify_single_candidate_native(26, p26, L26_init + 0.01);
     FF_CHECK(rep26.certified && rep26.beats_main && !rep26.csv_text.empty());
+    if (official_checker::is_available()) {
+        official_checker::OfficialTask t1;
+        t1.n = 1;
+        t1.rows.push_back({"0", "0", "0", "0"});
+        auto r1 = official_checker::evaluate_group(t1);
+        FF_CHECK(r1.reason == "ok" && r1.L == ("1." + std::string(50, '0')));
+
+        // Verify intentional overlap rejection in C++ official checker
+        official_checker::OfficialTask t_bad;
+        t_bad.n = 2;
+        t_bad.rows.push_back({"0", "0.0", "0.0", "0.0"});
+        t_bad.rows.push_back({"1", "0.5", "0.0", "0.0"});
+        auto r_bad = official_checker::evaluate_group(t_bad);
+        FF_CHECK(r_bad.reason != "ok" && r_bad.L.empty());
+        std::printf("[test_native_core] Integrated C++ official checker (MPFR+GMP) verified: L26=%s\n",
+                    rep26.L_literal.substr(0, 20).c_str());
+    }
 
     // 6. Content-addressed LocalBlobCache
     auto tmp_cache = std::filesystem::temp_directory_path() / "ff_public_test_cache";

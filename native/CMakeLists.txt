@@ -169,12 +169,15 @@ elseif(FF_ENABLE_CUDA)
     endif()
 endif()
 
+option(FF_ENABLE_OFFICIAL_CHECKER "Use MPFR+GMP native C++ official checker for close_certify certification" ON)
+
 add_library(ff_core STATIC
     src/sha256.cpp
     src/gzip.cpp
     src/json.cpp
     src/geometry.cpp
     src/csv_cert.cpp
+    src/official_checker_lib.cpp
     src/worker_socket.cpp
     src/v3_client.cpp
     src/konig_splice.cpp
@@ -184,6 +187,69 @@ add_library(ff_core STATIC
 )
 target_link_libraries(ff_core PRIVATE CURL::libcurl)
 target_include_directories(ff_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+if(FF_ENABLE_OFFICIAL_CHECKER)
+    set(_ff_mpfr_hints
+        "/opt/homebrew/opt/mpfr"
+        "/usr/local/opt/mpfr"
+        "/opt/homebrew"
+        "/usr/local"
+        "C:/msys64/ucrt64"
+    )
+    set(_ff_gmp_hints
+        "/opt/homebrew/opt/gmp"
+        "/usr/local/opt/gmp"
+        "/opt/homebrew"
+        "/usr/local"
+        "C:/msys64/ucrt64"
+    )
+    find_path(FF_MPFR_INCLUDE_DIR NAMES mpfr.h HINTS ${_ff_mpfr_hints} PATH_SUFFIXES include)
+    find_path(FF_GMP_INCLUDE_DIR NAMES gmp.h HINTS ${_ff_gmp_hints} PATH_SUFFIXES include include/x86_64-linux-gnu)
+    if(WIN32)
+        find_library(FF_MPFR_LIBRARY NAMES libmpfr.dll.a mpfr HINTS ${_ff_mpfr_hints} PATH_SUFFIXES lib)
+        find_library(FF_GMP_LIBRARY NAMES libgmp.dll.a gmp HINTS ${_ff_gmp_hints} PATH_SUFFIXES lib)
+    else()
+        find_library(FF_MPFR_LIBRARY NAMES mpfr HINTS ${_ff_mpfr_hints} PATH_SUFFIXES lib lib/x86_64-linux-gnu)
+        find_library(FF_GMP_LIBRARY NAMES gmp HINTS ${_ff_gmp_hints} PATH_SUFFIXES lib lib/x86_64-linux-gnu)
+    endif()
+
+    if(FF_MPFR_INCLUDE_DIR AND FF_GMP_INCLUDE_DIR AND FF_MPFR_LIBRARY AND FF_GMP_LIBRARY)
+        message(STATUS "FamilyForge Native: Integrated C++ official checker enabled (MPFR=${FF_MPFR_LIBRARY}, GMP=${FF_GMP_LIBRARY})")
+        target_compile_definitions(ff_core PUBLIC FF_HAS_OFFICIAL_CHECKER=1)
+        if(WIN32 AND FF_MPFR_INCLUDE_DIR MATCHES "msys64")
+            # Copy ONLY mpfr.h and gmp.h into an isolated build subdir so MSYS2 MinGW CRT headers
+            # (stdlib.h / _mingw.h / corecrt_wstdio.h) never shadow MSVC's UCRT headers!
+            set(_ff_mpfr_isolated_inc "${CMAKE_CURRENT_BINARY_DIR}/mpfr_inc")
+            file(MAKE_DIRECTORY "${_ff_mpfr_isolated_inc}")
+            configure_file("${FF_MPFR_INCLUDE_DIR}/mpfr.h" "${_ff_mpfr_isolated_inc}/mpfr.h" COPYONLY)
+            configure_file("${FF_GMP_INCLUDE_DIR}/gmp.h" "${_ff_mpfr_isolated_inc}/gmp.h" COPYONLY)
+            target_include_directories(ff_core PRIVATE "${_ff_mpfr_isolated_inc}")
+        else()
+            target_include_directories(ff_core PRIVATE "${FF_MPFR_INCLUDE_DIR}" "${FF_GMP_INCLUDE_DIR}")
+        endif()
+        target_link_libraries(ff_core PUBLIC "${FF_MPFR_LIBRARY}" "${FF_GMP_LIBRARY}")
+        if(MSVC)
+            set_source_files_properties(src/official_checker_lib.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
+        else()
+            set_source_files_properties(src/official_checker_lib.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+        endif()
+
+        # On Windows, copy runtime MPFR/GMP DLLs next to built binaries so workers/tests run standalone.
+        if(WIN32)
+            get_filename_component(_ff_mpfr_libdir "${FF_MPFR_LIBRARY}" DIRECTORY)
+            set(_ff_mpfr_bindir "${_ff_mpfr_libdir}/../bin")
+            set(FF_OFFICIAL_CHECKER_RUNTIME_DLLS "")
+            foreach(_dll "libmpfr-6.dll" "libgmp-10.dll" "libgcc_s_seh-1.dll" "libwinpthread-1.dll")
+                if(EXISTS "${_ff_mpfr_bindir}/${_dll}")
+                    list(APPEND FF_OFFICIAL_CHECKER_RUNTIME_DLLS "${_ff_mpfr_bindir}/${_dll}")
+                    file(COPY "${_ff_mpfr_bindir}/${_dll}" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}")
+                endif()
+            endforeach()
+        endif()
+    else()
+        message(WARNING "FamilyForge Native: MPFR/GMP not found; falling back to 106-bit double-double certifier.")
+    endif()
+endif()
 
 if(WIN32)
     target_link_libraries(ff_core PUBLIC ws2_32 user32 gdi32 comctl32 crypt32 shell32 ole32)

@@ -184,11 +184,20 @@ struct Active4C {
     std::vector<int> wl_i, wl_k, wl_type;
 };
 
+struct Eval4C {
+    std::vector<double> g;
+    std::vector<int> row_ptr;
+    std::vector<int> col_idx;
+    std::vector<double> val;
+};
+
 struct CloseScratch {
     std::vector<double> ct, st;
     std::vector<std::array<std::pair<double, double>, 4>> rk;
     SpatialGrid2D grid;
     std::vector<std::vector<std::pair<int, double>>> col_rows;
+    Active4C cset_buf;
+    Eval4C eval_buf;
 };
 
 CloseScratch& close_scratch() {
@@ -196,13 +205,22 @@ CloseScratch& close_scratch() {
     return cs;
 }
 
-Active4C select_active_constraints_4c(
+void select_active_constraints_4c_into(
+    Active4C& out,
     const Layout& p,
     double ox,
     double oy,
     double side,
     double gap_cut = 0.09) {
-    Active4C out;
+    out.pw_w.clear();
+    out.pw_o.clear();
+    out.pw_ax.clear();
+    out.pw_k.clear();
+    out.pw_sgn.clear();
+    out.wl_i.clear();
+    out.wl_k.clear();
+    out.wl_type.clear();
+
     const int n = static_cast<int>(p.size());
     auto& cs = close_scratch();
     cs.ct.resize(n);
@@ -291,18 +309,9 @@ Active4C select_active_constraints_4c(
             }
         }
     }
-    return out;
 }
 
-struct Eval4C {
-    std::vector<double> g;
-    std::vector<int> row_ptr;
-    std::vector<int> col_idx;
-    std::vector<double> val;
-};
-
-Eval4C eval_g_J_4c(const std::vector<double>& z, int n, const Active4C& cset, bool need_J = true) {
-    Eval4C res;
+void eval_g_J_4c_into(Eval4C& res, const std::vector<double>& z, int n, const Active4C& cset, bool need_J = true) {
     const int mp = static_cast<int>(cset.pw_w.size());
     const int mw = static_cast<int>(cset.wl_i.size());
     const int M = mp + mw;
@@ -329,6 +338,9 @@ Eval4C eval_g_J_4c(const std::vector<double>& z, int n, const Active4C& cset, bo
     }
 
     res.g.resize(M);
+    res.row_ptr.clear();
+    res.col_idx.clear();
+    res.val.clear();
     if (need_J) {
         res.row_ptr.reserve(M + 1);
         res.row_ptr.push_back(0);
@@ -395,6 +407,11 @@ Eval4C eval_g_J_4c(const std::vector<double>& z, int n, const Active4C& cset, bo
             }
         }
     }
+}
+
+Eval4C eval_g_J_4c(const std::vector<double>& z, int n, const Active4C& cset, bool need_J = true) {
+    Eval4C res;
+    eval_g_J_4c_into(res, z, n, cset, need_J);
     return res;
 }
 
@@ -499,8 +516,10 @@ std::optional<std::pair<Layout, double>> superlu_restore_step_0L_cpp(
     z[free_vars] = 0.0; z[free_vars + 1] = 0.0; z[free_vars + 2] = L;
 
     double cut = std::max(5.0 * ov, 2e-6);
-    auto cset = select_active_constraints_4c(q_0L, 0.0, 0.0, L, cut);
-    auto ev = eval_g_J_4c(z, n, cset, true);
+    auto& cs = close_scratch();
+    select_active_constraints_4c_into(cs.cset_buf, q_0L, 0.0, 0.0, L, cut);
+    eval_g_J_4c_into(cs.eval_buf, z, n, cs.cset_buf, true);
+    const auto& ev = cs.eval_buf;
     const int total_rows = static_cast<int>(ev.g.size());
     if (total_rows == 0) return std::nullopt;
 
@@ -516,7 +535,6 @@ std::optional<std::pair<Layout, double>> superlu_restore_step_0L_cpp(
     }
     if (bad.empty() || static_cast<int>(bad.size()) > max_kb) return std::nullopt;
 
-    auto& cs = close_scratch();
     if (static_cast<int>(cs.col_rows.size()) < free_vars) cs.col_rows.resize(free_vars);
 
     std::vector<double> d(free_vars, 0.0), y, M, rhs;
@@ -711,8 +729,10 @@ std::optional<Layout> contact_lp_step_cpp(const Layout& p, double trust) {
     }
     z[3 * n] = lo_x; z[3 * n + 1] = lo_y; z[3 * n + 2] = length;
 
-    auto cset = select_active_constraints_4c(p, lo_x, lo_y, length, cut);
-    auto ev = eval_g_J_4c(z, n, cset, true);
+    auto& cs = close_scratch();
+    select_active_constraints_4c_into(cs.cset_buf, p, lo_x, lo_y, length, cut);
+    eval_g_J_4c_into(cs.eval_buf, z, n, cs.cset_buf, true);
+    const auto& ev = cs.eval_buf;
     if (ev.g.empty()) return std::nullopt;
 
     // Filter rows g < cut and convert -J d <= g - 1e-11
@@ -767,6 +787,7 @@ struct IpmWorkspace {
     std::vector<double> r_sy, r_lz, r_uz, rhs;
     std::vector<double> dx, ds, dy, dzl, dzu;
     std::vector<double> dx_aff, ds_aff, dy_aff, dzl_aff, dzu_aff;
+    detail::NormalCholesky factor;
 };
 IpmWorkspace& ipm_workspace() {
     thread_local IpmWorkspace ws;
@@ -842,7 +863,8 @@ SparseLPResult solve_sparse_box_lp_ipm(
     for (double bi : b) b_scale = std::max(b_scale, std::abs(bi));
     for (double cj : c) c_scale = std::max(c_scale, std::abs(cj));
 
-    detail::NormalCholesky factor(nv, row_ptr, col_idx, val);
+    auto& factor = ws.factor;
+    factor.prepare(nv, row_ptr, col_idx, val);
     bool factored = false;
     auto build_and_solve = [&](const std::vector<double>& rsy,
                                const std::vector<double>& rlz,
@@ -962,7 +984,11 @@ SparseLPResult solve_sparse_box_lp_ipm(
             out.success = true;
             break;
         }
-        if (iter >= 14 && mu <= 1e-10 && max_rp <= 5e-7 * b_scale) {
+        if (iter >= 10 && mu <= 5e-9 && max_rp <= 1e-6 * b_scale && max_rd <= 1e-6 * c_scale) {
+            out.success = true;
+            break;
+        }
+        if (iter >= 8 && tol >= 1e-8 && mu <= 5e-8 && max_rp <= 5e-6 * b_scale && max_rd <= 5e-6 * c_scale) {
             out.success = true;
             break;
         }
@@ -1116,7 +1142,6 @@ std::optional<Layout> phr_alm_prepolish_cpp(
     z[3 * n] = std::min(ext0, L_ref);
 
     std::vector<double> lam_wx(n, 0.0), lam_wy(n, 0.0);
-    std::unordered_map<uint64_t, double> pair_lam;
     double rho = 400.0;
     constexpr double eps = 1e-8;
 
@@ -1124,34 +1149,68 @@ std::optional<Layout> phr_alm_prepolish_cpp(
     double best_L = best_inf.L;
     Layout best_q = best_inf.p;
 
+    // Persistent flat L-BFGS + multiplier workspace (zero heap / hash-table churn across 14 threads)
+    constexpr int M_HIST = 10;
+    struct AlmScratch {
+        std::vector<double> S_flat, Y_flat;
+        std::vector<double> g, d, z_try, g_try, C_v, S_v;
+        SpatialGrid2D grid;
+    };
+    thread_local AlmScratch asc;
+    asc.S_flat.resize(static_cast<size_t>(M_HIST) * D);
+    asc.Y_flat.resize(static_cast<size_t>(M_HIST) * D);
+    asc.g.resize(D);
+    asc.d.resize(D);
+    asc.z_try.resize(D);
+    asc.g_try.resize(D);
+    asc.C_v.resize(n);
+    asc.S_v.resize(n);
+
+    struct PairLamEntry { uint64_t key; double lam; };
+    std::vector<PairLamEntry> pair_lam, next_plam;
+    pair_lam.reserve(static_cast<size_t>(n) * 6u);
+    next_plam.reserve(static_cast<size_t>(n) * 6u);
+
     auto pair_key = [](int a, int b) -> uint64_t {
         return (static_cast<uint64_t>(std::min(a, b)) << 32) | static_cast<uint64_t>(std::max(a, b));
     };
 
+    struct PairItem { int i, j; double lam; };
+    std::vector<PairItem> pairs;
+    pairs.reserve(static_cast<size_t>(n) * 6u);
+    Layout p_cur(n), pv(n);
+
     for (int outer = 0; outer < outer_iters; ++outer) {
-        Layout p_cur(n);
         for (int i = 0; i < n; ++i) p_cur[i] = {z[3 * i], z[3 * i + 1], z[3 * i + 2]};
 
-        struct PairItem { int i, j; double lam; };
-        std::vector<PairItem> pairs;
-        SpatialGrid2D grid;
-        grid.build(p_cur, 1.50);
-        grid.for_each_close_pair(p_cur, 1.48, [&](int i, int j) {
-            auto it = pair_lam.find(pair_key(i, j));
-            pairs.push_back({i, j, (it != pair_lam.end()) ? it->second : 0.0});
+        pairs.clear();
+        asc.grid.build(p_cur, 1.50);
+        asc.grid.for_each_close_pair(p_cur, 1.48, [&](int i, int j) {
+            uint64_t k = pair_key(i, j);
+            double pl = 0.0;
+            if (!pair_lam.empty()) {
+                auto it = std::lower_bound(
+                    pair_lam.begin(), pair_lam.end(), k,
+                    [](const PairLamEntry& e, uint64_t key) { return e.key < key; });
+                if (it != pair_lam.end() && it->key == k) pl = it->lam;
+            }
+            pairs.push_back({i, j, pl});
         });
 
         const double inv_rho = 1.0 / rho;
-        std::vector<double> C_v(n), S_v(n);
+        double* __restrict C_v = asc.C_v.data();
+        double* __restrict S_v = asc.S_v.data();
 
         auto eval_fg = [&](const std::vector<double>& zv, std::vector<double>& g) -> double {
-            g.assign(D, 0.0);
-            double Lv = zv[3 * n];
+            std::memset(g.data(), 0, static_cast<size_t>(D) * sizeof(double));
+            const double* __restrict zp = zv.data();
+            double* __restrict gp = g.data();
+            double Lv = zp[3 * n];
             double E = 0.0;
             double gL = 1.0;
 
             for (int i = 0; i < n; ++i) {
-                double x = zv[3 * i], y = zv[3 * i + 1], a = zv[3 * i + 2];
+                double x = zp[3 * i], y = zp[3 * i + 1], a = zp[3 * i + 2];
                 double C = std::cos(a), S = std::sin(a);
                 C_v[i] = C; S_v[i] = S;
                 double ac = std::abs(C), as_ = std::abs(S);
@@ -1164,17 +1223,20 @@ std::optional<Layout> phr_alm_prepolish_cpp(
 
                 double gc = C / std::max(eps, ac);
                 double gs = S / std::max(eps, as_);
-                g[3 * i] = ((x > 0.0) ? 1.0 : ((x < 0.0) ? -1.0 : 0.0)) * sx;
-                g[3 * i + 1] = ((y > 0.0) ? 1.0 : ((y < 0.0) ? -1.0 : 0.0)) * sy;
-                g[3 * i + 2] = -0.5 * (sx + sy) * (gc * S - gs * C);
+                gp[3 * i] = ((x > 0.0) ? 1.0 : ((x < 0.0) ? -1.0 : 0.0)) * sx;
+                gp[3 * i + 1] = ((y > 0.0) ? 1.0 : ((y < 0.0) ? -1.0 : 0.0)) * sy;
+                gp[3 * i + 2] = -0.5 * (sx + sy) * (gc * S - gs * C);
                 gL -= 0.5 * (sx + sy);
             }
 
-            for (const auto& pr : pairs) {
+            const int npairs = static_cast<int>(pairs.size());
+            const PairItem* __restrict pr_ptr = pairs.data();
+            for (int pidx = 0; pidx < npairs; ++pidx) {
+                const auto& pr = pr_ptr[pidx];
                 int ii = pr.i, jj = pr.j;
-                double dx = zv[3 * ii] - zv[3 * jj];
-                double dy = zv[3 * ii + 1] - zv[3 * jj + 1];
-                if (pr.lam == 0.0 && dx * dx + dy * dy > 2.9142136) continue;
+                double dx = zp[3 * ii] - zp[3 * jj];
+                double dy = zp[3 * ii + 1] - zp[3 * jj + 1];
+                if (pr.lam == 0.0 && dx * dx + dy * dy > 2.005) continue;
                 double ci = C_v[ii], si = S_v[ii], cj = C_v[jj], sj = S_v[jj];
                 double co = ci * cj + si * sj;
                 double so = si * cj - ci * sj;
@@ -1202,46 +1264,51 @@ std::optional<Layout> phr_alm_prepolish_cpp(
                 int owner = (is_u || is_v) ? ii : jj;
                 double torque = 0.5 * ((so / std::max(eps, aso)) * co - (co / std::max(eps, aco)) * so) * sp;
                 double fx = nx * sp, fy = ny * sp;
-                g[3 * ii] -= fx; g[3 * ii + 1] -= fy; g[3 * ii + 2] += torque;
-                g[3 * jj] += fx; g[3 * jj + 1] += fy; g[3 * jj + 2] -= torque;
-                g[3 * owner + 2] -= (dy * nx - dx * ny) * sp;
+                gp[3 * ii] -= fx; gp[3 * ii + 1] -= fy; gp[3 * ii + 2] += torque;
+                gp[3 * jj] += fx; gp[3 * jj + 1] += fy; gp[3 * jj + 2] -= torque;
+                gp[3 * owner + 2] -= (dy * nx - dx * ny) * sp;
             }
-            g[3 * n] = gL;
+            gp[3 * n] = gL;
             return Lv + E;
         };
 
-        // Two-Loop L-BFGS inner solver (history M_HIST = 10)
-        constexpr int M_HIST = 10;
-        std::vector<std::vector<double>> S_hist(M_HIST, std::vector<double>(D, 0.0));
-        std::vector<std::vector<double>> Y_hist(M_HIST, std::vector<double>(D, 0.0));
-        std::vector<double> R_hist(M_HIST, 0.0);
+        double R_hist[M_HIST] = {};
+        double alpha_h[M_HIST] = {};
         int head = 0, hist_cnt = 0;
 
-        std::vector<double> g(D), d(D), z_try(D), g_try(D), alpha_h(M_HIST);
+        auto& g = asc.g;
+        auto& d = asc.d;
+        auto& z_try = asc.z_try;
+        auto& g_try = asc.g_try;
         double f = eval_fg(z, g);
 
         for (int it = 0; it < inner_iters; ++it) {
             double gnorm = 0.0;
-            for (double v : g) gnorm = std::max(gnorm, std::abs(v));
+            for (int j = 0; j < D; ++j) gnorm = std::max(gnorm, std::abs(g[j]));
             if (gnorm < 1e-10) break;
 
-            d = g;
+            std::memcpy(d.data(), g.data(), static_cast<size_t>(D) * sizeof(double));
             int active = std::min(hist_cnt, M_HIST);
             for (int k = 0; k < active; ++k) {
                 int idx = (head - 1 - k + M_HIST * 4) % M_HIST;
+                const double* __restrict Sh = asc.S_flat.data() + static_cast<size_t>(idx) * D;
+                const double* __restrict Yh = asc.Y_flat.data() + static_cast<size_t>(idx) * D;
                 double dot = 0.0;
-                for (int j = 0; j < D; ++j) dot += S_hist[idx][j] * d[j];
+                for (int j = 0; j < D; ++j) dot += Sh[j] * d[j];
                 alpha_h[idx] = R_hist[idx] * dot;
-                for (int j = 0; j < D; ++j) d[j] -= alpha_h[idx] * Y_hist[idx][j];
+                const double ah = alpha_h[idx];
+                for (int j = 0; j < D; ++j) d[j] -= ah * Yh[j];
             }
 
             double gamma = 1.0;
             if (active > 0) {
                 int last = (head - 1 + M_HIST * 4) % M_HIST;
+                const double* __restrict Sh = asc.S_flat.data() + static_cast<size_t>(last) * D;
+                const double* __restrict Yh = asc.Y_flat.data() + static_cast<size_t>(last) * D;
                 double sy = 0.0, yy = 0.0;
                 for (int j = 0; j < D; ++j) {
-                    sy += S_hist[last][j] * Y_hist[last][j];
-                    yy += Y_hist[last][j] * Y_hist[last][j];
+                    sy += Sh[j] * Yh[j];
+                    yy += Yh[j] * Yh[j];
                 }
                 if (yy > 1e-24 && sy > 1e-24) gamma = std::clamp(sy / yy, 1e-8, 10.0);
             } else {
@@ -1251,17 +1318,20 @@ std::optional<Layout> phr_alm_prepolish_cpp(
 
             for (int k = active - 1; k >= 0; --k) {
                 int idx = (head - 1 - k + M_HIST * 4) % M_HIST;
+                const double* __restrict Sh = asc.S_flat.data() + static_cast<size_t>(idx) * D;
+                const double* __restrict Yh = asc.Y_flat.data() + static_cast<size_t>(idx) * D;
                 double dot = 0.0;
-                for (int j = 0; j < D; ++j) dot += Y_hist[idx][j] * d[j];
-                double beta = R_hist[idx] * dot;
-                for (int j = 0; j < D; ++j) d[j] += S_hist[idx][j] * (alpha_h[idx] - beta);
+                for (int j = 0; j < D; ++j) dot += Yh[j] * d[j];
+                double sc = alpha_h[idx] - R_hist[idx] * dot;
+                for (int j = 0; j < D; ++j) d[j] += Sh[j] * sc;
             }
             for (int j = 0; j < D; ++j) d[j] = -d[j];
 
             double gd = 0.0;
             for (int j = 0; j < D; ++j) gd += g[j] * d[j];
             if (gd >= 0.0) {
-                for (int j = 0; j < D; ++j) d[j] = -g[j] * (0.01 / std::max(1.0, gnorm));
+                double sc = -0.01 / std::max(1.0, gnorm);
+                for (int j = 0; j < D; ++j) d[j] = g[j] * sc;
                 gd = 0.0;
                 for (int j = 0; j < D; ++j) gd += g[j] * d[j];
                 hist_cnt = 0;
@@ -1273,11 +1343,13 @@ std::optional<Layout> phr_alm_prepolish_cpp(
                 for (int j = 0; j < D; ++j) z_try[j] = z[j] + step * d[j];
                 double f_try = eval_fg(z_try, g_try);
                 if (std::isfinite(f_try) && f_try <= f + 1e-4 * step * gd) {
+                    double* __restrict Sh = asc.S_flat.data() + static_cast<size_t>(head) * D;
+                    double* __restrict Yh = asc.Y_flat.data() + static_cast<size_t>(head) * D;
                     double sy = 0.0;
                     for (int j = 0; j < D; ++j) {
-                        S_hist[head][j] = z_try[j] - z[j];
-                        Y_hist[head][j] = g_try[j] - g[j];
-                        sy += S_hist[head][j] * Y_hist[head][j];
+                        Sh[j] = z_try[j] - z[j];
+                        Yh[j] = g_try[j] - g[j];
+                        sy += Sh[j] * Yh[j];
                     }
                     if (sy > 1e-20) {
                         R_hist[head] = 1.0 / sy;
@@ -1296,13 +1368,14 @@ std::optional<Layout> phr_alm_prepolish_cpp(
         }
 
         // Update PHR multipliers
-        Layout pv(n);
         double Lv = z[3 * n];
         double max_v = 0.0;
         for (int i = 0; i < n; ++i) {
             pv[i] = {z[3 * i], z[3 * i + 1], z[3 * i + 2]};
             if (!std::isfinite(pv[i].x) || !std::isfinite(pv[i].y) || !std::isfinite(pv[i].a)) return best_q;
-            double h = half_extent(pv[i].a) - 0.5 * Lv;
+            C_v[i] = std::cos(pv[i].a);
+            S_v[i] = std::sin(pv[i].a);
+            double h = 0.5 * (std::abs(C_v[i]) + std::abs(S_v[i])) - 0.5 * Lv;
             double vx = std::abs(pv[i].x) + h;
             double vy = std::abs(pv[i].y) + h;
             lam_wx[i] = std::clamp(lam_wx[i] + rho * vx, 0.0, 1e6);
@@ -1310,15 +1383,15 @@ std::optional<Layout> phr_alm_prepolish_cpp(
             max_v = std::max({max_v, vx, vy});
         }
 
-        std::unordered_map<uint64_t, double> next_plam;
+        next_plam.clear();
         for (const auto& pr : pairs) {
-            double ci = std::cos(pv[pr.i].a), si = std::sin(pv[pr.i].a);
-            double cj = std::cos(pv[pr.j].a), sj = std::sin(pv[pr.j].a);
-            double ov = pair_sat_penetration(pv[pr.i], ci, si, pv[pr.j], cj, sj);
+            double ov = pair_sat_penetration(pv[pr.i], C_v[pr.i], S_v[pr.i], pv[pr.j], C_v[pr.j], S_v[pr.j]);
             max_v = std::max(max_v, ov);
             double upd = std::clamp(pr.lam + rho * ov, 0.0, 1e6);
-            if (upd > 1e-10) next_plam[pair_key(pr.i, pr.j)] = upd;
+            if (upd > 1e-10) next_plam.push_back({pair_key(pr.i, pr.j), upd});
         }
+        std::sort(next_plam.begin(), next_plam.end(),
+                  [](const PairLamEntry& a, const PairLamEntry& b) { return a.key < b.key; });
         pair_lam.swap(next_plam);
 
         auto inf_cur = inflated_layout(pv);
@@ -1372,10 +1445,13 @@ std::optional<Layout> infeasible_corner_sqp_cpp(
         Layout p_cur(n);
         for (int i = 0; i < n; ++i) p_cur[i] = {z[3 * i], z[3 * i + 1], z[3 * i + 2]};
         double cut = std::max(7.25 * rad, 5e-9);
-        auto cset = select_active_constraints_4c(p_cur, z[3 * n], z[3 * n + 1], z[3 * n + 2], cut);
+        auto& cs = close_scratch();
+        select_active_constraints_4c_into(cs.cset_buf, p_cur, z[3 * n], z[3 * n + 1], z[3 * n + 2], cut);
+        const auto& cset = cs.cset_buf;
         if (cset.pw_w.empty() && cset.wl_i.empty()) break;
 
-        auto ev = eval_g_J_4c(z, n, cset, true);
+        eval_g_J_4c_into(cs.eval_buf, z, n, cset, true);
+        const auto& ev = cs.eval_buf;
         std::vector<int> rows;
         std::vector<int64_t> raw_ids;
         const int mp = static_cast<int>(cset.pw_w.size());
@@ -1567,8 +1643,11 @@ std::optional<Layout> sparse_corner_soc_cpp(
         z[3 * n] = 0.0; z[3 * n + 1] = 0.0; z[3 * n + 2] = L_cur;
 
         double cutoff = std::max(7.25 * radius, 5e-9);
-        auto cset = select_active_constraints_4c(q_cur, 0.0, 0.0, L_cur, cutoff);
-        auto ev = eval_g_J_4c(z, n, cset, true);
+        auto& cs = close_scratch();
+        select_active_constraints_4c_into(cs.cset_buf, q_cur, 0.0, 0.0, L_cur, cutoff);
+        const auto& cset = cs.cset_buf;
+        eval_g_J_4c_into(cs.eval_buf, z, n, cset, true);
+        const auto& ev = cs.eval_buf;
 
         std::vector<int> rows, rp_lp = {0}, ci_lp;
         std::vector<double> vv_lp, b_lp;
@@ -1589,7 +1668,8 @@ std::optional<Layout> sparse_corner_soc_cpp(
 
         auto sol = solve_sparse_box_lp_ipm(
             static_cast<int>(rows.size()), nvars, rp_lp, ci_lp, vv_lp, b_lp, c_lp, lb_lp, ub_lp,
-            38, (radius < 2e-6 ? 1e-10 : 2e-9));
+            (restore ? 24 : 30),
+            (restore ? 2e-8 : (radius < 2e-6 ? 5e-10 : 5e-9)));
         if (!sol.success) return std::nullopt;
 
         std::vector<double> d(nvars);
@@ -1607,6 +1687,8 @@ std::optional<Layout> sparse_corner_soc_cpp(
         return out_d;
     };
 
+    int consec_reject = 0;
+    int tiny_gain_streak = 0;
     for (int st = 0; st < steps; ++st) {
         if (elapsed() >= budget_sec) break;
         auto d = direction(p, side, rad, false);
@@ -1621,11 +1703,14 @@ std::optional<Layout> sparse_corner_soc_cpp(
                     tr[i] = {p[i].x + rate * (*d)[i].x, p[i].y + rate * (*d)[i].y, p[i].a + rate * (*d)[i].a};
                 }
                 auto [q, L] = box_0L(tr);
+                // Early skip if even before overlap restoration L didn't improve meaningfully
+                if (L >= side + 2e-4 * rad + 1e-7) continue;
 
-                for (int rs = 0; rs < 5; ++rs) {
+                const int max_rs = (rate < 0.99) ? 3 : 4;
+                for (int rs = 0; rs < max_rs; ++rs) {
                     double ov = std::max(0.0, sat_max_overlap(q));
-                    if (ov < 2e-15 || elapsed() >= budget_sec || ov >= 0.1) break;
-                    if (ov < 2.5e-3) {
+                    if (ov < 2e-15 || elapsed() >= budget_sec || ov >= 0.06) break;
+                    if (ov < 3.5e-3) {
                         if (auto slu = superlu_restore_step_0L_cpp(q, L, ov)) {
                             q = std::move(slu->first);
                             L = slu->second;
@@ -1648,7 +1733,7 @@ std::optional<Layout> sparse_corner_soc_cpp(
                 }
 
                 double leftover = sat_max_overlap(q);
-                if (leftover >= 0.1) {
+                if (leftover >= 0.06) {
                     cap = std::max(floor_rad, std::min(0.65 * cap, 0.8 * rad));
                     continue;
                 }
@@ -1667,9 +1752,16 @@ std::optional<Layout> sparse_corner_soc_cpp(
         }
 
         if (accepted > 0.0) {
+            consec_reject = 0;
             rad = std::min(cap, rad * (accepted > 0.6 ? 2.0 : 0.85));
             if (gain < gain_tol) break;
+            if (gain < 5e-9) {
+                if (++tiny_gain_streak >= 2) break;
+            } else {
+                tiny_gain_streak = 0;
+            }
         } else {
+            if (++consec_reject >= 3) break;
             cap = std::max(floor_rad, std::min(0.65 * cap, 0.8 * rad));
             rad *= 0.2;
         }
@@ -1754,6 +1846,7 @@ CloseResult hybrid_close_candidate_cpp(
     double trust = trust_init;
     double last = bounding_extent(p);
     int consec_fail = 0;
+    int stall_streak = 0;
 
     for (int k = 0; k < max_lp_iters; ++k) {
         double rem = time_budget_sec - elapsed();
@@ -1778,7 +1871,7 @@ CloseResult hybrid_close_candidate_cpp(
         }
 
         if (chosen_inf.min_gap < -5e-5 || chosen_inf.L > last + 1e-5) {
-            static constexpr double RATES[3] = {0.5, 0.25, 0.1};
+            static constexpr double RATES[2] = {0.5, 0.2};
             for (double rate : RATES) {
                 Layout qt(p.size());
                 for (size_t i = 0; i < p.size(); ++i) {
@@ -1798,8 +1891,9 @@ CloseResult hybrid_close_candidate_cpp(
                     chosen_q = std::move(qt);
                     chosen_inf = std::move(itry);
                 }
+                if (chosen_inf.min_gap >= -5e-6 && chosen_inf.L <= last) break;
             }
-            if (chosen_inf.min_gap < -1e-6 && elapsed() < time_budget_sec) {
+            if (chosen_inf.min_gap < -2e-5 && trust > 5e-4 && elapsed() < time_budget_sec) {
                 if (auto q_rep = familyforge_fixed_angle_lp_cpp(chosen_q, std::min(0.025, trust * 1.5))) {
                     auto irep = inflated_layout(*q_rep);
                     if (irep.L < best_L) {
@@ -1816,19 +1910,26 @@ CloseResult hybrid_close_candidate_cpp(
         }
 
         double length = bounding_extent(chosen_q);
+        if (last - length < 1e-7) {
+            if (++stall_streak >= 3) break;
+        } else {
+            stall_streak = 0;
+        }
         if (k > 0 && length > last + 1e-7) trust *= 0.35;
         else if (length > last - 1e-8) trust *= 0.42;
         if (k > 3 && length > L_main + 0.008 && best_L > L_main + 0.004) break;
-        if (trust < 1e-6) break;
+        if (trust < 1e-5) break;
         last = length;
         p = std::move(chosen_q);
         if (k > 14) trust *= 0.37;
     }
 
-    // Stage D: Fast Sparse Corner-SOC
+    // Stage D: Fast Sparse Corner-SOC (adaptive step budget based on proximity to L_main)
     double rem_soc = time_budget_sec - elapsed();
-    if (best_L <= L_main + 0.018 && rem_soc > 0.25) {
-        if (auto q_soc = sparse_corner_soc_cpp(best_p, 28, std::min(6.0, rem_soc))) {
+    if (best_L <= L_main + 0.016 && rem_soc > 0.25) {
+        int soc_steps = (best_L <= L_main + 0.0045) ? 24 : 12;
+        double soc_budget = (best_L <= L_main + 0.0045) ? std::min(5.0, rem_soc) : std::min(2.0, rem_soc);
+        if (auto q_soc = sparse_corner_soc_cpp(best_p, soc_steps, soc_budget)) {
             double ov = sat_max_overlap(*q_soc);
             if (ov < -2e-15) {
                 double e_soc = bounding_extent(*q_soc);
