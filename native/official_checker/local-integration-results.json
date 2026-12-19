@@ -1,0 +1,26 @@
+{
+  "scope": "Local merge-tool integration only. No Squares workflow, official Python metric or publication-check changes.",
+  "native_default": true,
+  "python_fallback": "--python",
+  "tests": {
+    "portable_unittests": {
+      "passed": 8,
+      "failed": 0
+    },
+    "generated_backend_parity": {
+      "cases": 916,
+      "comparison": "exact JSON bytes"
+    },
+    "paired_union_cache_parity": {
+      "cases": 916,
+      "unique_tasks": 909,
+      "comparison": "exact JSON bytes; existing cache sentinel preserved"
+    },
+    "core_evaluate_and_score": "native and Python fallback match unchanged official",
+    "isolated_check_entrypoint": "reports.json, summary.json and meta.json byte-identical; evaluation cache values identical",
+    "isolated_gate_entrypoint": "gate.json, final.csv and certified-union.csv byte-identical",
+    "rebuilt_public_main_literal": "full 1000-group report and details bytes match preserved Python reference",
+    "local_official_files": "all pre-integration SHA256 hashes unchanged"
+  },
+  "limits": "Synthetic integration fixtures and finite real-data differential evidence do not prove universal mathematical equivalence. No private inputs or full reports included."
+}
