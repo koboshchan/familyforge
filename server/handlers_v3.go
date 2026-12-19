@@ -1247,7 +1247,7 @@ func (s *State) handleV3Stats(w http.ResponseWriter, r *http.Request) {
 			diff := bestL - tm.MainL
 			if diff <= -1e-6 {
 				nonDustWins++
-				targetsScoreDelta += (bestL*bestL - tm.MainL*tm.MainL) / float64(n)
+				targetsScoreDelta += diff / math.Sqrt(float64(n))
 			} else if math.Abs(diff) < 1e-6 {
 				exactTies++
 			}

@@ -285,7 +285,7 @@ func (s *State) handlePublicStats(w http.ResponseWriter, r *http.Request) {
 		}
 
 		diff := bestL - mainL
-		scoreDelta := (bestL*bestL - mainL*mainL) / float64(n)
+		scoreDelta := diff / math.Sqrt(float64(n))
 		if diff <= -1e-6 {
 			bestSummary.StrictWins++
 			if status == "certified" {
