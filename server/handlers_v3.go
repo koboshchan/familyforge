@@ -100,7 +100,7 @@ func (s *State) handleV3TargetsSeed(w http.ResponseWriter, r *http.Request) {
 			tm.BasePriority = t.Priority
 		}
 		if len(t.Families) > 0 {
-			tm.Families = append([]string(nil), t.Families...)
+			tm.Families = normalizeFamilySlice(t.Families)
 		}
 		cp := *tm
 		recs = append(recs, walRecord{Op: "target_set", Target: &cp})
@@ -116,7 +116,7 @@ func (s *State) handleV3TargetsSeed(w http.ResponseWriter, r *http.Request) {
 		if stage == "" {
 			stage = StageSqueezeBroad
 		}
-		fam := strings.TrimSpace(js.Family)
+		fam := normalizeFamilyName(js.Family)
 		if fam == "" {
 			fam = "mixed_all"
 		}
@@ -182,30 +182,98 @@ type V3LeaseRequest struct {
 	AllowAutoWave bool                `json:"allow_auto_wave"`
 }
 
+func (s *State) baselineEliteCandidateLocked(n int) (EliteCandidate, bool) {
+	bh := s.BaselineBlobs[n]
+	ml := s.mainLForLocked(n)
+	if bh == "" || ml <= 0 {
+		return EliteCandidate{}, false
+	}
+	shortSHA := s.BaselineSHA
+	if len(shortSHA) > 8 {
+		shortSHA = shortSHA[:8]
+	}
+	return EliteCandidate{
+		N:         n,
+		L:         ml,
+		RawL:      ml,
+		Closed:    true,
+		Family:    "published_main",
+		GraphHash: fmt.Sprintf("main_%s_n%04d", shortSHA, n),
+		BlobHash:  bh,
+	}, true
+}
+
 func (s *State) collectElitesMetaLocked(n, radius, limit int) ([]EliteCandidate, []EliteCandidate) {
 	if limit <= 0 {
 		limit = 8
 	}
-	exact := make([]EliteCandidate, 0, limit)
+	exact := make([]EliteCandidate, 0, limit+1)
+	hasAtOrBelowMain := false
+	mainL := s.mainLForLocked(n)
 	if list, ok := s.V2.Elites[n]; ok {
 		for i := 0; i < len(list) && i < limit; i++ {
-			exact = append(exact, stripEliteForStorage(list[i]))
+			ec := stripEliteForStorage(list[i])
+			exact = append(exact, ec)
+			if mainL > 0 && ec.L <= mainL+1e-11 && ec.BlobHash != "" {
+				hasAtOrBelowMain = true
+			}
 		}
 	}
-	neighbors := make([]EliteCandidate, 0, limit)
-	if radius > 0 {
-		for dn := -radius; dn <= radius; dn++ {
-			if dn == 0 {
-				continue
+	if !hasAtOrBelowMain {
+		if bc, ok := s.baselineEliteCandidateLocked(n); ok {
+			if len(exact) >= limit {
+				exact[limit-1] = bc
+			} else {
+				exact = append(exact, bc)
 			}
-			m := n + dn
-			if m < 1 || m > 1000 {
-				continue
-			}
-			if list, ok := s.V2.Elites[m]; ok && len(list) > 0 {
+		}
+	}
+
+	nbrLimit := limit
+	if nbrLimit < 10 {
+		nbrLimit = 10
+	}
+	neighbors := make([]EliteCandidate, 0, nbrLimit)
+	seenM := map[int]bool{n: true}
+	addDonorM := func(m int) {
+		if m < 2 || m > 1000 || seenM[m] || len(neighbors) >= nbrLimit {
+			return
+		}
+		seenM[m] = true
+		mMainL := s.mainLForLocked(m)
+		if list, ok := s.V2.Elites[m]; ok && len(list) > 0 && list[0].BlobHash != "" {
+			if mMainL <= 0 || list[0].L <= mMainL+1e-9 {
 				neighbors = append(neighbors, stripEliteForStorage(list[0]))
-				if len(neighbors) >= limit {
-					break
+				return
+			}
+		}
+		if bc, ok := s.baselineEliteCandidateLocked(m); ok {
+			neighbors = append(neighbors, bc)
+			return
+		}
+		if list, ok := s.V2.Elites[m]; ok && len(list) > 0 {
+			neighbors = append(neighbors, stripEliteForStorage(list[0]))
+		}
+	}
+
+	if radius > 0 {
+		for d := 1; d <= radius; d++ {
+			addDonorM(n + d)
+			addDonorM(n - d)
+		}
+		addDonorM(n + radius + 1)
+		// Also include cross-shell König & shell-peel donors (mk^2 + s) so remote workers without a local merged.csv get exact shell donors
+		if n >= 9 {
+			m0 := int(math.Floor(math.Sqrt(float64(n))))
+			sRem := n - m0*m0
+			for _, dk := range []int{1, 2, -1, 3} {
+				mk := m0 + dk
+				if mk < 3 {
+					continue
+				}
+				c1 := mk*mk + sRem
+				if c1 > mk*mk && c1 < (mk+1)*(mk+1) && c1 <= 1000 {
+					addDonorM(c1)
 				}
 			}
 		}
@@ -273,7 +341,7 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 	caps := normalizeCapabilities(req.Capabilities, req.DeviceType)
 	famAllow := map[string]bool{}
 	for _, f := range req.Families {
-		if f = strings.TrimSpace(f); f != "" {
+		if f = normalizeFamilyName(f); f != "" {
 			famAllow[f] = true
 		}
 	}
@@ -314,24 +382,28 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 
 	picked, recs := s.leaseV3JobLocked(workerID, caps, famAllow, ttl, req.AllowAutoWave, now)
 	if picked == nil {
-		wi.ActiveStage = ""
-		wi.ActiveN = 0
+		wi.ActiveStage, wi.ActiveN = s.activeWorkerStageLocked(workerID)
 		cpW := *wi
 		s.appendWalLocked(walRecord{Op: "worker_set", Worker: &cpW})
 		seq := s.Events.CurrentSeq()
+		baseSHA := s.BaselineSHA
 		s.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"job":         nil,
-			"queue_empty": true,
-			"reclaimed":   reclaimed,
-			"server_seq":  seq,
+			"job":          nil,
+			"queue_empty":  true,
+			"reclaimed":    reclaimed,
+			"server_seq":   seq,
+			"baseline_sha": baseSHA,
 		})
 		return
 	}
 
 	wi.JobsLeased++
-	wi.ActiveStage = picked.Stage
-	wi.ActiveN = picked.N
+	wi.ActiveStage, wi.ActiveN = s.activeWorkerStageLocked(workerID)
+	if wi.ActiveStage == "" {
+		wi.ActiveStage = picked.Stage
+		wi.ActiveN = picked.N
+	}
 	cpW := *wi
 	recs = append(recs, walRecord{Op: "worker_set", Worker: &cpW})
 	s.appendWalBatchLocked(recs...)
@@ -352,6 +424,7 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 		jobOut.InputItems = append([]CandidateItem(nil), picked.InputItems...)
 	}
 	seq := s.Events.CurrentSeq()
+	baseSHA := s.BaselineSHA
 	s.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -365,6 +438,7 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 		"closed_basins":   closedBasins,
 		"reclaimed":       reclaimed,
 		"server_seq":      seq,
+		"baseline_sha":    baseSHA,
 	})
 }
 
@@ -692,20 +766,16 @@ func (s *State) handleV3Report(w http.ResponseWriter, r *http.Request) {
 	wi.LastSeen = now
 	if req.Complete {
 		wi.JobsCompleted++
-		wi.ActiveStage = ""
-		wi.ActiveN = 0
 	}
+	wi.ActiveStage, wi.ActiveN = s.activeWorkerStageLocked(workerID)
 	if req.Stats != nil {
-		wi.TotalLayouts += req.Stats.Attempts
-		if req.Stats.Throughput > 0 {
-			wi.LastThroughput = req.Stats.Throughput
-		}
+		recordWorkerLayoutsLocked(wi, req.Stats.Attempts, req.Stats.Throughput, now)
 	}
 	cpW := *wi
 	recs = append(recs, walRecord{Op: "worker_set", Worker: &cpW})
 
 	// Update OpStats
-	fam := req.Family
+	fam := normalizeFamilyName(req.Family)
 	if fam == "" {
 		fam = "unknown"
 	}
@@ -901,6 +971,11 @@ func (s *State) handleV3Sync(w http.ResponseWriter, r *http.Request) {
 		"full_resync": fullResync,
 		"events":      events,
 	}
+	s.Lock()
+	if s.BaselineSHA != "" {
+		resp["baseline_sha"] = s.BaselineSHA
+	}
+	s.Unlock()
 
 	if fullResync {
 		s.Lock()
@@ -1110,6 +1185,11 @@ func (s *State) handleV3Stats(w http.ResponseWriter, r *http.Request) {
 		if online {
 			onlineCount++
 		}
+		actStage, actN := s.activeWorkerStageLocked(wi.WorkerID)
+		if actStage == "" {
+			actStage = wi.ActiveStage
+			actN = wi.ActiveN
+		}
 		workersList = append(workersList, map[string]any{
 			"worker_id":       wi.WorkerID,
 			"device_type":     wi.DeviceType,
@@ -1118,9 +1198,9 @@ func (s *State) handleV3Stats(w http.ResponseWriter, r *http.Request) {
 			"jobs_leased":     wi.JobsLeased,
 			"jobs_completed":  wi.JobsCompleted,
 			"total_layouts":   wi.TotalLayouts,
-			"active_stage":    wi.ActiveStage,
-			"active_n":        wi.ActiveN,
-			"last_throughput": wi.LastThroughput,
+			"active_stage":    actStage,
+			"active_n":        actN,
+			"last_throughput": workerEffectiveThroughputLocked(wi, now),
 			"version":         wi.Version,
 			"capabilities":    wi.Capabilities,
 		})
@@ -1261,10 +1341,18 @@ func (s *State) handleV3Stats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	seq := s.Events.CurrentSeq()
+	baseSHA := s.BaselineSHA
+	baseScore := s.BaselineScore
+	baseUpd := s.BaselineUpdatedAt
 	s.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"server_seq": seq,
+		"baseline": map[string]any{
+			"sha":        baseSHA,
+			"score":      baseScore,
+			"updated_at": baseUpd,
+		},
 		"queues": map[string]any{
 			"stages":               stages,
 			"refine_buffer_items":  refineItems,

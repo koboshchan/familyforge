@@ -334,6 +334,91 @@ std::filesystem::path resolve_merged_csv_path(const std::filesystem::path& p) {
     return p;
 }
 
+class SharedMainBank {
+public:
+    explicit SharedMainBank(MainBank initial = {}, std::string initial_sha = "")
+        : ptr_(std::make_shared<MainBank>(std::move(initial))), sha_(std::move(initial_sha)) {}
+
+    std::shared_ptr<const MainBank> get() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return ptr_;
+    }
+
+    std::string sha() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return sha_;
+    }
+
+    double official_score() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return ptr_ ? ptr_->official_score : 0.0;
+    }
+
+    bool empty() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return !ptr_ || ptr_->layouts.empty();
+    }
+
+    void update(MainBank next_bank, std::string next_sha) {
+        auto sp = std::make_shared<MainBank>(std::move(next_bank));
+        std::lock_guard<std::mutex> lk(mu_);
+        ptr_ = std::move(sp);
+        if (!next_sha.empty()) sha_ = std::move(next_sha);
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::shared_ptr<const MainBank> ptr_;
+    std::string sha_;
+};
+
+bool sync_baseline_from_server_if_needed(
+    FamilyForgeV3Client& client,
+    SharedMainBank& shared_bank,
+    const std::filesystem::path& ckpt_dir,
+    const JsonValue* pre_fetched_stats = nullptr) {
+    try {
+        JsonValue st = pre_fetched_stats ? *pre_fetched_stats : client.get_stats();
+        std::string srv_sha;
+        double srv_score = 0.0;
+        if (st.contains("baseline") && st["baseline"].is_object()) {
+            srv_sha = st["baseline"]["sha"].as_string();
+            srv_score = st["baseline"]["score"].as_double(0.0);
+        }
+        std::string cur_sha = shared_bank.sha();
+        double cur_score = shared_bank.official_score();
+        bool need_dl = shared_bank.empty();
+        if (!srv_sha.empty() && srv_sha != cur_sha) {
+            if (cur_sha.empty() && cur_score > 0.0 && srv_score > 0.0 && std::abs(cur_score - srv_score) < 1e-9) {
+                shared_bank.update(*shared_bank.get(), srv_sha);
+                return false;
+            }
+            need_dl = true;
+        } else if (srv_score > 0.1 && cur_score > 0.1 && srv_score < cur_score - 1e-9) {
+            need_dl = true;
+        }
+        if (!need_dl) return false;
+
+        std::filesystem::path cache_csv = ckpt_dir / "baseline_merged.csv";
+        std::string got_sha;
+        if (!client.fetch_baseline_merged_csv(cache_csv, &got_sha)) {
+            return false;
+        }
+        if (got_sha.empty()) got_sha = srv_sha;
+        MainBank loaded = load_main_merged_csv(cache_csv.string());
+        if (loaded.layouts.empty()) return false;
+        double new_sc = loaded.official_score;
+        size_t n_grp = loaded.layouts.size();
+        shared_bank.update(std::move(loaded), got_sha);
+        std::printf("[v3-native] Synced %zu-group baseline from server (sha=%s, score=%.12f)\n",
+                    n_grp, got_sha.substr(0, 8).c_str(), new_sc);
+        std::fflush(stdout);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 void seed_server_targets_if_needed(
     FamilyForgeV3Client& client,
     const MainBank& bank,
@@ -376,13 +461,15 @@ public:
         FamilyForgeV3Client& client,
         LocalCheckpointManager& ckpt,
         const WorkerPlan& plan,
-        const MainBank& bank,
+        SharedMainBank& shared_bank,
         const WorkerArgs& args,
-        WorkerTelemetry* telemetry = nullptr)
+        WorkerTelemetry* telemetry = nullptr,
+        FamilyForgeV3Client* dedicated_gpu_client = nullptr)
         : client_(client),
+          gpu_client_(dedicated_gpu_client ? *dedicated_gpu_client : client),
           ckpt_(ckpt),
           plan_(plan),
-          bank_(bank),
+          shared_bank_(shared_bank),
           args_(args),
           telemetry_(telemetry) {}
 
@@ -426,13 +513,19 @@ public:
         }
 
         std::vector<std::string> remaining;
+        std::vector<std::string> remaining_gpu;
         {
             std::lock_guard<std::mutex> lk(mu_);
             remaining.assign(active_leases_.begin(), active_leases_.end());
             active_leases_.clear();
+            remaining_gpu.assign(active_gpu_leases_.begin(), active_gpu_leases_.end());
+            active_gpu_leases_.clear();
         }
         for (const auto& lid : remaining) {
             client_.release_lease(lid);
+        }
+        for (const auto& lid : remaining_gpu) {
+            gpu_client_.release_lease(lid);
         }
         client_.stop_background_sync();
 #ifdef _WIN32
@@ -488,16 +581,18 @@ private:
         if (claimed_jobs_ > 0) --claimed_jobs_;
     }
 
-    void track_lease(const std::string& lid) {
+    void track_lease(const std::string& lid, bool is_gpu = false) {
         if (lid.empty()) return;
         std::lock_guard<std::mutex> lk(mu_);
-        active_leases_.insert(lid);
+        if (is_gpu) active_gpu_leases_.insert(lid);
+        else active_leases_.insert(lid);
     }
 
-    void untrack_lease(const std::string& lid) {
+    void untrack_lease(const std::string& lid, bool is_gpu = false) {
         if (lid.empty()) return;
         std::lock_guard<std::mutex> lk(mu_);
-        active_leases_.erase(lid);
+        if (is_gpu) active_gpu_leases_.erase(lid);
+        else active_leases_.erase(lid);
     }
 
     void record_done(bool is_gpu, int wins) {
@@ -516,16 +611,16 @@ private:
         ++finished_threads_;
     }
 
-    double get_main_L(int n, const JsonValue& job) const {
+    double get_main_L(int n, const JsonValue& job, const MainBank& bank) const {
         double jm = job["main_L"].as_double(0.0);
         if (jm > 0.0) return jm;
-        auto it = bank_.sides.find(n);
-        if (it != bank_.sides.end()) return it->second;
+        auto it = bank.sides.find(n);
+        if (it != bank.sides.end()) return it->second;
         return std::ceil(std::sqrt(static_cast<double>(n)));
     }
 
-    std::vector<Layout> gather_parents(int n, const JsonValue& lease_resp) {
-        std::vector<Layout> parents = client_.fetch_parent_arrays(n, lease_resp, 8);
+    std::vector<Layout> gather_parents(int n, const JsonValue& lease_resp, FamilyForgeV3Client& cl, const MainBank& bank) {
+        std::vector<Layout> parents = cl.fetch_parent_arrays(n, lease_resp, 10);
         auto loc = ckpt_.load_elites(n, 2, 6);
         for (auto& p : loc) parents.push_back(std::move(p));
 
@@ -547,8 +642,8 @@ private:
         std::unordered_set<int> seen;
         for (int kid : donor_ns) {
             if (kid >= 2 && seen.insert(kid).second) {
-                auto it = bank_.layouts.find(kid);
-                if (it != bank_.layouts.end()) {
+                auto it = bank.layouts.find(kid);
+                if (it != bank.layouts.end()) {
                     parents.push_back(it->second);
                     if (parents.size() >= 24) break;
                 }
@@ -557,11 +652,23 @@ private:
         return parents;
     }
 
+    void maybe_hot_reload_baseline() {
+        std::string srv_sha = client_.mirror().baseline_sha();
+        if (srv_sha.empty()) srv_sha = gpu_client_.mirror().baseline_sha();
+        if (!srv_sha.empty() && srv_sha != shared_bank_.sha()) {
+            std::unique_lock<std::mutex> lk(baseline_reload_mu_, std::try_to_lock);
+            if (lk.owns_lock() && srv_sha != shared_bank_.sha()) {
+                sync_baseline_from_server_if_needed(client_, shared_bank_, args_.checkpoint_dir);
+            }
+        }
+    }
+
     std::optional<PrefetchedGpuJob> prefetch_gpu_lease() {
         if (!try_claim_job_slot()) return std::nullopt;
+        maybe_hot_reload_baseline();
         JsonValue resp;
         try {
-            resp = client_.lease_job(plan_.gpu_caps, args_.families, args_.lease_ttl_sec, args_.allow_auto_wave);
+            resp = gpu_client_.lease_job(plan_.gpu_caps, args_.families, args_.lease_ttl_sec, args_.allow_auto_wave);
         } catch (...) {
             refund_job_slot();
             throw;
@@ -572,37 +679,48 @@ private:
         }
 
         std::string lease_id = resp["lease_id"].as_string();
-        track_lease(lease_id);
+        track_lease(lease_id, true);
 
         const JsonValue& job = resp["job"];
         int n = static_cast<int>(job["n"].as_int());
         std::string stage = job["stage"].as_string();
+        double best_L_ctx = resp["best_L"].as_double(0.0);
+        if (best_L_ctx > 0.0) client_.mirror().update_best_L(n, best_L_ctx);
+        auto bank_ptr = shared_bank_.get();
+        const MainBank& bank = *bank_ptr;
 
         PrefetchedGpuJob out;
         out.resp = resp;
         try {
             if (stage == STAGE_SQUEEZE_REFINE) {
                 if (job.contains("input_items") && job["input_items"].is_array()) {
-                    for (const auto& it : job["input_items"].arr_val) {
-                        std::string bh = it["blob_hash"].as_string();
-                        auto raw = client_.get_blob(bh);
-                        out.refine_inputs.push_back(decode_f64_layout(raw.data(), raw.size(), n));
+                    const auto& arr = job["input_items"].arr_val;
+                    std::vector<std::string> hashes;
+                    hashes.reserve(arr.size());
+                    out.refine_items.reserve(arr.size());
+                    for (const auto& it : arr) {
+                        hashes.push_back(it["blob_hash"].as_string());
                         out.refine_items.push_back(it);
+                    }
+                    auto raws = gpu_client_.get_blobs_parallel(hashes, 8);
+                    out.refine_inputs.reserve(raws.size());
+                    for (const auto& raw : raws) {
+                        out.refine_inputs.push_back(decode_f64_layout(raw.data(), raw.size(), n));
                     }
                 }
             } else {
                 std::string seed_bh = job["seed_blob_hash"].as_string();
                 if (!seed_bh.empty()) {
-                    auto raw = client_.get_blob(seed_bh);
+                    auto raw = gpu_client_.get_blob(seed_bh);
                     out.seed_pack = decode_f32_pack(raw.data(), raw.size(), n);
                 } else {
-                    out.parents = gather_parents(n, resp);
+                    out.parents = gather_parents(n, resp, gpu_client_, bank);
                     out.parent_count = static_cast<int>(out.parents.size());
                     std::string fam = job["family"].as_string();
                     if (fam.empty()) fam = "mixed_all";
                     std::string gen_fam = (fam == "cross_elite_graft") ? "motif_param_evolve" : fam;
                     uint64_t seed = static_cast<uint64_t>(std::max<int64_t>(1, job["seed"].as_int(1)));
-                    double L_main = get_main_L(n, job);
+                    double L_main = get_main_L(n, job, bank);
                     double L_ref = client_.mirror().get_best_L(n, L_main);
                     CudaGPUProfile prof_est = derive_cuda_profile_for_n(plan_.gpu_profile, n, args_.batch_size);
                     int job_B = static_cast<int>(job["batch_size"].as_int(0));
@@ -610,15 +728,15 @@ private:
                     int K_init = std::min(B, 64);
                     auto [gen_p, gen_g] = generate_family_batch_cpu(
                         gen_fam, n, L_ref, K_init, seed, out.parents,
-                        bank_.layouts.empty() ? nullptr : &bank_);
+                        bank.layouts.empty() ? nullptr : &bank);
                     out.seed_pack = std::move(gen_p);
                     out.seed_genomes = std::move(gen_g);
                     out.parents.clear();
                 }
             }
         } catch (...) {
-            client_.release_lease(lease_id);
-            untrack_lease(lease_id);
+            gpu_client_.release_lease(lease_id);
+            untrack_lease(lease_id, true);
             refund_job_slot();
             throw;
         }
@@ -658,8 +776,8 @@ private:
                             auto pref = next_future.get();
                             if (pref.has_value()) {
                                 std::string lid = pref->resp["lease_id"].as_string();
-                                client_.release_lease(lid);
-                                untrack_lease(lid);
+                                gpu_client_.release_lease(lid);
+                                untrack_lease(lid, true);
                                 refund_job_slot();
                             }
                         } catch (...) {}
@@ -703,7 +821,9 @@ private:
                 if (fam.empty()) fam = "mixed_all";
                 std::string stage = job["stage"].as_string();
                 uint64_t seed = static_cast<uint64_t>(std::max<int64_t>(1, job["seed"].as_int(1)));
-                double L_main = get_main_L(n, job);
+                auto bank_ptr = shared_bank_.get();
+                const MainBank& bank = *bank_ptr;
+                double L_main = get_main_L(n, job, bank);
                 double L_ref = client_.mirror().get_best_L(n, L_main);
                 if (telemetry_) {
                     double known_L = client_.mirror().get_best_L(n, 0.0);
@@ -733,14 +853,14 @@ private:
                 try {
                     CudaGPUProfile prof = derive_cuda_profile_for_n(plan_.gpu_profile, n, args_.batch_size);
                     V3LeaseHeartbeater hb(
-                        &client_, lease_id, n,
+                        &gpu_client_, lease_id, n,
                         std::min(60.0, std::max(20.0, args_.lease_ttl_sec / 4.0)),
                         args_.lease_ttl_sec);
 
                     if (stage == STAGE_SQUEEZE_REFINE) {
                         if (fetched->refine_inputs.empty()) {
-                            client_.release_lease(lease_id);
-                            untrack_lease(lease_id);
+                            gpu_client_.release_lease(lease_id);
+                            untrack_lease(lease_id, true);
                             refund_job_slot();
                             continue;
                         }
@@ -792,7 +912,7 @@ private:
                             int K_init = std::min(B, 64);
                             auto [gen_p, gen_g] = generate_family_batch_cpu(
                                 gen_fam, n, L_ref, K_init, seed, fetched->parents,
-                                bank_.layouts.empty() ? nullptr : &bank_);
+                                bank.layouts.empty() ? nullptr : &bank);
                             pack = std::move(gen_p);
                             pack_genomes = std::move(gen_g);
                             src_note = "parents=" + std::to_string(fetched->parents.size()) +
@@ -822,16 +942,16 @@ private:
                         for (int i = 0; i < B; ++i) {
                             genomes[i] = pack_genomes.empty() ? fam : pack_genomes[i % pack_genomes.size()];
                         }
-                        max_emit = 16;
+                        max_emit = 6;
                     }
 
                     hb_dead = hb.is_expired() || hb.is_canceled();
                 } catch (const std::exception& gpu_exc) {
                     std::fprintf(stderr, "[gpu:%s] job exception on n=%d: %s\n", stage.c_str(), n, gpu_exc.what());
                     std::fflush(stderr);
-                    client_.release_lease(lease_id);
+                    gpu_client_.release_lease(lease_id);
                     if (telemetry_) telemetry_->on_job_aborted(n, stage);
-                    untrack_lease(lease_id);
+                    untrack_lease(lease_id, true);
                     refund_job_slot();
                     if (pending_upload.valid()) {
                         try { pending_upload.get(); } catch (...) {}
@@ -854,7 +974,7 @@ private:
 
                 if (hb_dead) {
                     if (telemetry_) telemetry_->on_job_aborted(n, stage);
-                    untrack_lease(lease_id);
+                    untrack_lease(lease_id, true);
                     refund_job_slot();
                     continue;
                 }
@@ -864,10 +984,14 @@ private:
                 std::unordered_set<std::string> seen_local;
                 std::vector<std::pair<Layout, JsonValue>> survivors;
                 int local_dedup_skip = 0;
+                const double s1_emit_cutoff = (stage == STAGE_SQUEEZE_BROAD && L_ref > 0.0)
+                    ? (L_ref + 0.045 + 0.0018 * std::sqrt(static_cast<double>(n)))
+                    : 1e300;
 
                 for (size_t ri = 0; ri < L_top.size(); ++ri) {
                     double Lv = L_top[ri];
                     if (!std::isfinite(Lv) || Lv > 1e100) continue;
+                    if (stage == STAGE_SQUEEZE_BROAD && !survivors.empty() && Lv > s1_emit_cutoff) break;
                     std::string gh = layout_basin_hash(p_top[ri]);
                     if (seen_local.count(gh) || known_closed.count(gh)) {
                         if (known_closed.count(gh)) ++local_dedup_skip;
@@ -954,11 +1078,11 @@ private:
                             JsonValue cands = JsonValue::array();
                             detail::upload_survivors(surv.size(), [&](size_t i) {
                                 auto& pr = surv[i];
-                                pr.second["blob_hash"] = client_.upload_blob(encode_f64_layout(pr.first), n, "f64", true);
+                                pr.second["blob_hash"] = gpu_client_.upload_blob(encode_f64_layout(pr.first), n, "f64", true);
                             });
                             for (auto& pr : surv) cands.push_back(std::move(pr.second));
                             uploaded = tick();
-                            auto rep = client_.report_job(lease_id, n, fam, stage, cands, st, true);
+                            auto rep = gpu_client_.report_job(lease_id, n, fam, stage, cands, st, true);
                             success = true;
                             std::printf("[gpu:%s] n=%d fam=%s B=%lld (%s) best_L=%.6f (vs %.6f) | %.0f/s in %.2fs sync_dedup=%d -> downstream=%lld\n",
                                         stage.c_str(), n, fam.c_str(),
@@ -972,10 +1096,10 @@ private:
                             std::fflush(stdout);
                         } catch (const std::exception& exc) {
                             std::fprintf(stderr, "[gpu:%s] report error on n=%d: %s\n", stage.c_str(), n, exc.what());
-                            client_.release_lease(lease_id);
+                            gpu_client_.release_lease(lease_id);
                             if (telemetry_) telemetry_->on_job_aborted(n, stage);
                         }
-                        untrack_lease(lease_id);
+                        untrack_lease(lease_id, true);
                         if (trace->is_open() && dispatch < 300) {
                             *trace << start << ',' << stage << ',' << n << ',' << st["attempts"].as_int()
                                    << ',' << surv.size() << ',' << ready-start << ',' << launch-ready
@@ -1008,8 +1132,8 @@ private:
                 auto pref = next_future.get();
                 if (pref.has_value()) {
                     std::string lid = pref->resp["lease_id"].as_string();
-                    client_.release_lease(lid);
-                    untrack_lease(lid);
+                    gpu_client_.release_lease(lid);
+                    untrack_lease(lid, true);
                 }
             } catch (...) {}
         }
@@ -1059,7 +1183,10 @@ private:
             if (fam.empty()) fam = "mixed_all";
             std::string stage = job["stage"].as_string();
             uint64_t seed = static_cast<uint64_t>(std::max<int64_t>(1, job["seed"].as_int(1)));
-            double L_main = get_main_L(n, job);
+            maybe_hot_reload_baseline();
+            auto bank_ptr = shared_bank_.get();
+            const MainBank& bank = *bank_ptr;
+            double L_main = get_main_L(n, job, bank);
             auto t0 = std::chrono::steady_clock::now();
             if (telemetry_) {
                 telemetry_->on_job_started(n, stage, L_main, client_.mirror().get_best_L(n, 0.0));
@@ -1251,13 +1378,13 @@ private:
                 } else if (stage == STAGE_FAMILY_SEARCH) {
                     int pack_sz = static_cast<int>(job["batch_size"].as_int(64));
                     if (pack_sz <= 0 || pack_sz > 256) pack_sz = 64;
-                    auto parents = gather_parents(n, resp);
+                    auto parents = gather_parents(n, resp, client_, bank);
                     auto known = client_.mirror().get_closed_basins(n);
                     double best_L_live = client_.mirror().get_best_L(n, L_main);
 
                     auto res_fs = run_cpu_family_search_cpp(
                         n, fam, L_main, best_L_live, seed, pack_sz, parents, known,
-                        bank_.layouts.empty() ? nullptr : &bank_,
+                        bank.layouts.empty() ? nullptr : &bank,
                         2, 20, fast_closer);
 
                     if (hb.is_expired() || hb.is_canceled() || should_stop() ||
@@ -1368,15 +1495,18 @@ private:
     }
 
     FamilyForgeV3Client& client_;
+    FamilyForgeV3Client& gpu_client_;
     LocalCheckpointManager& ckpt_;
     WorkerPlan plan_;
-    const MainBank& bank_;
+    SharedMainBank& shared_bank_;
     WorkerArgs args_;
     WorkerTelemetry* telemetry_ = nullptr;
 
     std::atomic<bool> stop_{false};
     std::mutex mu_;
+    std::mutex baseline_reload_mu_;
     std::set<std::string> active_leases_;
+    std::set<std::string> active_gpu_leases_;
     int claimed_jobs_ = 0;
     int completed_jobs_ = 0;
     int gpu_jobs_ = 0;
@@ -1732,11 +1862,16 @@ int entry_main(int argc, char** argv) {
         }
 #endif
 
-        MainBank bank;
+        MainBank initial_bank;
         auto csv_path = resolve_merged_csv_path(args.merged_csv);
+        std::filesystem::path cached_base_csv = args.checkpoint_dir / "baseline_merged.csv";
         if (std::filesystem::exists(csv_path)) {
-            bank = load_main_merged_csv(csv_path.string());
+            initial_bank = load_main_merged_csv(csv_path.string());
+        } else if (std::filesystem::exists(cached_base_csv)) {
+            try { initial_bank = load_main_merged_csv(cached_base_csv.string()); } catch (...) {}
         }
+        auto shared_bank_ptr = std::make_shared<SharedMainBank>(std::move(initial_bank));
+        SharedMainBank& shared_bank = *shared_bank_ptr;
 
         JsonValue primary_caps = !plan.gpu_roles.empty() ? plan.gpu_caps : plan.cpu_caps;
 
@@ -1760,7 +1895,7 @@ int entry_main(int argc, char** argv) {
             hooks.role_label = eff_role;
             hooks.has_gpu = plan.has_gpu && !plan.gpu_roles.empty();
             hooks.gpu_device_id = plan.gpu_profile.device_id;
-            hooks.initial_main_score = (bank.official_score > 0.1) ? bank.official_score : 22.06121074;
+            hooks.initial_main_score = (shared_bank.official_score() > 0.1) ? shared_bank.official_score() : 22.05629376;
             hooks.on_cpu_threads_changed = [](int new_threads) {
                 SavedUiSettings s = load_ui_settings();
                 s.cpu_workers = new_threads;
@@ -1786,8 +1921,10 @@ int entry_main(int argc, char** argv) {
 
             struct RunningUiSession {
                 std::shared_ptr<WorkerTelemetry> tel_ptr;
+                std::shared_ptr<SharedMainBank> sb_ptr;
                 LocalCheckpointManager ckpt;
                 FamilyForgeV3Client client;
+                std::unique_ptr<FamilyForgeV3Client> gpu_client_owner;
                 NativeWorkerRunner runner;
                 std::atomic<bool> poll_stop{false};
                 std::thread worker_thread;
@@ -1797,24 +1934,29 @@ int entry_main(int argc, char** argv) {
                     const WorkerArgs& a,
                     const std::string& tok,
                     const WorkerPlan& pl,
-                    const MainBank& bk,
+                    std::shared_ptr<SharedMainBank> sb,
                     const JsonValue& caps,
                     std::shared_ptr<WorkerTelemetry> tel)
                     : tel_ptr(std::move(tel)),
+                      sb_ptr(std::move(sb)),
                       ckpt(a.checkpoint_dir),
                       client(a.server_url, tok, a.checkpoint_dir, a.worker_id, pl.device_label, caps),
-                      runner(client, ckpt, pl, bk, a, tel_ptr.get()) {}
+                      gpu_client_owner((!pl.gpu_roles.empty() && pl.has_gpu)
+                          ? std::make_unique<FamilyForgeV3Client>(a.server_url, tok, a.checkpoint_dir, a.worker_id, pl.device_label, caps)
+                          : nullptr),
+                      runner(client, ckpt, pl, *sb_ptr, a, tel_ptr.get(), gpu_client_owner.get()) {}
             };
 
             hooks.start_worker_session = [&](const std::string& tok, std::shared_ptr<WorkerTelemetry> tel) -> std::function<void()> {
-                auto sess = std::make_shared<RunningUiSession>(args, tok, plan, bank, primary_caps, tel);
-                if (args.seed_targets_if_empty && !bank.layouts.empty()) {
-                    try { seed_server_targets_if_needed(sess->client, bank); } catch (...) {}
+                auto sess = std::make_shared<RunningUiSession>(args, tok, plan, shared_bank_ptr, primary_caps, tel);
+                sync_baseline_from_server_if_needed(sess->client, *sess->sb_ptr, args.checkpoint_dir);
+                if (args.seed_targets_if_empty && !sess->sb_ptr->empty()) {
+                    try { seed_server_targets_if_needed(sess->client, *sess->sb_ptr->get()); } catch (...) {}
                 }
                 sess->worker_thread = std::thread([sess]() {
                     try { (void)sess->runner.run(); } catch (...) {}
                 });
-                sess->stats_thread = std::thread([sess]() {
+                sess->stats_thread = std::thread([sess, ckpt_dir = args.checkpoint_dir]() {
                     auto& t = *sess->tel_ptr;
                     while (!sess->poll_stop.load() && !t.quit_requested() && !t.logout_requested()) {
                         for (int i = 0; i < 40; ++i) {
@@ -1824,6 +1966,7 @@ int entry_main(int argc, char** argv) {
                         try {
                             JsonValue st = sess->client.get_stats();
                             t.apply_server_stats(st);
+                            sync_baseline_from_server_if_needed(sess->client, *sess->sb_ptr, ckpt_dir, &st);
                         } catch (...) {}
                     }
                 });
@@ -1864,8 +2007,16 @@ int entry_main(int argc, char** argv) {
             throw std::runtime_error("FamilyForge v3 server health check failed: " + args.server_url);
         }
 
-        if (args.seed_targets_if_empty && !bank.layouts.empty()) {
-            seed_server_targets_if_needed(client, bank);
+        sync_baseline_from_server_if_needed(client, shared_bank, args.checkpoint_dir);
+        if (args.seed_targets_if_empty && !shared_bank.empty()) {
+            seed_server_targets_if_needed(client, *shared_bank.get());
+        }
+
+        std::unique_ptr<FamilyForgeV3Client> gpu_client_owner;
+        if (!plan.gpu_roles.empty() && plan.has_gpu) {
+            gpu_client_owner = std::make_unique<FamilyForgeV3Client>(
+                args.server_url, args.auth_token, args.checkpoint_dir,
+                args.worker_id, plan.device_label, primary_caps);
         }
 
         auto join_roles = [](const std::vector<std::string>& r) {
@@ -1878,7 +2029,7 @@ int entry_main(int argc, char** argv) {
         };
 
         std::printf("[v3-native] Connected to %s as %s\n"
-                    "            GPU roles=%s (%s) | CPU roles=%s (%d threads / %d cores) | main_bank=%zu\n",
+                    "            GPU roles=%s (%s) | CPU roles=%s (%d threads / %d cores) | main_bank=%zu (score=%.9f)\n",
                     args.server_url.c_str(),
                     args.worker_id.c_str(),
                     join_roles(plan.gpu_roles).c_str(),
@@ -1886,10 +2037,11 @@ int entry_main(int argc, char** argv) {
                     join_roles(plan.cpu_roles).c_str(),
                     plan.cpu_workers,
                     plan.total_cores,
-                    bank.layouts.size());
+                    shared_bank.get()->layouts.size(),
+                    shared_bank.official_score());
         std::fflush(stdout);
 
-        NativeWorkerRunner runner(client, ckpt, plan, bank, args);
+        NativeWorkerRunner runner(client, ckpt, plan, shared_bank, args, nullptr, gpu_client_owner.get());
         JsonValue summary = runner.run();
         std::printf("[v3-native] Summary: %s\n", summary.dump().c_str());
         std::fflush(stdout);

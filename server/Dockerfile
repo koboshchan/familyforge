@@ -4,7 +4,7 @@ COPY go.mod go.sum *.go ./
 RUN go test -v ./... && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/familyforge-server .
 
 FROM alpine:latest
-RUN mkdir -p /data
+RUN apk add --no-cache ca-certificates && mkdir -p /data
 COPY --from=builder /out/familyforge-server /usr/local/bin/familyforge-server
 VOLUME ["/data"]
 EXPOSE 18379

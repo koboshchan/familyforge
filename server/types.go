@@ -17,6 +17,8 @@ const (
 	BackpressureMaxRefine  = 2048
 	BackpressureMaxClose   = 192
 	MaxPendingClosePerN    = 12
+	MaxBasinsPerN          = 1024
+	ThroughputWindowSec    = 30.0
 	HighFP64ThresholdTFLOP = 2.5 // A100 (9.7), V100 (7.8), H100 (34) vs L4/T4/4070S (<0.6)
 	OnlineWindowSec        = 420 // > v2 225s heartbeat interval (900s TTL / 4) so active Colab v2 workers stay online
 )
@@ -121,6 +123,11 @@ type WorkerCapabilities struct {
 	PreferredBatch map[string]int `json:"preferred_batch,omitempty"`
 }
 
+type LayoutSample struct {
+	At           time.Time
+	TotalLayouts int64
+}
+
 type WorkerInfo struct {
 	WorkerID       string              `json:"worker_id"`
 	DeviceType     string              `json:"device_type"`
@@ -133,6 +140,8 @@ type WorkerInfo struct {
 	ActiveN        int                 `json:"active_n,omitempty"`
 	LastThroughput float64             `json:"last_throughput,omitempty"`
 	Capabilities   *WorkerCapabilities `json:"capabilities,omitempty"`
+	GpuBroadStreak int                 `json:"gpu_broad_streak,omitempty"`
+	LayoutWindow   []LayoutSample      `json:"-"`
 }
 
 type V2Store struct {
@@ -227,18 +236,23 @@ type DedupStats struct {
 }
 
 type V3MetaSnapshot struct {
-	WalSeq       int64                           `json:"wal_seq"`
-	V2           V2Store                         `json:"v2"`
-	V3Jobs       map[string]*V3Job               `json:"v3_jobs"`
-	V3JobOrder   []string                        `json:"v3_job_order"`
-	RefineBuffer map[int][]CandidateItem         `json:"refine_buffer"`
-	Basins       map[int]map[string]*BasinRecord `json:"basins"`
-	BestL        map[int]float64                 `json:"best_L"`
-	Targets      map[int]*TargetMeta             `json:"targets"`
-	Bandit       map[string]*BanditArm           `json:"bandit"`
-	Dedup        DedupStats                      `json:"dedup"`
-	AutoWave     bool                            `json:"auto_wave"`
-	NextAutoSeed int64                           `json:"next_auto_seed"`
+	WalSeq            int64                           `json:"wal_seq"`
+	V2                V2Store                         `json:"v2"`
+	V3Jobs            map[string]*V3Job               `json:"v3_jobs"`
+	V3JobOrder        []string                        `json:"v3_job_order"`
+	RefineBuffer      map[int][]CandidateItem         `json:"refine_buffer"`
+	Basins            map[int]map[string]*BasinRecord `json:"basins"`
+	BestL             map[int]float64                 `json:"best_L"`
+	Targets           map[int]*TargetMeta             `json:"targets"`
+	Bandit            map[string]*BanditArm           `json:"bandit"`
+	Dedup             DedupStats                      `json:"dedup"`
+	AutoWave          bool                            `json:"auto_wave"`
+	NextAutoSeed      int64                           `json:"next_auto_seed"`
+	BaselineSHA       string                          `json:"baseline_sha,omitempty"`
+	BaselineScore     float64                         `json:"baseline_score,omitempty"`
+	BaselineUpdatedAt string                          `json:"baseline_updated_at,omitempty"`
+	BaselineMainL     map[int]float64                 `json:"baseline_main_L,omitempty"`
+	BaselineBlobs     map[int]string                  `json:"baseline_blobs,omitempty"`
 }
 
 type SyncEvent struct {
@@ -273,13 +287,22 @@ type State struct {
 	AutoWave     bool
 	NextAutoSeed int64
 
+	BaselineSHA       string
+	BaselineScore     float64
+	BaselineUpdatedAt string
+	BaselineMainL     map[int]float64
+	BaselineBlobs     map[int]string
+	baselineMtime     time.Time
+
 	Blobs  *BlobStore
 	Events *EventBus
 	WalSeq int64
 	walOps int
 
-	stopFlusher chan struct{}
-	flusherDone chan struct{}
+	stopFlusher  chan struct{}
+	flusherDone  chan struct{}
+	stopBaseline chan struct{}
+	baselineDone chan struct{}
 
 	StartedAt time.Time
 	Now       func() time.Time // injectable clock for deterministic tests

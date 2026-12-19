@@ -302,6 +302,11 @@ void WorkerTelemetry::apply_server_stats(const JsonValue& st) {
     if (!st.is_object()) return;
     std::lock_guard<std::mutex> lk(mu_);
 
+    if (st.contains("baseline") && st["baseline"].is_object()) {
+        double bs = st["baseline"]["score"].as_double(0.0);
+        if (bs > 0.1) main_score_ = bs;
+    }
+
     if (st.contains("queues") && st["queues"].is_object()) {
         int tt = static_cast<int>(st["queues"]["total_targets"].as_int(0));
         if (tt > 0) total_targets_ = std::max(total_targets_, tt);
@@ -315,9 +320,9 @@ void WorkerTelemetry::apply_server_stats(const JsonValue& st) {
         int wins = static_cast<int>(sw["non_dust_wins"].as_int(0));
         double delta = sw["targets_score_delta"].as_double(0.0);
         if (tt > 0) total_targets_ = tt;
-        if (ev > evaluated_targets_) evaluated_targets_ = ev;
-        ties_count_ = std::max(ties_count_, ties);
-        wins_count_ = std::max(wins_count_, wins);
+        if (ev > 0) evaluated_targets_ = ev;
+        ties_count_ = ties;
+        wins_count_ = wins;
         current_score_ = main_score_ + delta;
     }
 

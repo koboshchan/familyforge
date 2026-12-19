@@ -49,6 +49,9 @@ func basinRank(status string) int {
 }
 
 func (s *State) mainLForLocked(n int) float64 {
+	if l, ok := s.BaselineMainL[n]; ok && l > 0 {
+		return l
+	}
 	if tm, ok := s.Targets[n]; ok && tm != nil && tm.MainL > 0 {
 		return tm.MainL
 	}
@@ -58,6 +61,17 @@ func (s *State) mainLForLocked(n int) float64 {
 		}
 	}
 	return 0
+}
+
+func (s *State) stage1RefineCutoffLocked(n int, mainL float64) float64 {
+	refL := mainL
+	if bl, ok := s.BestL[n]; ok && bl > 0 && (refL <= 0 || bl < refL) {
+		refL = bl
+	}
+	if refL <= 0 {
+		return math.Inf(1)
+	}
+	return refL + 0.042 + 0.0016*math.Sqrt(float64(n))
 }
 
 func (s *State) bestClosedLForLocked(n int) float64 {
@@ -222,6 +236,136 @@ func (s *State) pendingV3StageCountLocked(stage string, onlyWithSeedBlob bool) i
 		cnt++
 	}
 	return cnt
+}
+
+func (s *State) leasedV3StageCountLocked(stage, workerID string) int {
+	cnt := 0
+	for _, j := range s.V3Jobs {
+		if j == nil || j.Status != "leased" || j.Stage != stage {
+			continue
+		}
+		if workerID != "" && j.WorkerID != workerID {
+			continue
+		}
+		cnt++
+	}
+	return cnt
+}
+
+func stageDisplayRank(st string) int {
+	switch st {
+	case StageSqueezeBroad:
+		return 4
+	case StageSqueezeRefine:
+		return 3
+	case StageCloseCertify:
+		return 2
+	case StageFamilySearch:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (s *State) activeWorkerStageLocked(workerID string) (string, int) {
+	if workerID == "" {
+		return "", 0
+	}
+	bestStage := ""
+	bestN := 0
+	bestRank := 0
+	for _, j := range s.V3Jobs {
+		if j == nil || j.Status != "leased" || j.WorkerID != workerID {
+			continue
+		}
+		rk := stageDisplayRank(j.Stage)
+		if rk > bestRank {
+			bestRank = rk
+			bestStage = j.Stage
+			bestN = j.N
+		}
+	}
+	if bestStage != "" {
+		return bestStage, bestN
+	}
+	for _, j2 := range s.V2.Jobs {
+		if j2 != nil && j2.Status == "leased" && j2.WorkerID == workerID {
+			return "legacy_v2", j2.N
+		}
+	}
+	return "", 0
+}
+
+func recordWorkerLayoutsLocked(wi *WorkerInfo, attempts int64, jobThroughput float64, now time.Time) {
+	if wi == nil {
+		return
+	}
+	if wi.TotalLayouts == 0 && len(wi.LayoutWindow) == 0 && attempts > 0 && jobThroughput > 0 {
+		// Seed synthetic start anchor on very first report so single-report rate is immediately meaningful
+		durMs := int64(math.Max(50.0, (float64(attempts)/jobThroughput)*1000.0))
+		wi.LayoutWindow = append(wi.LayoutWindow, LayoutSample{
+			At:           now.Add(-time.Duration(durMs) * time.Millisecond),
+			TotalLayouts: 0,
+		})
+	} else if len(wi.LayoutWindow) == 0 {
+		wi.LayoutWindow = append(wi.LayoutWindow, LayoutSample{
+			At:           now,
+			TotalLayouts: wi.TotalLayouts,
+		})
+	}
+	wi.TotalLayouts += attempts
+	wi.LayoutWindow = append(wi.LayoutWindow, LayoutSample{
+		At:           now,
+		TotalLayouts: wi.TotalLayouts,
+	})
+
+	cutoff := now.Add(-time.Duration(ThroughputWindowSec * float64(time.Second)))
+	keepIdx := 0
+	for keepIdx+1 < len(wi.LayoutWindow) && wi.LayoutWindow[keepIdx+1].At.Before(cutoff) {
+		keepIdx++
+	}
+	if keepIdx > 0 {
+		wi.LayoutWindow = append([]LayoutSample(nil), wi.LayoutWindow[keepIdx:]...)
+	}
+
+	if len(wi.LayoutWindow) >= 2 {
+		first := wi.LayoutWindow[0]
+		last := wi.LayoutWindow[len(wi.LayoutWindow)-1]
+		dt := last.At.Sub(first.At).Seconds()
+		if dt >= 0.25 && last.TotalLayouts >= first.TotalLayouts {
+			wi.LastThroughput = float64(last.TotalLayouts-first.TotalLayouts) / math.Max(1.0, dt)
+			return
+		}
+	}
+	if jobThroughput > 0 && wi.LastThroughput <= 0 {
+		wi.LastThroughput = jobThroughput
+	}
+}
+
+func workerEffectiveThroughputLocked(wi *WorkerInfo, now time.Time) float64 {
+	if wi == nil {
+		return 0
+	}
+	if len(wi.LayoutWindow) >= 2 {
+		cutoff := now.Add(-time.Duration(ThroughputWindowSec * float64(time.Second)))
+		idx := 0
+		for idx+1 < len(wi.LayoutWindow) && wi.LayoutWindow[idx+1].At.Before(cutoff) {
+			idx++
+		}
+		first := wi.LayoutWindow[idx]
+		last := wi.LayoutWindow[len(wi.LayoutWindow)-1]
+		if now.Sub(last.At).Seconds() > ThroughputWindowSec*1.5 {
+			return 0
+		}
+		dt := now.Sub(first.At).Seconds()
+		if dt >= 0.5 && last.TotalLayouts >= first.TotalLayouts {
+			return float64(last.TotalLayouts-first.TotalLayouts) / math.Max(1.0, dt)
+		}
+	}
+	if !wi.LastSeen.IsZero() && now.Sub(wi.LastSeen).Seconds() > 60.0 {
+		return 0
+	}
+	return wi.LastThroughput
 }
 
 func (s *State) fleetCapabilitiesLocked(now time.Time) (hasHighFP64 bool, activeGPUs int, activeCPUs int) {
@@ -436,8 +580,7 @@ func (s *State) releaseLeaseLocked(leaseID, workerID string, now time.Time) bool
 			recs = append(recs, walRecord{Op: "v3_job_upsert", V3Job: &cp3})
 		}
 		if wi, ok := s.V2.Workers[workerID]; ok && wi != nil {
-			wi.ActiveStage = ""
-			wi.ActiveN = 0
+			wi.ActiveStage, wi.ActiveN = s.activeWorkerStageLocked(workerID)
 			wi.LastSeen = now
 			cpW := *wi
 			recs = append(recs, walRecord{Op: "worker_set", Worker: &cpW})
@@ -512,6 +655,7 @@ func (s *State) getBasinLocked(n int, hash string) *BasinRecord {
 }
 
 func (s *State) upsertBasinLocked(n int, hash, status string, L float64, blobHash, family, workerID string, now time.Time) (*BasinRecord, bool) {
+	family = normalizeFamilyName(family)
 	if hash == "" {
 		hash = fmt.Sprintf("%s_%.9f", family, L)
 	}
@@ -535,6 +679,11 @@ func (s *State) upsertBasinLocked(n int, hash, status string, L float64, blobHas
 		s.Dedup.TotalBasins++
 		if status == BasinClosed || status == BasinCertified {
 			s.Dedup.ClosedBasins++
+		}
+		if len(s.Basins[n]) > MaxBasinsPerN+128 {
+			if dropped := s.pruneBasinsForNLocked(n, MaxBasinsPerN); dropped > 0 {
+				s.recomputeDedupCountsLocked()
+			}
 		}
 		return br, true
 	}
@@ -616,6 +765,7 @@ func (s *State) ingestCandidatesLocked(
 	inputHashes []string,
 	now time.Time,
 ) (acceptedElites int, newWins int, downstreamJobs int, uniqueNewBasins int, walRecs []walRecord) {
+	defaultFamily = normalizeFamilyName(defaultFamily)
 	mainL := s.mainLForLocked(n)
 	prevBestL, hadBest := s.BestL[n]
 	pool := s.V2.Elites[n]
@@ -635,11 +785,13 @@ func (s *State) ingestCandidatesLocked(
 
 	var toClose []CandidateItem
 	refineDirty := false
+	admittedStage1 := 0
 
 	for idx := range candidates {
 		c := candidates[idx]
 		c.N = n
 		c.WorkerID = workerID
+		c.Family = normalizeFamilyName(c.Family)
 		if c.Family == "" {
 			c.Family = defaultFamily
 		}
@@ -690,6 +842,9 @@ func (s *State) ingestCandidatesLocked(
 
 		// Stage 1 (squeeze_broad) outputs feed RefineBuffer rather than polluting top float64 Elites
 		if stage == StageSqueezeBroad && !isClosed {
+			if admittedStage1 >= 6 {
+				continue
+			}
 			alreadyHandled := prevBasinStatus != "" &&
 				(basinRank(prevBasinStatus) >= basinRank(BasinRefining)) &&
 				(prevBasinL > 0 && c.L >= prevBasinL-1e-4)
@@ -697,15 +852,9 @@ func (s *State) ingestCandidatesLocked(
 				s.Dedup.SkippedRefineDups++
 				continue
 			}
-			cutoff := math.Inf(1)
-			refL := mainL
-			if hadBest && s.BestL[n] < refL {
-				refL = s.BestL[n]
-			}
-			if refL > 0 {
-				cutoff = refL + 0.22 + 0.005*math.Sqrt(float64(n))
-			}
-			if c.BlobHash != "" && (c.L <= cutoff || len(s.V2.Elites[n]) < 3) {
+			cutoff := s.stage1RefineCutoffLocked(n, mainL)
+			if c.BlobHash != "" && (c.L <= cutoff || (mainL <= 0 && len(s.V2.Elites[n]) < 3)) {
+				admittedStage1++
 				br.Status = BasinRefining
 				cpB2 := *br
 				walRecs = append(walRecs, walRecord{Op: "basin_upsert", N: n, Basin: &cpB2})
@@ -888,6 +1037,7 @@ func (s *State) ingestCandidatesLocked(
 }
 
 func (s *State) updateBanditLocked(n int, family string, bestL float64, wallSec float64, feasible int64, uniqueBasins int, newWins int) *BanditArm {
+	family = normalizeFamilyName(family)
 	if family == "" {
 		family = "unknown"
 	}
@@ -973,18 +1123,20 @@ func (s *State) pickAutoTargetAndFamilyLocked(stage string, caps WorkerCapabilit
 				nScore += 4.0
 			}
 		}
-		// Hardware VRAM affinity (soft preference, never starves)
+		// Hardware VRAM affinity (only bias low-VRAM <6GB cards toward smaller n; 11-12GB cards handle n<=1000 at full speed)
 		if stage == StageSqueezeBroad && (caps.Backend == "cuda" || caps.Backend == "metal") {
 			if caps.VRAMGB >= 20.0 && tm.N >= 250 {
-				nScore += 6.0
-			} else if caps.VRAMGB > 0 && caps.VRAMGB < 20.0 && tm.N <= 450 {
+				nScore += 4.0
+			} else if caps.VRAMGB > 0 && caps.VRAMGB < 6.0 && tm.N <= 450 {
 				nScore += 6.0
 			}
 		}
 
 		var candFams []string
 		if len(tm.Families) > 0 {
-			candFams = append(candFams, tm.Families...)
+			for _, tf := range tm.Families {
+				addUniqueStr(&candFams, normalizeFamilyName(tf))
+			}
 			for _, mf := range DefaultMotifFamilies {
 				addUniqueStr(&candFams, mf)
 			}
@@ -1048,12 +1200,18 @@ func (s *State) canCrossEliteGraftLocked(n int) bool {
 	if len(s.V2.Elites[n]) >= 2 {
 		return true
 	}
+	if len(s.V2.Elites[n]) >= 1 && s.BaselineBlobs[n] != "" {
+		return true
+	}
 	total := len(s.V2.Elites[n])
+	if total == 0 && s.BaselineBlobs[n] != "" {
+		total = 1
+	}
 	for dn := -2; dn <= 2; dn++ {
 		if dn == 0 {
 			continue
 		}
-		if len(s.V2.Elites[n+dn]) > 0 {
+		if len(s.V2.Elites[n+dn]) > 0 || s.BaselineBlobs[n+dn] != "" {
 			total++
 			if total >= 2 {
 				return true
@@ -1117,11 +1275,21 @@ func (s *State) leaseV3JobLocked(
 		}
 	}
 
-	// 2. StageSqueezeRefine (aggregate Stage 1 survivors into full FP64 batches on A100/high-FP64 GPUs)
+	// 2. StageSqueezeRefine (aggregate Stage 1 survivors into full FP64 batches; on FP32-dominant GPUs,
+	// interleave at least 2 high-throughput Stage-1 broad batches per Stage-2 refine batch unless buffer is deep)
 	if hasRole(caps.Roles, StageSqueezeRefine) && caps.SupportsFP64 && caps.Backend != "mps" {
 		totalRef := s.totalRefineItemsLocked()
-		canRouteFP64 := caps.FP64TFLOPS >= HighFP64ThresholdTFLOP || !hasHighFP64 || totalRef > 1024 || !hasRole(caps.Roles, StageSqueezeBroad)
-		if canRouteFP64 && totalRef > 0 {
+		isHighFP64 := caps.FP64TFLOPS >= HighFP64ThresholdTFLOP
+		alsoDoesBroad := hasRole(caps.Roles, StageSqueezeBroad)
+		wi := s.V2.Workers[workerID]
+		broadStreak := 0
+		if wi != nil {
+			broadStreak = wi.GpuBroadStreak
+		}
+		interleaveAllow := isHighFP64 || !alsoDoesBroad || totalRef >= 512 || broadStreak >= 2 ||
+			(s.pendingV3StageCountLocked(StageSqueezeBroad, false) == 0 && !allowAutoWave && !s.AutoWave)
+		canRouteFP64 := isHighFP64 || !hasHighFP64 || totalRef > 1024 || !alsoDoesBroad
+		if canRouteFP64 && interleaveAllow && totalRef > 0 {
 			maxB := DefaultRefineMaxBatch
 			if b, ok := caps.PreferredBatch[StageSqueezeRefine]; ok && b > 0 {
 				maxB = b
@@ -1151,8 +1319,12 @@ func (s *State) leaseV3JobLocked(
 				if oldest > 0 {
 					ageSec = float64(now.Unix() - oldest)
 				}
-				// Wait briefly to accumulate a decent batch unless items have waited >= DefaultRefineMaxWaitS or worker is dedicated refine
-				if len(items) < minB && ageSec < DefaultRefineMaxWaitS && hasRole(caps.Roles, StageSqueezeBroad) {
+				// Wait briefly to accumulate a decent batch unless items have waited >= waitThresh or worker is dedicated refine
+				waitThresh := DefaultRefineMaxWaitS
+				if !isHighFP64 && alsoDoesBroad && (allowAutoWave || s.AutoWave) {
+					waitThresh = 25.0
+				}
+				if len(items) < minB && ageSec < waitThresh && alsoDoesBroad {
 					continue
 				}
 				mainL := s.mainLForLocked(n)
@@ -1167,6 +1339,9 @@ func (s *State) leaseV3JobLocked(
 			}
 
 			if bestN > 0 {
+				if wi != nil {
+					wi.GpuBroadStreak = 0
+				}
 				buf := s.RefineBuffer[bestN]
 				take := maxB
 				if take > len(buf) {
@@ -1210,14 +1385,15 @@ func (s *State) leaseV3JobLocked(
 
 	// 3. StageSqueezeBroad (CPU seed-pack batches first, then shared v2/v3 exploration backlog, then UCB auto-wave)
 	if hasRole(caps.Roles, StageSqueezeBroad) && s.totalRefineItemsLocked() < BackpressureMaxRefine {
+		wi := s.V2.Workers[workerID]
 		vramAffinity := func(n int) float64 {
 			if caps.Backend != "cuda" && caps.Backend != "metal" {
 				return 0
 			}
 			if caps.VRAMGB >= 20.0 && n >= 250 {
-				return 6.0
+				return 4.0
 			}
-			if caps.VRAMGB > 0 && caps.VRAMGB < 20.0 && n <= 450 {
+			if caps.VRAMGB > 0 && caps.VRAMGB < 6.0 && n <= 450 {
 				return 6.0
 			}
 			return 0
@@ -1243,6 +1419,9 @@ func (s *State) leaseV3JobLocked(
 			}
 		}
 		if pickedV3 != nil {
+			if wi != nil {
+				wi.GpuBroadStreak++
+			}
 			return leaseExistingV3(pickedV3), recs
 		}
 
@@ -1305,6 +1484,9 @@ func (s *State) leaseV3JobLocked(
 			}
 			s.V3Jobs[j3.ID] = j3
 			s.V3JobOrder = append(s.V3JobOrder, j3.ID)
+			if wi != nil {
+				wi.GpuBroadStreak++
+			}
 			cp2 := *pickedV2
 			cp3 := *j3
 			recs = append(recs,
@@ -1335,6 +1517,9 @@ func (s *State) leaseV3JobLocked(
 				}
 				s.V3Jobs[j.ID] = j
 				s.V3JobOrder = append(s.V3JobOrder, j.ID)
+				if wi != nil {
+					wi.GpuBroadStreak++
+				}
 				cpT := *tm
 				cpJ := *j
 				sc := s.NextAutoSeed
@@ -1348,16 +1533,25 @@ func (s *State) leaseV3JobLocked(
 		}
 	}
 
-	// 4. StageFamilySearch (CPU structural search & cross-elite grafting, gated by backpressure)
+	// 4. StageFamilySearch (CPU structural search & cross-elite grafting, gated by pending + in-flight backpressure)
 	if hasRole(caps.Roles, StageFamilySearch) {
 		pendingClose := s.pendingV3StageCountLocked(StageCloseCertify, false)
 		pendingSeedPacks := s.pendingV3StageCountLocked(StageSqueezeBroad, true)
-		maxSeedQueue := 12
-		if activeGPUs*6 > maxSeedQueue {
-			maxSeedQueue = activeGPUs * 6
+		leasedFSAll := s.leasedV3StageCountLocked(StageFamilySearch, "")
+		leasedFSWorker := s.leasedV3StageCountLocked(StageFamilySearch, workerID)
+		maxSeedQueue := 6
+		if activeGPUs*4 > maxSeedQueue {
+			maxSeedQueue = activeGPUs * 4
 		}
 		dedicatedFS := !hasRole(caps.Roles, StageCloseCertify)
-		if (pendingClose == 0 || dedicatedFS) && pendingSeedPacks < maxSeedQueue && s.totalRefineItemsLocked() < BackpressureMaxRefine {
+		maxWorkerFS := 4
+		if dedicatedFS || (s.V2.Workers[workerID] != nil && s.V2.Workers[workerID].Capabilities != nil && s.V2.Workers[workerID].Capabilities.Backend == "cpu") {
+			maxWorkerFS = 8
+		}
+		hasexplicitFS := s.pendingV3StageCountLocked(StageFamilySearch, false) > 0
+		if (pendingClose == 0 || dedicatedFS) &&
+			(hasexplicitFS || ((pendingSeedPacks+leasedFSAll) < maxSeedQueue && leasedFSWorker < maxWorkerFS)) &&
+			s.totalRefineItemsLocked() < BackpressureMaxRefine {
 			var picked *V3Job
 			for _, id := range s.V3JobOrder {
 				j := s.V3Jobs[id]

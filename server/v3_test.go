@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"io"
 	"math"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -702,6 +704,8 @@ func TestPublicStatsOnlyNoResultsLeakAndWorkerAuthEnforced(t *testing.T) {
 		{"GET", "/api/v3/elites?n=266"},
 		{"GET", "/api/v3/sync?since=0&wait=0"},
 		{"POST", "/api/v3/targets/seed"},
+		{"GET", "/api/v3/baseline/merged.csv"},
+		{"POST", "/api/v3/baseline/refresh"},
 		{"GET", "/api/v2/export/final.csv"},
 	} {
 		rec := httptest.NewRecorder()
@@ -781,5 +785,200 @@ func TestCloseCertifyQueuePruningPriorityEvictionAndPublicLayout(t *testing.T) {
 	html := recHTML.Body.String()
 	if !strings.Contains(html, "minmax(400px,0.95fr)") || strings.Contains(html, "0.72fr 1.55fr") {
 		t.Fatalf("expected unclipped stage-table grid layout in public HTML")
+	}
+}
+
+func makeSyntheticMergedCSV1000(overrideSide map[int]float64) []byte {
+	var b strings.Builder
+	b.WriteString("id,n,square_id,x,y,angle\n")
+	rowID := 0
+	for n := 1; n <= 1000; n++ {
+		k := int(math.Ceil(math.Sqrt(float64(n))))
+		span := float64(k)
+		if ov, ok := overrideSide[n]; ok && ov >= 1.0 {
+			span = ov
+		}
+		// Place square 0 at (-span/2+0.5, -span/2+0.5) and square 1 (if n>=2) at (+span/2-0.5, +span/2-0.5) so bounding box is exact `span`
+		for sid := 0; sid < n; sid++ {
+			x, y := 0.0, 0.0
+			if n >= 2 {
+				if sid == 0 {
+					x, y = -0.5*span+0.5, -0.5*span+0.5
+				} else if sid == 1 {
+					x, y = 0.5*span-0.5, 0.5*span-0.5
+				}
+			}
+			b.WriteString(itoa(rowID) + "," + itoa(n) + "," + itoa(sid) + "," +
+				strconv.FormatFloat(x, 'f', 9, 64) + "," +
+				strconv.FormatFloat(y, 'f', 9, 64) + ",0.0\n")
+			rowID++
+		}
+	}
+	return []byte(b.String())
+}
+
+func TestAutoBaselineRefreshThroughputWindowInterleaveAndWalCompaction(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
+	s := NewStateWithDir(map[string]string{}, "tok", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, true)
+	s.Now = func() time.Time { return now }
+	defer s.Close()
+	mux := s.buildMux()
+
+	// 1. Upload initial 1000-group baseline v1 where n=405 has L=20.632193 and n=542 has L=23.776309
+	csvV1 := makeSyntheticMergedCSV1000(map[int]float64{
+		405: 20.632193,
+		406: 20.634000,
+		542: 23.776309,
+		543: 23.778000,
+	})
+	reqB1 := httptest.NewRequest("POST", "/api/v3/baseline/refresh?sha=4949ff31deadbeef", bytes.NewReader(csvV1))
+	reqB1.Header.Set("Authorization", "Bearer tok")
+	recB1 := httptest.NewRecorder()
+	mux.ServeHTTP(recB1, reqB1)
+	if recB1.Code != 200 {
+		t.Fatalf("baseline v1 upload failed: %d %s", recB1.Code, recB1.Body.String())
+	}
+
+	// Verify gzipped /api/v3/baseline/merged.csv + ETag 304
+	dl1 := httptest.NewRequest("GET", "/api/v3/baseline/merged.csv", nil)
+	dl1.Header.Set("Authorization", "Bearer tok")
+	dl1.Header.Set("Accept-Encoding", "gzip")
+	recDL1 := httptest.NewRecorder()
+	mux.ServeHTTP(recDL1, dl1)
+	if recDL1.Code != 200 || recDL1.Header().Get("Content-Encoding") != "gzip" || recDL1.Header().Get("X-Baseline-SHA") != "4949ff31deadbeef" {
+		t.Fatalf("unexpected baseline download response: code=%d enc=%s sha=%s", recDL1.Code, recDL1.Header().Get("Content-Encoding"), recDL1.Header().Get("X-Baseline-SHA"))
+	}
+	dl304 := httptest.NewRequest("GET", "/api/v3/baseline/merged.csv", nil)
+	dl304.Header.Set("Authorization", "Bearer tok")
+	dl304.Header.Set("If-None-Match", `"4949ff31deadbeef"`)
+	rec304 := httptest.NewRecorder()
+	mux.ServeHTTP(rec304, dl304)
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified, got %d", rec304.Code)
+	}
+
+	// Seed 2 certified wins against v1: n=405 (20.631277, merged in v2) and n=542 (23.776305, still ahead in v2)
+	s.Lock()
+	s.V2.CertifiedWins[405] = EliteCandidate{N: 405, L: 20.631277, Closed: true, CertifiedLiteral: "20.631277", CertifiedPandas: "20.631277", CSVText: "id,x,y,deg\n"}
+	s.V2.CertifiedWins[542] = EliteCandidate{N: 542, L: 23.776305, Closed: true, CertifiedLiteral: "23.776305", CertifiedPandas: "23.776305", CSVText: "id,x,y,deg\n"}
+	s.V2.Elites[542] = []EliteCandidate{{N: 542, L: 23.776305, Closed: true, GraphHash: "win542"}}
+	s.Unlock()
+
+	// 2. Refresh baseline to v2 where n=405 was merged (20.631277), while n=542 is still 23.776309!
+	csvV2 := makeSyntheticMergedCSV1000(map[int]float64{
+		405: 20.631277,
+		406: 20.634000,
+		542: 23.776309,
+		543: 23.778000,
+	})
+	reqB2 := httptest.NewRequest("POST", "/api/v3/baseline/refresh?sha=9a3bfbc3cafef00d", bytes.NewReader(csvV2))
+	reqB2.Header.Set("Authorization", "Bearer tok")
+	recB2 := httptest.NewRecorder()
+	mux.ServeHTTP(recB2, reqB2)
+	if recB2.Code != 200 {
+		t.Fatalf("baseline v2 upload failed: %d %s", recB2.Code, recB2.Body.String())
+	}
+
+	// Verify n=405 win was automatically retired while n=542 remains certified, and public stats shows short SHA without leaks
+	recPub := httptest.NewRecorder()
+	mux.ServeHTTP(recPub, httptest.NewRequest("GET", "/api/public/stats", nil))
+	var pub publicStatsPayload
+	if err := json.Unmarshal(recPub.Body.Bytes(), &pub); err != nil {
+		t.Fatalf("public stats json: %v", err)
+	}
+	if pub.BestCurrent.Summary.BaselineSHA != "9a3bfbc3" || pub.BestCurrent.Summary.CertifiedWins != 1 || pub.BestCurrent.Summary.StrictWins != 1 {
+		t.Fatalf("expected baseline_sha=9a3bfbc3 and 1 remaining unmerged certified win (n=542), got %+v", pub.BestCurrent.Summary)
+	}
+
+	// 3. Verify FP32-dominant GPU (RTX 4070 SUPER) interleaves 2 squeeze_broad before 1 squeeze_refine,
+	// and rolling throughput window is NOT overwritten by a 1-item CPU close_certify report!
+	s.Lock()
+	refItems := make([]CandidateItem, 30)
+	for i := range refItems {
+		refItems[i] = CandidateItem{GraphHash: "rf_inter_" + itoa(i), BlobHash: s.BaselineBlobs[405], L: 20.64}
+	}
+	s.RefineBuffer[405] = refItems
+	s.Unlock()
+
+	gpuCaps := &WorkerCapabilities{
+		Roles:        []string{StageSqueezeBroad, StageSqueezeRefine},
+		Backend:      "cuda",
+		VRAMGB:       12.0,
+		FP64TFLOPS:   0.55,
+		FP32TFLOPS:   35.5,
+		SupportsFP64: true,
+	}
+	stagesGot := make([]string, 0, 3)
+	for step := 0; step < 3; step++ {
+		bL, _ := json.Marshal(V3LeaseRequest{WorkerID: "hybrid-desk", Capabilities: gpuCaps, AllowAutoWave: true})
+		rL := httptest.NewRequest("POST", "/api/v3/lease", bytes.NewReader(bL))
+		rL.Header.Set("Authorization", "Bearer tok")
+		wL := httptest.NewRecorder()
+		mux.ServeHTTP(wL, rL)
+		var outL struct {
+			Job            *V3Job           `json:"job"`
+			LeaseID        string           `json:"lease_id"`
+			Elites         []EliteCandidate `json:"elites"`
+			NeighborElites []EliteCandidate `json:"neighbor_elites"`
+		}
+		_ = json.Unmarshal(wL.Body.Bytes(), &outL)
+		if outL.Job == nil {
+			t.Fatalf("step %d: expected GPU job", step)
+		}
+		if step == 0 && (len(outL.Elites) == 0 || len(outL.NeighborElites) == 0) {
+			t.Fatalf("expected server baseline donors injected into elites & neighbor_elites, got %d / %d", len(outL.Elites), len(outL.NeighborElites))
+		}
+		stagesGot = append(stagesGot, outL.Job.Stage)
+		now = now.Add(2 * time.Second)
+		att := int64(1536)
+		if outL.Job.Stage == StageSqueezeRefine {
+			att = int64(len(outL.Job.InputItems))
+		}
+		bR, _ := json.Marshal(V3ReportRequest{
+			LeaseID: outL.LeaseID, WorkerID: "hybrid-desk", N: outL.Job.N, Family: outL.Job.Family, Stage: outL.Job.Stage, Complete: true,
+			Stats: &ReportStats{Attempts: att, WallSec: 0.2, Throughput: float64(att) / 0.2},
+		})
+		rR := httptest.NewRequest("POST", "/api/v3/report", bytes.NewReader(bR))
+		rR.Header.Set("Authorization", "Bearer tok")
+		mux.ServeHTTP(httptest.NewRecorder(), rR)
+	}
+	if stagesGot[0] != StageSqueezeBroad || stagesGot[1] != StageSqueezeBroad || stagesGot[2] != StageSqueezeRefine {
+		t.Fatalf("expected 2:1 broad:refine interleaving on FP32-dominant GPU, got %v", stagesGot)
+	}
+
+	// Now simulate a slow 1-item CPU close_certify report (0.5 layouts/s) on the SAME worker_id -> rolling throughput must stay >500/s!
+	now = now.Add(1 * time.Second)
+	bCPU, _ := json.Marshal(V3ReportRequest{
+		WorkerID: "hybrid-desk", N: 405, Family: "motif_step_surgical", Stage: StageCloseCertify, Complete: true,
+		Stats: &ReportStats{Attempts: 1, CPUClosed: 1, WallSec: 2.0, Throughput: 0.5},
+	})
+	rCPU := httptest.NewRequest("POST", "/api/v3/report", bytes.NewReader(bCPU))
+	rCPU.Header.Set("Authorization", "Bearer tok")
+	mux.ServeHTTP(httptest.NewRecorder(), rCPU)
+
+	recPub2 := httptest.NewRecorder()
+	mux.ServeHTTP(recPub2, httptest.NewRequest("GET", "/api/public/stats", nil))
+	var pub2 publicStatsPayload
+	_ = json.Unmarshal(recPub2.Body.Bytes(), &pub2)
+	if len(pub2.Fleet.Workers) == 0 || pub2.Fleet.Workers[0].ThroughputPerSec < 400.0 {
+		t.Fatalf("expected rolling worker throughput >400/s despite 0.5/s CPU close report, got %+v", pub2.Fleet.Workers)
+	}
+
+	// 4. Verify WAL rotation compacts wal.ndjson and Basin pruning caps per-n basins to MaxBasinsPerN
+	s.Lock()
+	for i := 0; i < MaxBasinsPerN+300; i++ {
+		s.upsertBasinLocked(405, "raw_b_"+itoa(i), BasinRaw, 21.0+float64(i)*1e-4, "", "motif_step_surgical", "w", now)
+	}
+	basinsCnt := len(s.Basins[405])
+	s.Unlock()
+	if basinsCnt > MaxBasinsPerN+128 {
+		t.Fatalf("expected incremental basin pruning <= %d, got %d", MaxBasinsPerN+128, basinsCnt)
+	}
+	if err := s.FlushSnapshot(); err != nil {
+		t.Fatalf("FlushSnapshot failed: %v", err)
+	}
+	if st, err := os.Stat(s.walPath()); err == nil && st.Size() > 0 {
+		t.Fatalf("expected rotated wal.ndjson to be removed/empty after FlushSnapshot, got size=%d", st.Size())
 	}
 }

@@ -25,6 +25,12 @@ static constexpr double BASE_ANGLES[11] = {
     QUARTER_PI,
 };
 
+std::string normalize_family_alias(const std::string& fam) {
+    if (fam == "ocean_dual_axis_konig") return "dual_axis_konig";
+    if (fam == "ocean_soft_triple_konig") return "soft_triple_konig";
+    return fam;
+}
+
 std::unordered_map<int, std::vector<Layout>> collect_donors_by_m(
     int n,
     const std::vector<Layout>& parent_layouts,
@@ -197,7 +203,7 @@ std::pair<std::vector<Layout>, std::vector<std::string>> gen_motif_step_surgical
     std::mt19937_64 rng(seed ^ 0x33445566778899AAull);
     auto by_m = collect_donors_by_m(n, parents, bank);
     std::vector<Layout> donors;
-    for (int m : {n + 1, n + 2, n, n - 1}) {
+    for (int m : {n + 1, n + 2, n + 3, n, n - 1}) {
         if (by_m.count(m)) {
             for (const auto& d : by_m[m]) donors.push_back(d);
         }
@@ -209,24 +215,51 @@ std::pair<std::vector<Layout>, std::vector<std::string>> gen_motif_step_surgical
     std::vector<Layout> out(B);
     std::vector<std::string> genomes(B);
     std::normal_distribution<double> norm(0.0, 1.0);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
 
     for (int b = 0; b < B; ++b) {
         Layout w = apply_d4_centered(donors[rng() % donors.size()], static_cast<int>(rng() & 7));
         int src_m = static_cast<int>(w.size());
+        int mode = b & 3;
+        double pocket_cx = 0.0, pocket_cy = 0.0;
+        bool has_pocket = false;
+
         if (src_m > n) {
-            if ((b & 1) == 0) {
+            if (mode == 0) {
                 if (auto comp = compact_k_subset(w, n)) {
                     w = center_box(comp->first).first;
                 }
             }
             while (static_cast<int>(w.size()) > n) {
+                double wL = bounding_extent(w);
                 int drop_i = static_cast<int>(rng() % w.size());
+                // Mode 1 & 3: bias deletion toward boundary-blocking or tilted seam squares
+                if (mode == 1 || mode == 3) {
+                    double best_sc = -1e9;
+                    for (int tr = 0; tr < 10; ++tr) {
+                        int cand = static_cast<int>(rng() % w.size());
+                        const auto& sq = w[cand];
+                        double h = half_extent(sq.a);
+                        double edge = std::max(std::abs(sq.x) + h, std::abs(sq.y) + h) - 0.5 * wL;
+                        double tilt = std::abs(fold_angle_pm_pi4(sq.a));
+                        double sc = edge * 6.0 + ((tilt > 0.008) ? 0.35 : 0.0) + u01(rng) * 0.45;
+                        if (sc > best_sc) {
+                            best_sc = sc;
+                            drop_i = cand;
+                        }
+                    }
+                }
                 Pose victim = w[drop_i];
+                pocket_cx = victim.x;
+                pocket_cy = victim.y;
+                has_pocket = true;
                 w.erase(w.begin() + drop_i);
+                double pull_amp = (mode == 1 || mode == 3) ? 0.20 : 0.10;
+                double pull_r2 = (mode == 1 || mode == 3) ? 3.2 : 2.3;
                 for (auto& s : w) {
                     double dx = victim.x - s.x, dy = victim.y - s.y;
                     double d2 = dx * dx + dy * dy;
-                    double pull = 0.08 * std::exp(-d2 / 2.2);
+                    double pull = pull_amp * std::exp(-d2 / pull_r2);
                     s.x += dx * pull;
                     s.y += dy * pull;
                 }
@@ -234,14 +267,36 @@ std::pair<std::vector<Layout>, std::vector<std::string>> gen_motif_step_surgical
         } else if (src_m < n) {
             w = adjust_exact_count(w, n, L_ref, rng);
         }
-        double jxy = (b % 4 == 0) ? 0.0008 : ((b % 4 == 1) ? 0.003 : 0.009);
-        for (auto& s : w) {
-            s.x = s.x * 0.9985 + norm(rng) * jxy;
-            s.y = s.y * 0.9985 + norm(rng) * jxy;
-            s.a += norm(rng) * jxy * 1.3;
+
+        if (mode == 3 || (src_m == n && mode == 2)) {
+            // Localized pocket micro-perturbation: preserve exterior crystal contacts while unlocking a local defect pocket
+            if (!has_pocket && !w.empty()) {
+                const auto& anchor = w[rng() % w.size()];
+                pocket_cx = anchor.x;
+                pocket_cy = anchor.y;
+            }
+            double rad = 2.4 + 2.2 * u01(rng);
+            double rad2 = rad * rad;
+            double j_in = (mode == 3) ? 0.011 : 0.0065;
+            for (auto& s : w) {
+                double dx = s.x - pocket_cx, dy = s.y - pocket_cy;
+                double d2 = dx * dx + dy * dy;
+                double j = (d2 <= rad2) ? j_in : 0.00025;
+                s.x = s.x * 0.9996 + norm(rng) * j;
+                s.y = s.y * 0.9996 + norm(rng) * j;
+                s.a += norm(rng) * j * 1.25;
+            }
+        } else {
+            double jxy = (mode == 0) ? 0.0007 : ((mode == 1) ? 0.0028 : 0.0080);
+            double scale = (mode == 0) ? 0.9993 : 0.9986;
+            for (auto& s : w) {
+                s.x = s.x * scale + norm(rng) * jxy;
+                s.y = s.y * scale + norm(rng) * jxy;
+                s.a += norm(rng) * jxy * 1.3;
+            }
         }
         out[b] = center_box(w).first;
-        genomes[b] = "mss_cpp;src=" + std::to_string(src_m);
+        genomes[b] = "mss_cpp;src=" + std::to_string(src_m) + ";m=" + std::to_string(mode);
     }
     return {std::move(out), std::move(genomes)};
 }
@@ -259,22 +314,43 @@ std::pair<std::vector<Layout>, std::vector<std::string>> gen_motif_param_evolve_
     std::vector<std::string> genomes(B);
     std::normal_distribution<double> norm(0.0, 1.0);
     std::uniform_real_distribution<double> d_ang(-0.045, 0.045);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
 
     for (int b = 0; b < B; ++b) {
         Layout w = apply_d4_centered(exact[b % exact.size()], static_cast<int>(rng() & 7));
         double delta_theta = d_ang(rng);
-        int mode = b % 3;
+        int mode = b & 3;
+        const auto& anchor = w[rng() % w.size()];
+        double pcx = anchor.x, pcy = anchor.y;
+        double rad2 = (2.6 + 2.0 * u01(rng));
+        rad2 *= rad2;
+
         for (auto& s : w) {
+            bool in_pocket = ((s.x - pcx) * (s.x - pcx) + (s.y - pcy) * (s.y - pcy)) <= rad2;
             bool is_tilted = std::abs(fold_angle_pm_pi4(s.a)) > 0.006;
-            if (is_tilted) {
-                s.a += delta_theta;
-            } else if (mode == 2 && (rng() % 24 == 0)) {
-                s.a += BASE_ANGLES[1 + (rng() % 6)];
+            if (mode == 3) {
+                if (in_pocket) {
+                    if (is_tilted) s.a += delta_theta * 0.7;
+                    else if ((rng() % 8) == 0) s.a += BASE_ANGLES[1 + (rng() % 6)] * ((rng() & 1) ? 1.0 : -1.0);
+                    s.x = s.x * 0.9996 + norm(rng) * 0.0085;
+                    s.y = s.y * 0.9996 + norm(rng) * 0.0085;
+                    s.a += norm(rng) * 0.009;
+                } else {
+                    s.x *= 0.9997;
+                    s.y *= 0.9997;
+                }
+            } else {
+                if (is_tilted) {
+                    s.a += delta_theta * ((mode == 0) ? 0.35 : 1.0);
+                } else if (mode == 2 && (rng() % 24 == 0)) {
+                    s.a += BASE_ANGLES[1 + (rng() % 6)];
+                }
+                double j = (mode == 0) ? 0.0010 : 0.0055;
+                double sc = (mode == 0) ? 0.9994 : 0.9986;
+                s.x = s.x * sc + norm(rng) * j;
+                s.y = s.y * sc + norm(rng) * j;
+                s.a += norm(rng) * j;
             }
-            double j = (b % 4 == 0) ? 0.0012 : 0.006;
-            s.x = s.x * 0.9985 + norm(rng) * j;
-            s.y = s.y * 0.9985 + norm(rng) * j;
-            s.a += norm(rng) * j;
         }
         out[b] = center_box(w).first;
         genomes[b] = "mpe_cpp;m=" + std::to_string(mode);
@@ -552,13 +628,14 @@ std::pair<Layout, double> prescreen_adam_single(
 }  // namespace
 
 std::pair<std::vector<Layout>, std::vector<std::string>> generate_family_batch_cpu(
-    const std::string& family,
+    const std::string& family_raw,
     int n,
     double L_ref,
     int B,
     uint64_t seed,
     const std::vector<Layout>& parent_layouts,
     const MainBank* main_bank) {
+    const std::string family = normalize_family_alias(family_raw);
     if (family == "soft_triple_konig" || family == "dual_axis_konig") {
         auto scored = (family == "soft_triple_konig")
             ? search_soft_triple_konig_seeds(n, L_ref, B, seed, parent_layouts, main_bank)
@@ -627,7 +704,7 @@ std::pair<std::vector<Layout>, std::vector<std::string>> generate_family_batch_c
 
 FamilySearchResult run_cpu_family_search_cpp(
     int n,
-    const std::string& family,
+    const std::string& family_raw,
     double L_main,
     double best_L,
     uint64_t seed,
@@ -639,6 +716,7 @@ FamilySearchResult run_cpu_family_search_cpp(
     int prescreen_steps,
     FastCloseCallback fast_closer) {
     auto t0 = std::chrono::steady_clock::now();
+    const std::string family = normalize_family_alias(family_raw);
     FamilySearchResult res;
     res.n = n;
     res.family = family;
@@ -754,6 +832,17 @@ std::vector<RankedTarget> rank_trend_anomaly_targets_cpp(
         double L = it->second;
         double frac = L - km;
         bool is_wall = std::abs(L - k) < 1e-6;
+        bool locked_diag = false;
+        if (!is_wall && bank.sides.count(n + 1) && std::abs(bank.sides.at(n + 1) - L) <= 1e-6) {
+            constexpr double INV_SQRT2 = 0.70710678118654752440;
+            for (int b = 1; b <= 9; ++b) {
+                double rem = L - b * INV_SQRT2;
+                if (std::abs(rem - std::round(rem)) < 2e-6) {
+                    locked_diag = true;
+                    break;
+                }
+            }
+        }
 
         double iso_up_gain = 0.0;
         double multi_shell_gain = 0.0;
@@ -793,11 +882,12 @@ std::vector<RankedTarget> rank_trend_anomaly_targets_cpp(
 
         double step_up = ((n + 1) <= k * k && bank.sides.count(n + 1)) ? (bank.sides.at(n + 1) - L) : 1.0;
         double step_cliff = 0.0;
-        if (!is_wall && step_up >= 0.0 && step_up < 0.014) {
+        if (!is_wall && !locked_diag && step_up >= 0.0 && step_up < 0.014) {
             step_cliff = (0.014 - step_up) * ((step_up < 0.004) ? 2.6 : 1.5);
         }
 
-        if (is_wall && iso_up_gain < 0.003) continue;
+        if (is_wall && iso_up_gain < 0.004) continue;
+        if (locked_diag && iso_up_gain < 0.005) continue;
 
         double asym = std::max(0.0, frac * (1.0 - static_cast<double>(km) / k));
         double excess_iso = std::max(0.0, iso_up_gain - asym * 0.85);
@@ -805,7 +895,9 @@ std::vector<RankedTarget> rank_trend_anomaly_targets_cpp(
                              plateau_cascade * 1350.0 + in_shell_d2 * 1250.0 + step_cliff * 1650.0;
         if (weakness_mm < 1.5) continue;
 
-        double prio = 110.0 + 24.0 * std::log1p(weakness_mm) - (is_wall ? 12.0 : 0.0);
+        double prio = 110.0 + 24.0 * std::log1p(weakness_mm) - (is_wall ? 18.0 : 0.0) - (locked_diag ? 24.0 : 0.0);
+        if (n >= 260) prio += 10.0;
+        else if (n < 130) prio -= 12.0;
         RankedTarget rt;
         rt.n = n;
         rt.L_main = L;

@@ -12,10 +12,9 @@ namespace ff::detail {
 // three helpers. The caller owns all items and can emit them in rank order
 // once every upload succeeds. A failed upload must abort the entire report.
 template<class Upload>
-void upload_survivors(std::size_t count, Upload upload) {
+void upload_survivors(std::size_t count, Upload upload, std::size_t max_parallel = 4) {
     if (!count) return;
-    constexpr std::size_t max_parallel = 4;
-    const auto lanes = std::min(count, max_parallel);
+    const auto lanes = std::min(count, std::max<std::size_t>(1, max_parallel));
     std::atomic<std::size_t> next{0};
     auto run = [&] {
         try {

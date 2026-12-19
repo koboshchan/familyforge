@@ -1,6 +1,7 @@
 #include "ff_v3_client.hpp"
 #include "ff_gzip.hpp"
 #include "ff_sha256.hpp"
+#include "upload_survivors.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -108,8 +109,12 @@ void LiveStateMirror::apply_lease_context(
     const JsonValue& elites,
     const JsonValue& neighbor_elites,
     const JsonValue& closed_basins,
-    int64_t server_seq) {
+    int64_t server_seq,
+    const std::string& baseline_sha) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (!baseline_sha.empty()) {
+        baseline_sha_ = baseline_sha;
+    }
     if (best_L > 0.0) {
         auto it = best_L_.find(n);
         if (it == best_L_.end() || best_L < it->second) {
@@ -141,6 +146,10 @@ void LiveStateMirror::apply_lease_context(
 int LiveStateMirror::apply_sync_payload(const JsonValue& payload) {
     int applied = 0;
     std::lock_guard<std::mutex> lk(mu_);
+    if (payload.contains("baseline_sha") && payload["baseline_sha"].is_string()) {
+        std::string bsha = payload["baseline_sha"].as_string();
+        if (!bsha.empty()) baseline_sha_ = bsha;
+    }
     if (payload["full_resync"].as_bool(false)) {
         const auto& bl = payload["best_L"];
         if (bl.is_object()) {
@@ -227,6 +236,11 @@ int LiveStateMirror::apply_sync_payload(const JsonValue& payload) {
                 ++wins_count_;
                 std::string gh = data["graph_hash"].as_string();
                 if (n > 0 && !gh.empty()) closed_basins_[n].insert(gh);
+            } else if (kind == "baseline_updated") {
+                std::string bsha = data["baseline_sha"].as_string();
+                if (!bsha.empty()) baseline_sha_ = bsha;
+                best_L_.clear();
+                elites_meta_.clear();
             }
         }
     }
@@ -288,6 +302,17 @@ std::vector<JsonValue> LiveStateMirror::get_elite_metas(int n, int radius, size_
 int64_t LiveStateMirror::current_seq() const {
     std::lock_guard<std::mutex> lk(mu_);
     return seq_;
+}
+
+std::string LiveStateMirror::baseline_sha() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return baseline_sha_;
+}
+
+void LiveStateMirror::set_baseline_sha(const std::string& sha) {
+    if (sha.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    baseline_sha_ = sha;
 }
 
 // ---------------------------------------------------------------------------
@@ -359,7 +384,12 @@ bool FamilyForgeV3Client::health() {
 }
 
 JsonValue FamilyForgeV3Client::get_stats() {
-    return request_json("GET", "/api/v3/stats");
+    JsonValue st = request_json("GET", "/api/v3/stats");
+    if (st.contains("baseline") && st["baseline"].is_object()) {
+        std::string bsha = st["baseline"]["sha"].as_string();
+        if (!bsha.empty()) mirror_.set_baseline_sha(bsha);
+    }
+    return st;
 }
 
 JsonValue FamilyForgeV3Client::seed_targets(
@@ -398,6 +428,7 @@ JsonValue FamilyForgeV3Client::lease_job(
 
     JsonValue resp = request_json("POST", "/api/v3/lease", &req);
     const auto& job = resp["job"];
+    std::string bsha = resp.contains("baseline_sha") ? resp["baseline_sha"].as_string() : "";
     if (job.is_object()) {
         mirror_.apply_lease_context(
             job["n"].as_int(0),
@@ -405,7 +436,10 @@ JsonValue FamilyForgeV3Client::lease_job(
             resp["elites"],
             resp["neighbor_elites"],
             resp["closed_basins"],
-            resp["server_seq"].as_int64(0));
+            resp["server_seq"].as_int64(0),
+            bsha);
+    } else if (!bsha.empty()) {
+        mirror_.set_baseline_sha(bsha);
     }
     return resp;
 }
@@ -543,6 +577,18 @@ std::vector<uint8_t> FamilyForgeV3Client::get_blob(const std::string& blob_hash)
     return raw;
 }
 
+std::vector<std::vector<uint8_t>> FamilyForgeV3Client::get_blobs_parallel(
+    const std::vector<std::string>& hashes,
+    size_t max_concurrency) {
+    std::vector<std::vector<uint8_t>> results(hashes.size());
+    if (hashes.empty()) return results;
+    detail::upload_survivors(
+        hashes.size(),
+        [&](size_t i) { results[i] = get_blob(hashes[i]); },
+        std::max<size_t>(1, max_concurrency));
+    return results;
+}
+
 std::vector<Layout> FamilyForgeV3Client::fetch_parent_arrays(int n, const JsonValue& lease_resp, size_t max_parents) {
     std::vector<JsonValue> metas;
     if (lease_resp.is_object()) {
@@ -558,21 +604,78 @@ std::vector<Layout> FamilyForgeV3Client::fetch_parent_arrays(int n, const JsonVa
     }
 
     std::unordered_set<std::string> seen_bh;
-    std::vector<Layout> out;
+    struct Wanted { std::string bh; int en; };
+    std::vector<Wanted> wanted;
+    wanted.reserve(max_parents);
     for (const auto& item : metas) {
-        if (out.size() >= max_parents) break;
+        if (wanted.size() >= max_parents) break;
         std::string bh = item["blob_hash"].as_string();
-        int en = item["n"].as_int(0);
+        int en = static_cast<int>(item["n"].as_int(0));
         if (bh.empty() || en <= 0 || seen_bh.count(bh)) continue;
         seen_bh.insert(bh);
-        try {
-            auto raw = get_blob(bh);
-            out.push_back(decode_f64_layout(raw.data(), raw.size(), en));
-        } catch (...) {
-            continue;
-        }
+        wanted.push_back({std::move(bh), en});
+    }
+    if (wanted.empty()) return {};
+
+    std::vector<std::optional<Layout>> decoded(wanted.size());
+    detail::upload_survivors(
+        wanted.size(),
+        [&](size_t i) {
+            try {
+                auto raw = get_blob(wanted[i].bh);
+                decoded[i] = decode_f64_layout(raw.data(), raw.size(), wanted[i].en);
+            } catch (...) {}
+        },
+        std::min<size_t>(8, wanted.size()));
+
+    std::vector<Layout> out;
+    out.reserve(wanted.size());
+    for (auto& d : decoded) {
+        if (d.has_value()) out.push_back(std::move(*d));
     }
     return out;
+}
+
+bool FamilyForgeV3Client::fetch_baseline_merged_csv(
+    const std::filesystem::path& dest_path,
+    std::string* out_sha) {
+    try {
+        WorkerReply resp = socket_.request("GET", "/api/v3/baseline/merged.csv", nullptr, 0, 60000);
+        if (resp.status == 404) return false;
+        if (resp.status < 200 || resp.status >= 300 || resp.body.empty()) return false;
+
+        std::vector<uint8_t> raw;
+        if (resp.gzip || is_gzip_bytes(resp.body.data(), resp.body.size())) {
+            raw = gzip_decompress(resp.body.data(), resp.body.size());
+        } else {
+            raw = std::move(resp.body);
+        }
+        if (raw.size() < 1024) return false;
+
+        std::error_code ec;
+        std::filesystem::create_directories(dest_path.parent_path(), ec);
+        auto tmp = dest_path;
+        tmp += ".tmp";
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (!out.is_open()) return false;
+            out.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+            out.flush();
+            if (!out.good()) return false;
+        }
+        std::filesystem::rename(tmp, dest_path, ec);
+        if (ec) {
+            std::filesystem::copy_file(tmp, dest_path, std::filesystem::copy_options::overwrite_existing, ec);
+            std::filesystem::remove(tmp, ec);
+            if (ec) return false;
+        }
+        if (out_sha) {
+            *out_sha = mirror_.baseline_sha();
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 JsonValue FamilyForgeV3Client::stream_candidates(

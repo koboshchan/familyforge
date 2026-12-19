@@ -46,7 +46,8 @@ public:
         const JsonValue& elites,
         const JsonValue& neighbor_elites,
         const JsonValue& closed_basins,
-        int64_t server_seq);
+        int64_t server_seq,
+        const std::string& baseline_sha = "");
 
     int apply_sync_payload(const JsonValue& payload);
 
@@ -56,10 +57,13 @@ public:
     void mark_basin_closed(int n, const std::string& graph_hash);
     std::vector<JsonValue> get_elite_metas(int n, int radius = 2, size_t limit = 10) const;
     int64_t current_seq() const;
+    std::string baseline_sha() const;
+    void set_baseline_sha(const std::string& sha);
 
 private:
     mutable std::mutex mu_;
     int64_t seq_ = 0;
+    std::string baseline_sha_;
     std::unordered_map<int, double> best_L_;
     std::unordered_map<int, std::vector<JsonValue>> elites_meta_;
     std::unordered_map<int, std::unordered_set<std::string>> closed_basins_;
@@ -75,7 +79,7 @@ public:
         std::string worker_id,
         std::string device_type = "cpu",
         JsonValue capabilities = JsonValue::object(),
-        int timeout_ms = 30000);
+        int timeout_ms = 45000);
 
     ~FamilyForgeV3Client();
 
@@ -103,7 +107,9 @@ public:
 
     std::string upload_blob(const std::vector<uint8_t>& raw, int n, const std::string& dtype = "f64", bool compress = true);
     std::vector<uint8_t> get_blob(const std::string& blob_hash);
+    std::vector<std::vector<uint8_t>> get_blobs_parallel(const std::vector<std::string>& hashes, size_t max_concurrency = 8);
     std::vector<Layout> fetch_parent_arrays(int n, const JsonValue& lease_resp, size_t max_parents = 8);
+    bool fetch_baseline_merged_csv(const std::filesystem::path& dest_path, std::string* out_sha = nullptr);
 
     JsonValue stream_candidates(
         const std::string& lease_id,

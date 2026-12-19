@@ -570,14 +570,10 @@ func (s *State) handleV2Report(w http.ResponseWriter, r *http.Request) {
 	wi.LastSeen = now
 	if req.Complete {
 		wi.JobsCompleted++
-		wi.ActiveStage = ""
-		wi.ActiveN = 0
 	}
+	wi.ActiveStage, wi.ActiveN = s.activeWorkerStageLocked(workerID)
 	if req.Stats != nil {
-		wi.TotalLayouts += req.Stats.Attempts
-		if req.Stats.Throughput > 0 {
-			wi.LastThroughput = req.Stats.Throughput
-		}
+		recordWorkerLayoutsLocked(wi, req.Stats.Attempts, req.Stats.Throughput, now)
 	}
 	cpW := *wi
 	recs = append(recs, walRecord{Op: "worker_set", Worker: &cpW})
@@ -832,6 +828,8 @@ func (s *State) buildMux() *http.ServeMux {
 		m.HandleFunc("/api/v3/report", s.handleV3Report)
 		m.HandleFunc("/api/v3/blobs", s.handleV3BlobUpload)
 		m.HandleFunc("/api/v3/blobs/", s.handleV3BlobDownload)
+		m.HandleFunc("/api/v3/baseline/merged.csv", s.handleV3BaselineMergedCSV)
+		m.HandleFunc("/api/v3/baseline/refresh", s.handleV3BaselineRefresh)
 		m.HandleFunc("/api/v3/sync", s.handleV3Sync)
 		m.HandleFunc("/api/v3/stats", s.handleV3Stats)
 	}
@@ -876,7 +874,8 @@ func main() {
 	}
 
 	s := NewStateWithDir(tokens, shared, *path, *v2Path, resolvedDir, *ttl, *autoWave)
-	s.StartFlusher(5 * time.Second)
+	s.StartFlusher(60 * time.Second)
+	s.StartBaselineWatcher(2 * time.Minute)
 
 	srv := &http.Server{
 		Addr:              *addr,

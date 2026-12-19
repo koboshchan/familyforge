@@ -54,6 +54,8 @@ type publicBestSummary struct {
 	CertifiedWins     int     `json:"certified_wins"`
 	ExactTies         int     `json:"exact_ties"`
 	TargetsScoreDelta float64 `json:"targets_score_delta"`
+	BaselineSHA       string  `json:"baseline_sha,omitempty"`
+	BaselineScore     float64 `json:"baseline_score,omitempty"`
 }
 
 type publicBestRow struct {
@@ -170,9 +172,14 @@ func (s *State) handlePublicStats(w http.ResponseWriter, r *http.Request) {
 		stage := ""
 		if online {
 			onlineCount++
-			rate = wi.LastThroughput
+			rate = workerEffectiveThroughputLocked(wi, now)
 			liveThroughput += rate
-			stage = wi.ActiveStage
+			actSt, _ := s.activeWorkerStageLocked(wi.WorkerID)
+			if actSt != "" {
+				stage = actSt
+			} else {
+				stage = wi.ActiveStage
+			}
 		}
 		ago := int64(0)
 		if !wi.LastSeen.IsZero() && now.After(wi.LastSeen) {
@@ -231,9 +238,15 @@ func (s *State) handlePublicStats(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Best current results summary & leaderboard (scores/n/summary only; never layouts, coordinates, hashes, or solver families)
+	shortBaseSHA := s.BaselineSHA
+	if len(shortBaseSHA) > 8 {
+		shortBaseSHA = shortBaseSHA[:8]
+	}
 	bestSummary := publicBestSummary{
-		TotalTargets: len(s.Targets),
-		EliteGroups:  len(s.V2.Elites),
+		TotalTargets:  len(s.Targets),
+		EliteGroups:   len(s.V2.Elites),
+		BaselineSHA:   shortBaseSHA,
+		BaselineScore: s.BaselineScore,
 	}
 	seenResultN := make(map[int]bool, len(s.V2.Elites)+len(s.V2.CertifiedWins))
 	bestRows := make([]publicBestRow, 0, len(s.V2.Elites))
@@ -530,11 +543,14 @@ async function poll() {
     const bs = bc.summary || {};
     const br = bc.results || [];
     const deltaScore = Number(bs.targets_score_delta || 0);
+    const baseTag = (Number(bs.baseline_score || 0) > 0)
+      ? (' &middot; baseline ' + (bs.baseline_sha ? esc(bs.baseline_sha) + ' ' : '') + '(' + Number(bs.baseline_score).toFixed(6) + ')')
+      : '';
     document.getElementById('bestSummary').innerHTML =
       '<span class="win">' + fmtInt(bs.strict_wins) + ' strict wins</span> (' + fmtInt(bs.certified_wins) + ' certified) &middot; ' +
       fmtInt(bs.exact_ties) + ' ties &middot; ' +
       fmtInt(bs.evaluated_targets) + '/' + fmtInt(bs.total_targets) + ' targets evaluated &middot; ' +
-      '&Delta;score ' + (deltaScore <= 0 ? '<span class="win">' + deltaScore.toFixed(9) + '</span>' : '+' + deltaScore.toFixed(9));
+      '&Delta;score ' + (deltaScore <= 0 ? '<span class="win">' + deltaScore.toFixed(9) + '</span>' : '+' + deltaScore.toFixed(9)) + baseTag;
     document.getElementById('tblBest').innerHTML = br.length ? br.map(x => {
       const gap = Number(x.gap_mm || 0);
       const sd = Number(x.score_delta || 0);

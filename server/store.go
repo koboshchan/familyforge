@@ -101,19 +101,21 @@ func NewStateWithDir(tokens map[string]string, sharedToken, v1Path, v2Path, data
 			OpStats:       map[string]*OperatorStats{},
 			Workers:       map[string]*WorkerInfo{},
 		},
-		V3Jobs:       map[string]*V3Job{},
-		V3JobOrder:   []string{},
-		RefineBuffer: map[int][]CandidateItem{},
-		Basins:       map[int]map[string]*BasinRecord{},
-		BestL:        map[int]float64{},
-		Targets:      map[int]*TargetMeta{},
-		Bandit:       map[string]*BanditArm{},
-		AutoWave:     autoWave,
-		NextAutoSeed: 2026121700,
-		Blobs:        NewBlobStore(dataDir),
-		Events:       NewEventBus(EventRingSize),
-		StartedAt:    time.Now().UTC(),
-		Now:          func() time.Time { return time.Now().UTC() },
+		V3Jobs:        map[string]*V3Job{},
+		V3JobOrder:    []string{},
+		RefineBuffer:  map[int][]CandidateItem{},
+		Basins:        map[int]map[string]*BasinRecord{},
+		BestL:         map[int]float64{},
+		Targets:       map[int]*TargetMeta{},
+		Bandit:        map[string]*BanditArm{},
+		AutoWave:      autoWave,
+		NextAutoSeed:  2026121700,
+		BaselineMainL: map[int]float64{},
+		BaselineBlobs: map[int]string{},
+		Blobs:         NewBlobStore(dataDir),
+		Events:        NewEventBus(EventRingSize),
+		StartedAt:     time.Now().UTC(),
+		Now:           func() time.Time { return time.Now().UTC() },
 	}
 
 	if v1Path != "" {
@@ -138,6 +140,13 @@ func (s *State) walPath() string {
 		return ""
 	}
 	return filepath.Join(s.DataDir, "wal.ndjson")
+}
+
+func (s *State) walFlushingPath() string {
+	if s.DataDir == "" {
+		return ""
+	}
+	return filepath.Join(s.DataDir, "wal.flushing.ndjson")
 }
 
 func (s *State) ensureMapsLocked() {
@@ -174,15 +183,121 @@ func (s *State) ensureMapsLocked() {
 	if s.Bandit == nil {
 		s.Bandit = map[string]*BanditArm{}
 	}
+	if s.BaselineMainL == nil {
+		s.BaselineMainL = map[int]float64{}
+	}
+	if s.BaselineBlobs == nil {
+		s.BaselineBlobs = map[int]string{}
+	}
 	if s.NextAutoSeed <= 0 {
 		s.NextAutoSeed = 2026121700
 	}
 }
 
-func (s *State) loadOrMigrateState(autoWaveDefault bool) {
-	metaFile := s.metaPath()
-	walFile := s.walPath()
+// pruneBasinsForNLocked caps s.Basins[n] to maxPerN, prioritizing certified/closed/closing/refined
+// basins with lowest BestL and dropping unbounded unclosed BasinRaw records.
+func (s *State) pruneBasinsForNLocked(n, maxPerN int) int {
+	bm := s.Basins[n]
+	if maxPerN <= 0 || len(bm) <= maxPerN {
+		return 0
+	}
+	list := make([]*BasinRecord, 0, len(bm))
+	for _, br := range bm {
+		if br != nil {
+			list = append(list, br)
+		}
+	}
+	sort.Slice(list, func(i, j int) bool {
+		ri, rj := basinRank(list[i].Status), basinRank(list[j].Status)
+		if (ri >= 4) != (rj >= 4) {
+			return ri >= 4
+		}
+		if ri != rj && (ri >= 3 || rj >= 3) {
+			return ri > rj
+		}
+		li, lj := list[i].BestL, list[j].BestL
+		if li <= 0 {
+			li = 1e9
+		}
+		if lj <= 0 {
+			lj = 1e9
+		}
+		if li != lj {
+			return li < lj
+		}
+		return list[i].UpdatedAt.After(list[j].UpdatedAt)
+	})
+	dropped := len(bm) - maxPerN
+	kept := make(map[string]*BasinRecord, maxPerN)
+	for i := 0; i < maxPerN && i < len(list); i++ {
+		kept[list[i].GraphHash] = list[i]
+	}
+	s.Basins[n] = kept
+	return dropped
+}
 
+func (s *State) pruneAllBasinsLocked(maxPerN int) int {
+	totalDropped := 0
+	for n := range s.Basins {
+		totalDropped += s.pruneBasinsForNLocked(n, maxPerN)
+	}
+	if totalDropped > 0 {
+		s.recomputeDedupCountsLocked()
+	}
+	return totalDropped
+}
+
+func (s *State) normalizeLoadedFamiliesLocked() {
+	for _, tm := range s.Targets {
+		if tm != nil && len(tm.Families) > 0 {
+			tm.Families = normalizeFamilySlice(tm.Families)
+		}
+	}
+	for _, j := range s.V3Jobs {
+		if j != nil && j.Family != "" {
+			j.Family = normalizeFamilyName(j.Family)
+		}
+	}
+	if len(s.Bandit) > 0 {
+		merged := make(map[string]*BanditArm, len(s.Bandit))
+		for _, arm := range s.Bandit {
+			if arm == nil {
+				continue
+			}
+			nf := normalizeFamilyName(arm.Family)
+			nk := arm.Tier + ":" + nf
+			if cur, has := merged[nk]; has {
+				cur.Pulls += arm.Pulls
+				cur.WallSec += arm.WallSec
+				cur.RewardSum += arm.RewardSum
+				if arm.BestGapToMain < cur.BestGapToMain {
+					cur.BestGapToMain = arm.BestGapToMain
+				}
+				cur.UniqueBasins += arm.UniqueBasins
+				cur.FeasibleCount += arm.FeasibleCount
+				cur.Wins += arm.Wins
+			} else {
+				cp := *arm
+				cp.Family = nf
+				cp.Key = nk
+				merged[nk] = &cp
+			}
+		}
+		s.Bandit = merged
+	}
+}
+
+func (s *State) loadOrMigrateState(autoWaveDefault bool) {
+	if s.DataDir != "" {
+		// Remove any interrupted snapshot temp files from prior runs
+		if matches, err := filepath.Glob(filepath.Join(s.DataDir, "state_meta.json.*.tmp")); err == nil {
+			for _, m := range matches {
+				_ = os.Remove(m)
+			}
+		}
+	}
+
+	metaFile := s.metaPath()
 	loadedV3 := false
 	if metaFile != "" {
 		if b, err := os.ReadFile(metaFile); err == nil && len(b) > 0 {
@@ -202,48 +317,73 @@ func (s *State) loadOrMigrateState(autoWaveDefault bool) {
 				if snap.NextAutoSeed > 0 {
 					s.NextAutoSeed = snap.NextAutoSeed
 				}
+				s.BaselineSHA = snap.BaselineSHA
+				s.BaselineScore = snap.BaselineScore
+				s.BaselineUpdatedAt = snap.BaselineUpdatedAt
+				if len(snap.BaselineMainL) > 0 {
+					s.BaselineMainL = snap.BaselineMainL
+				}
+				if len(snap.BaselineBlobs) > 0 {
+					s.BaselineBlobs = snap.BaselineBlobs
+				}
 				s.ensureMapsLocked()
 				loadedV3 = true
 			}
 		}
 	}
 
-	if walFile != "" {
-		if f, err := os.Open(walFile); err == nil {
-			defer f.Close()
-			scanner := bufio.NewScanner(f)
-			scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
-			replayed := 0
-			for scanner.Scan() {
-				line := bytes.TrimSpace(scanner.Bytes())
-				if len(line) == 0 {
-					continue
-				}
-				var rec walRecord
-				if err := json.Unmarshal(line, &rec); err != nil {
-					continue
-				}
-				if rec.Seq <= s.WalSeq {
-					continue
-				}
-				s.applyWalRecordLocked(&rec)
-				s.WalSeq = rec.Seq
-				replayed++
-				loadedV3 = true
-			}
-			if replayed > 0 {
-				s.ensureMapsLocked()
-			}
+	replayWalFile := func(path string) int {
+		if path == "" {
+			return 0
 		}
+		f, err := os.Open(path)
+		if err != nil {
+			return 0
+		}
+		defer f.Close()
+		scanner := bufio.NewScanner(f)
+		scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+		replayed := 0
+		for scanner.Scan() {
+			line := bytes.TrimSpace(scanner.Bytes())
+			if len(line) == 0 {
+				continue
+			}
+			var rec walRecord
+			if err := json.Unmarshal(line, &rec); err != nil {
+				continue
+			}
+			if rec.Seq <= s.WalSeq {
+				continue
+			}
+			s.applyWalRecordLocked(&rec)
+			s.WalSeq = rec.Seq
+			replayed++
+			loadedV3 = true
+		}
+		return replayed
+	}
+
+	replayed := replayWalFile(s.walFlushingPath()) + replayWalFile(s.walPath())
+	if replayed > 0 {
+		s.ensureMapsLocked()
 	}
 
 	if loadedV3 {
 		s.rehydrateCertifiedCSVsLocked()
+		s.normalizeLoadedFamiliesLocked()
+		droppedBasins := s.pruneAllBasinsLocked(MaxBasinsPerN)
+		if droppedBasins > 0 {
+			log.Printf("[store] Compacted in-memory basin registry by %d stale entries (max %d/n)", droppedBasins, MaxBasinsPerN)
+		}
 		if pruneRecs := s.pruneStaleCloseQueueLocked(); len(pruneRecs) > 0 {
 			log.Printf("[scheduler] Pruned %d stale/uncompetitive close_certify WAL entries on startup", len(pruneRecs))
 			s.appendWalBatchLocked(pruneRecs...)
 		}
 		s.recomputeDedupCountsLocked()
+		if droppedBasins > 10000 || replayed > 5000 {
+			_ = s.FlushSnapshot()
+		}
 		return
 	}
 
@@ -565,6 +705,10 @@ func (s *State) applyWalRecordLocked(rec *walRecord) {
 			w := *rec.Win
 			s.V2.CertifiedWins[rec.N] = w
 		}
+	case "win_delete":
+		if rec.N > 0 {
+			delete(s.V2.CertifiedWins, rec.N)
+		}
 	case "basin_upsert":
 		if rec.Basin != nil && rec.N > 0 {
 			if s.Basins[rec.N] == nil {
@@ -644,6 +788,7 @@ func (s *State) cloneSnapshotLocked() V3MetaSnapshot {
 	for k, v := range s.V2.Workers {
 		if v != nil {
 			cp := *v
+			cp.LayoutWindow = nil
 			v2Workers[k] = &cp
 		}
 	}
@@ -701,6 +846,15 @@ func (s *State) cloneSnapshotLocked() V3MetaSnapshot {
 		}
 	}
 
+	baseMainL := make(map[int]float64, len(s.BaselineMainL))
+	for n, l := range s.BaselineMainL {
+		baseMainL[n] = l
+	}
+	baseBlobs := make(map[int]string, len(s.BaselineBlobs))
+	for n, h := range s.BaselineBlobs {
+		baseBlobs[n] = h
+	}
+
 	return V3MetaSnapshot{
 		WalSeq: s.WalSeq,
 		V2: V2Store{
@@ -712,16 +866,21 @@ func (s *State) cloneSnapshotLocked() V3MetaSnapshot {
 			Workers:       v2Workers,
 			TotalRequeues: s.V2.TotalRequeues,
 		},
-		V3Jobs:       v3Jobs,
-		V3JobOrder:   v3Order,
-		RefineBuffer: refBuf,
-		Basins:       basins,
-		BestL:        bestL,
-		Targets:      targets,
-		Bandit:       bandit,
-		Dedup:        s.Dedup,
-		AutoWave:     s.AutoWave,
-		NextAutoSeed: s.NextAutoSeed,
+		V3Jobs:            v3Jobs,
+		V3JobOrder:        v3Order,
+		RefineBuffer:      refBuf,
+		Basins:            basins,
+		BestL:             bestL,
+		Targets:           targets,
+		Bandit:            bandit,
+		Dedup:             s.Dedup,
+		AutoWave:          s.AutoWave,
+		NextAutoSeed:      s.NextAutoSeed,
+		BaselineSHA:       s.BaselineSHA,
+		BaselineScore:     s.BaselineScore,
+		BaselineUpdatedAt: s.BaselineUpdatedAt,
+		BaselineMainL:     baseMainL,
+		BaselineBlobs:     baseBlobs,
 	}
 }
 
@@ -752,14 +911,23 @@ func (s *State) pruneCompletedV3JobsLocked(keepCompleted int) {
 	s.V3JobOrder = newOrder
 }
 
-// FlushSnapshot writes compact state_meta.json outside s.Mutex and compacts wal.ndjson when caught up.
+// FlushSnapshot writes compact state_meta.json outside s.Mutex and atomically rotates wal.ndjson
+// so continuous worker traffic never prevents WAL compaction.
 func (s *State) FlushSnapshot() error {
 	if s.DataDir == "" {
 		return nil
 	}
 	s.Lock()
+	s.pruneAllBasinsLocked(MaxBasinsPerN)
 	snap := s.cloneSnapshotLocked()
-	snapSeq := snap.WalSeq
+	walRotated := false
+	if wp, fp := s.walPath(), s.walFlushingPath(); wp != "" && fp != "" {
+		_ = os.Remove(fp)
+		if err := os.Rename(wp, fp); err == nil {
+			walRotated = true
+		}
+	}
+	s.walOps = 0
 	s.Unlock()
 
 	data, err := json.Marshal(&snap)
@@ -769,13 +937,15 @@ func (s *State) FlushSnapshot() error {
 	if err := atomicWriteBytes(s.metaPath(), data); err != nil {
 		return err
 	}
-
-	s.Lock()
-	if s.WalSeq == snapSeq {
-		_ = os.Truncate(s.walPath(), 0)
-		s.walOps = 0
+	if walRotated {
+		_ = os.Remove(s.walFlushingPath())
+	} else {
+		s.Lock()
+		if s.WalSeq == snap.WalSeq {
+			_ = os.Truncate(s.walPath(), 0)
+		}
+		s.Unlock()
 	}
-	s.Unlock()
 	return nil
 }
 
@@ -784,7 +954,7 @@ func (s *State) StartFlusher(interval time.Duration) {
 		return
 	}
 	if interval <= 0 {
-		interval = 5 * time.Second
+		interval = 60 * time.Second
 	}
 	s.stopFlusher = make(chan struct{})
 	s.flusherDone = make(chan struct{})
@@ -810,6 +980,11 @@ func (s *State) StartFlusher(interval time.Duration) {
 }
 
 func (s *State) Close() {
+	if s.stopBaseline != nil {
+		close(s.stopBaseline)
+		<-s.baselineDone
+		s.stopBaseline = nil
+	}
 	if s.stopFlusher != nil {
 		close(s.stopFlusher)
 		<-s.flusherDone

@@ -132,6 +132,10 @@ int main() {
     double L39_ref = bounding_extent(parents39[0]);
     auto fs39 = run_cpu_family_search_cpp(39, "dual_axis_konig", L39_ref, L39_ref, 42, 32, parents39, {}, nullptr);
     FF_CHECK(fs39.pack.size() == 32);
+    auto fs39_alias = run_cpu_family_search_cpp(39, "ocean_dual_axis_konig", L39_ref, L39_ref, 42, 16, parents39, {}, nullptr);
+    FF_CHECK(fs39_alias.family == "dual_axis_konig" && fs39_alias.pack.size() == 16);
+    auto [mss39, mss39_g] = generate_family_batch_cpu("motif_step_surgical", 39, L39_ref, 8, 99, parents39, nullptr);
+    FF_CHECK(mss39.size() == 8 && mss39[0].size() == 39 && mss39_g.size() == 8);
 
     if (cuda_is_available_native()) {
         auto prof = detect_cuda_profile_native(39, 0);
