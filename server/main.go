@@ -792,7 +792,7 @@ func (s *State) handleV2ExportFinalCSV(w http.ResponseWriter, r *http.Request) {
 
 func (s *State) buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
-	// Public aggregate operational stats page (no results/packings/scores/per-n L exposed)
+	// Public aggregate stats + best-current scores/n/summary (never layouts, coordinates, hashes, or solver families)
 	mux.HandleFunc("/", s.handlePublicRoot)
 	mux.HandleFunc("/api/public/stats", s.handlePublicStats)
 

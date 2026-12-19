@@ -602,7 +602,7 @@ func TestPublicStatsOnlyNoResultsLeakAndWorkerAuthEnforced(t *testing.T) {
 	defer s.Close()
 	mux := s.buildMux()
 
-	// Seed a sensitive target, lease it, and report a secret elite + certified win
+	// Seed a sensitive target, lease it, and report an elite + certified win with protected coordinates/hashes/families
 	bSeed, _ := json.Marshal(V3SeedRequest{
 		Targets: []V3TargetSeedItem{{N: 266, MainL: 16.82302875, Tier: "general", Priority: 100}},
 		Jobs:    []V3JobSeedSpec{{Stage: StageCloseCertify, N: 266, Family: "motif_step_surgical", Seed: 7, MainL: 16.82302875}},
@@ -621,11 +621,37 @@ func TestPublicStatsOnlyNoResultsLeakAndWorkerAuthEnforced(t *testing.T) {
 	recLease := httptest.NewRecorder()
 	mux.ServeHTTP(recLease, reqLease)
 
+	s.Lock()
+	s.V2.Elites[266] = []EliteCandidate{{
+		N:         266,
+		L:         16.82250000,
+		RawL:      16.82250000,
+		Closed:    true,
+		Family:    "motif_step_surgical",
+		WorkerID:  "secret-elite-owner",
+		BlobHash:  "deadbeefblobhash266",
+		GraphHash: "cafebabebasinhash266",
+		CoordsB64: "SECRET_COORDS_BASE64_PAYLOAD",
+	}}
+	s.V2.CertifiedWins[266] = EliteCandidate{
+		N:                266,
+		L:                16.82250000,
+		Closed:           true,
+		Family:           "motif_step_surgical",
+		WorkerID:         "secret-elite-owner",
+		BlobHash:         "deadbeefblobhash266",
+		GraphHash:        "cafebabebasinhash266",
+		CertifiedLiteral: "16.822500000000",
+		CertifiedPandas:  "16.822500000000",
+		CSVText:          "id,x,y,deg\n266_0,s0.5000,s0.5000,s45.0\n",
+	}
+	s.Unlock()
+
 	// 1. Public "/" and "/api/public/stats" succeed WITHOUT auth
 	recRoot := httptest.NewRecorder()
 	mux.ServeHTTP(recRoot, httptest.NewRequest("GET", "/", nil))
-	if recRoot.Code != 200 || !strings.Contains(recRoot.Body.String(), "/api/public/stats") {
-		t.Fatalf("expected 200 public stats page on /, got %d", recRoot.Code)
+	if recRoot.Code != 200 || !strings.Contains(recRoot.Body.String(), "/api/public/stats") || !strings.Contains(recRoot.Body.String(), "Best Current Results") {
+		t.Fatalf("expected 200 public stats page with Best Current Results on /, got %d", recRoot.Code)
 	}
 
 	// Seed an old stale worker (>10 min ago) and verify it is hidden from public fleet list
@@ -646,12 +672,13 @@ func TestPublicStatsOnlyNoResultsLeakAndWorkerAuthEnforced(t *testing.T) {
 	}
 	pubBody := recPub.Body.String()
 	for _, forbidden := range []string{
-		"16.82302875", "best_L", "main_L", "gap_mm", "closest_to_main",
-		"certified_wins", "coords_b64", "blob_hash", "active_n", "266",
-		"stale-worker-old",
+		"coords_b64", "SECRET_COORDS_BASE64_PAYLOAD", "id,x,y,deg", "266_0", "s0.5000",
+		"blob_hash", "deadbeefblobhash266", "graph_hash", "cafebabebasinhash266",
+		"motif_step_surgical", "secret-elite-owner", "secretWorkerTok",
+		"active_n", "stale-worker-old", "bandit_top", "operator_stats",
 	} {
 		if strings.Contains(pubBody, forbidden) {
-			t.Fatalf("public stats leaked forbidden/stale token %q: %s", forbidden, pubBody)
+			t.Fatalf("public stats leaked protected/stale token %q: %s", forbidden, pubBody)
 		}
 	}
 	var parsed publicStatsPayload
@@ -660,6 +687,12 @@ func TestPublicStatsOnlyNoResultsLeakAndWorkerAuthEnforced(t *testing.T) {
 	}
 	if parsed.UptimeSec != 3665 || parsed.Fleet.OnlineWorkers != 1 || parsed.Jobs.ActiveLeases != 1 {
 		t.Fatalf("unexpected public stats values: %+v", parsed)
+	}
+	if parsed.BestCurrent.Summary.StrictWins != 1 || parsed.BestCurrent.Summary.CertifiedWins != 1 || len(parsed.BestCurrent.Results) != 1 {
+		t.Fatalf("expected 1 certified strict win in best_current, got %+v", parsed.BestCurrent)
+	}
+	if r0 := parsed.BestCurrent.Results[0]; r0.N != 266 || r0.Status != "certified" || r0.GapMM >= -0.5 {
+		t.Fatalf("unexpected best_current row: %+v", r0)
 	}
 
 	// 2. All worker & data endpoints MUST still enforce Bearer token auth (401 without token)

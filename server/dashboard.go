@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"math"
 	"net/http"
 	"sort"
 	"time"
@@ -45,12 +46,37 @@ type publicJobStats struct {
 	Stages            map[string]*publicStageCounts `json:"stages"`
 }
 
+type publicBestSummary struct {
+	TotalTargets      int     `json:"total_targets"`
+	EvaluatedTargets  int     `json:"evaluated_targets"`
+	EliteGroups       int     `json:"elite_groups"`
+	StrictWins        int     `json:"strict_wins"`
+	CertifiedWins     int     `json:"certified_wins"`
+	ExactTies         int     `json:"exact_ties"`
+	TargetsScoreDelta float64 `json:"targets_score_delta"`
+}
+
+type publicBestRow struct {
+	N          int     `json:"n"`
+	BestL      float64 `json:"best_L"`
+	MainL      float64 `json:"main_L"`
+	GapMM      float64 `json:"gap_mm"`
+	ScoreDelta float64 `json:"score_delta"`
+	Status     string  `json:"status"`
+}
+
+type publicBestCurrent struct {
+	Summary publicBestSummary `json:"summary"`
+	Results []publicBestRow   `json:"results"`
+}
+
 type publicStatsPayload struct {
-	Status     string           `json:"status"`
-	UptimeSec  int64            `json:"uptime_sec"`
-	ServerTime string           `json:"server_time"`
-	Fleet      publicFleetStats `json:"fleet"`
-	Jobs       publicJobStats   `json:"jobs"`
+	Status      string            `json:"status"`
+	UptimeSec   int64             `json:"uptime_sec"`
+	ServerTime  string            `json:"server_time"`
+	Fleet       publicFleetStats  `json:"fleet"`
+	Jobs        publicJobStats    `json:"jobs"`
+	BestCurrent publicBestCurrent `json:"best_current"`
 }
 
 func (s *State) handlePublicStats(w http.ResponseWriter, r *http.Request) {
@@ -204,6 +230,102 @@ func (s *State) handlePublicStats(w http.ResponseWriter, r *http.Request) {
 		totalCompleted = stageWindowDone
 	}
 
+	// Best current results summary & leaderboard (scores/n/summary only; never layouts, coordinates, hashes, or solver families)
+	bestSummary := publicBestSummary{
+		TotalTargets: len(s.Targets),
+		EliteGroups:  len(s.V2.Elites),
+	}
+	seenResultN := make(map[int]bool, len(s.V2.Elites)+len(s.V2.CertifiedWins))
+	bestRows := make([]publicBestRow, 0, len(s.V2.Elites))
+
+	for n, tm := range s.Targets {
+		if tm == nil || n <= 0 {
+			continue
+		}
+		if tm.CompletedJobs > 0 || len(s.V2.Elites[n]) > 0 {
+			bestSummary.EvaluatedTargets++
+		}
+	}
+
+	collectN := func(n int) {
+		if n <= 0 || seenResultN[n] {
+			return
+		}
+		mainL := s.mainLForLocked(n)
+		if mainL <= 0 {
+			return
+		}
+		pool := s.V2.Elites[n]
+		win, hasCert := s.V2.CertifiedWins[n]
+		if len(pool) == 0 && !hasCert {
+			return
+		}
+		seenResultN[n] = true
+
+		bestL := 0.0
+		status := "open"
+		if len(pool) > 0 {
+			bestL = pool[0].L
+			if pool[0].Closed {
+				status = "closed"
+			}
+		}
+		if hasCert && win.L > 0 {
+			if bestL <= 0 || win.L <= bestL+1e-9 {
+				bestL = win.L
+			}
+			if win.L <= mainL-1e-6 {
+				status = "certified"
+			} else if status == "open" {
+				status = "closed"
+			}
+		}
+		if bestL <= 0 {
+			return
+		}
+
+		diff := bestL - mainL
+		scoreDelta := (bestL*bestL - mainL*mainL) / float64(n)
+		if diff <= -1e-6 {
+			bestSummary.StrictWins++
+			if status == "certified" {
+				bestSummary.CertifiedWins++
+			}
+			bestSummary.TargetsScoreDelta += scoreDelta
+		} else if math.Abs(diff) < 1e-6 {
+			bestSummary.ExactTies++
+		}
+
+		bestRows = append(bestRows, publicBestRow{
+			N:          n,
+			BestL:      bestL,
+			MainL:      mainL,
+			GapMM:      diff * 1000.0,
+			ScoreDelta: scoreDelta,
+			Status:     status,
+		})
+	}
+
+	for n := range s.V2.Elites {
+		collectN(n)
+	}
+	for n := range s.V2.CertifiedWins {
+		collectN(n)
+	}
+	sort.Slice(bestRows, func(i, j int) bool {
+		if bestRows[i].GapMM != bestRows[j].GapMM {
+			return bestRows[i].GapMM < bestRows[j].GapMM
+		}
+		return bestRows[i].N < bestRows[j].N
+	})
+	maxRows := 25
+	if bestSummary.StrictWins > maxRows {
+		maxRows = bestSummary.StrictWins
+	}
+	if len(bestRows) > maxRows {
+		bestRows = bestRows[:maxRows]
+	}
+
 	payload := publicStatsPayload{
 		Status:     "online",
 		UptimeSec:  uptimeSec,
@@ -227,6 +349,10 @@ func (s *State) handlePublicStats(w http.ResponseWriter, r *http.Request) {
 			AutoWave:          s.AutoWave,
 			Stages:            stages,
 		},
+		BestCurrent: publicBestCurrent{
+			Summary: bestSummary,
+			Results: bestRows,
+		},
 	}
 	s.Unlock()
 
@@ -243,7 +369,7 @@ const publicStatsHTML = `<!DOCTYPE html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>FamilyForge — Cluster Stats</title>
 <style>
-  :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --green:#3fb950; --blue:#58a6ff; }
+  :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --green:#3fb950; --blue:#58a6ff; --amber:#d29922; }
   * { box-sizing:border-box; }
   body { margin:0; padding:24px; background:var(--bg); color:var(--fg); font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; max-width:1440px; margin-inline:auto; }
   .head { display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:12px; margin-bottom:6px; }
@@ -252,12 +378,17 @@ const publicStatsHTML = `<!DOCTYPE html>
   .pill { display:inline-block; padding:1px 8px; border-radius:99px; font-size:11px; border:1px solid var(--border); }
   .on { color:var(--green); border-color:var(--green); }
   .off { color:var(--muted); }
+  .win { color:var(--green); font-weight:700; }
+  .near { color:var(--amber); }
   .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; margin-bottom:16px; }
   .card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:14px 16px; }
   .card h2 { font-size:11.5px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:0 0 8px; }
+  .card-head { display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:10px; margin-bottom:8px; }
+  .card-head h2 { margin:0; }
+  .best-meta { color:var(--muted); font-size:12px; }
   .kpi { font-size:24px; font-weight:700; }
   .kpi-sub { color:var(--muted); font-size:12px; margin-top:4px; }
-  .two { display:grid; grid-template-columns:minmax(400px,0.95fr) minmax(0,1.45fr); gap:12px; align-items:start; }
+  .two { display:grid; grid-template-columns:minmax(400px,0.95fr) minmax(0,1.45fr); gap:12px; align-items:start; margin-bottom:16px; }
   @media (max-width:1140px) { .two { grid-template-columns:1fr; } }
   table { width:100%; border-collapse:collapse; font-size:12px; }
   th, td { text-align:left; padding:6px 7px; border-bottom:1px solid var(--border); white-space:nowrap; }
@@ -310,6 +441,26 @@ const publicStatsHTML = `<!DOCTYPE html>
         <tbody id="tblWorkers"></tbody>
       </table>
     </div>
+  </div>
+
+  <div class="card" style="overflow-x:auto">
+    <div class="card-head">
+      <h2>Best Current Results</h2>
+      <div id="bestSummary" class="best-meta">-</div>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>n</th>
+          <th class="num">Best L</th>
+          <th class="num">Baseline L</th>
+          <th class="num">&Delta;L (mm)</th>
+          <th class="num">&Delta;Score</th>
+          <th>Status</th>
+        </tr>
+      </thead>
+      <tbody id="tblBest"></tbody>
+    </table>
   </div>
 
 <script>
@@ -374,6 +525,30 @@ async function poll() {
       '<td class="num">' + fmtInt(w.total_layouts) + '</td>' +
       '<td class="num">' + (w.online && w.throughput_per_sec > 0 ? fmtRate(w.throughput_per_sec) : '-') + '</td></tr>'
     ).join('') : '<tr><td colspan="7" style="color:var(--muted)">No active workers in the last 10 minutes</td></tr>';
+
+    const bc = d.best_current || {};
+    const bs = bc.summary || {};
+    const br = bc.results || [];
+    const deltaScore = Number(bs.targets_score_delta || 0);
+    document.getElementById('bestSummary').innerHTML =
+      '<span class="win">' + fmtInt(bs.strict_wins) + ' strict wins</span> (' + fmtInt(bs.certified_wins) + ' certified) &middot; ' +
+      fmtInt(bs.exact_ties) + ' ties &middot; ' +
+      fmtInt(bs.evaluated_targets) + '/' + fmtInt(bs.total_targets) + ' targets evaluated &middot; ' +
+      '&Delta;score ' + (deltaScore <= 0 ? '<span class="win">' + deltaScore.toFixed(9) + '</span>' : '+' + deltaScore.toFixed(9));
+    document.getElementById('tblBest').innerHTML = br.length ? br.map(x => {
+      const gap = Number(x.gap_mm || 0);
+      const sd = Number(x.score_delta || 0);
+      const cls = gap <= -1e-3 ? 'win' : (Math.abs(gap) < 1e-3 ? 'near' : '');
+      const stCls = x.status === 'certified' ? 'pill on' : 'pill off';
+      return '<tr>' +
+        '<td><b>' + fmtInt(x.n) + '</b></td>' +
+        '<td class="num">' + Number(x.best_L || 0).toFixed(9) + '</td>' +
+        '<td class="num">' + Number(x.main_L || 0).toFixed(9) + '</td>' +
+        '<td class="num ' + cls + '">' + (gap >= 0 ? '+' : '') + gap.toFixed(6) + '</td>' +
+        '<td class="num ' + cls + '">' + (sd >= 0 ? '+' : '') + sd.toFixed(9) + '</td>' +
+        '<td><span class="' + stCls + '">' + esc(x.status || 'closed') + '</span></td>' +
+      '</tr>';
+    }).join('') : '<tr><td colspan="6" style="color:var(--muted)">No results recorded yet</td></tr>';
   } catch (e) {
     const pill = document.getElementById('statusPill');
     pill.textContent = 'offline';
