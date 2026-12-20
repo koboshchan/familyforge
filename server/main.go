@@ -792,6 +792,7 @@ func (s *State) buildMux() *http.ServeMux {
 	// Token-authenticated admin dashboard & per-person revocable worker token management
 	mux.HandleFunc("/dashboard", s.handleAdminDashboard)
 	mux.HandleFunc("/admin", s.handleAdminDashboard)
+	mux.HandleFunc("/api/v3/admin/blobs/gc", s.handleBlobGC)
 	mux.HandleFunc("/api/v3/admin/tokens", s.handleV3AdminTokens)
 	mux.HandleFunc("/api/v3/admin/tokens/revoke", s.handleV3AdminTokensRevoke)
 
@@ -851,9 +852,16 @@ func main() {
 	path := flag.String("state", "hall.json", "legacy v1 hall state file")
 	v2Path := flag.String("v2-state", "forge_v2_state.json", "v2 job/elite/stats state file (migrated on first v3 boot)")
 	dataDir := flag.String("data-dir", "", "v3 split storage directory (defaults to dirname of -v2-state)")
+	blobDir := flag.String("blob-dir", "", "blob directory (defaults to data-dir/blobs); mount separately for another volume")
+	gcOnce := flag.Bool("blob-gc-once", false, "offline maintenance: collect blobs once and exit; server must be stopped")
+	gcInterval := flag.Duration("blob-gc-interval", 6*time.Hour, "periodic blob GC interval (0 disables)")
+	gcGrace := flag.Duration("blob-gc-grace", time.Hour, "minimum unused blob age before GC (must be positive)")
 	ttl := flag.Int("lease-ttl", DefaultLeaseTTL, "default job lease TTL in seconds")
 	autoWave := flag.Bool("auto-wave", true, "enable adaptive UCB auto-wave replenishment for v3 workers")
 	flag.Parse()
+	if *gcGrace <= 0 || *gcInterval < 0 {
+		log.Fatal("blob GC grace must be positive and interval nonnegative")
+	}
 
 	tokens := map[string]string{}
 	for _, item := range strings.Split(os.Getenv("FAMILYFORGE_DEVICES"), ",") {
@@ -863,7 +871,7 @@ func main() {
 		}
 	}
 	shared := strings.TrimSpace(os.Getenv("FAMILYFORGE_SHARED_TOKEN"))
-	if len(tokens) == 0 && shared == "" {
+	if len(tokens) == 0 && shared == "" && !*gcOnce {
 		log.Fatal("set FAMILYFORGE_DEVICES=device=token,... or FAMILYFORGE_SHARED_TOKEN=...")
 	}
 
@@ -872,7 +880,18 @@ func main() {
 		resolvedDir = filepath.Dir(*v2Path)
 	}
 
-	s := NewStateWithDir(tokens, shared, *path, *v2Path, resolvedDir, *ttl, *autoWave)
+	s := newStateWithBlobDir(tokens, shared, *path, *v2Path, resolvedDir, *blobDir, *ttl, *autoWave)
+	s.gcGrace = *gcGrace
+	if *gcOnce {
+		result, err := s.CollectBlobGarbage(*gcGrace)
+		if err != nil {
+			log.Fatal(err)
+		}
+		raw, _ := json.Marshal(result)
+		fmt.Println(string(raw))
+		return
+	}
+	s.StartBlobGC(*gcInterval)
 	s.StartFlusher(60 * time.Second)
 	s.StartBaselineWatcher(2 * time.Minute)
 
@@ -885,6 +904,7 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 	}
 
+	shutdownDone := make(chan struct{})
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
@@ -894,6 +914,7 @@ func main() {
 		defer cancel()
 		_ = srv.Shutdown(ctx)
 		s.Close()
+		close(shutdownDone)
 	}()
 
 	log.Printf("FamilyForge v3 server listening on %s (data_dir=%s, v2_migration=%s, lease_ttl=%ds, auto_wave=%v)",
@@ -902,4 +923,5 @@ func main() {
 		s.Close()
 		log.Fatal(err)
 	}
+	<-shutdownDone
 }

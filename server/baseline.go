@@ -375,6 +375,8 @@ func (s *State) baselineMetaFilePath() string {
 // ApplyBaselineCSV validates a 1000-group merged.csv, persists it & its donor f64 blobs,
 // updates all 1..1000 main_L baselines, retires already-merged wins, and re-ranks targets.
 func (s *State) ApplyBaselineCSV(sha string, raw []byte, source string) (map[string]any, error) {
+	s.gcMarkMu.RLock()
+	defer s.gcMarkMu.RUnlock()
 	parsed, err := ParseMergedCSV(raw)
 	if err != nil {
 		return nil, err

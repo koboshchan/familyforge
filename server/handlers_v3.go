@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"os"
@@ -639,6 +640,8 @@ func (s *State) validateV3Candidate(n int, c *EliteCandidate) error {
 }
 
 func (s *State) handleV3Candidates(w http.ResponseWriter, r *http.Request) {
+	s.gcMarkMu.RLock()
+	defer s.gcMarkMu.RUnlock()
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
@@ -715,6 +718,8 @@ type V3ReportRequest struct {
 }
 
 func (s *State) handleV3Report(w http.ResponseWriter, r *http.Request) {
+	s.gcMarkMu.RLock()
+	defer s.gcMarkMu.RUnlock()
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
@@ -987,11 +992,20 @@ func (s *State) handleV3BlobUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "store failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if p.TokenID != "" {
-		s.Lock()
-		s.grantTokenBlobsLocked(p.TokenID, s.now(), hash)
-		s.Unlock()
+	s.Lock()
+	if s.blobUploads == nil {
+		s.blobUploads = map[string]int64{}
 	}
+	s.blobUploads[p.WorkerID]++
+	firstUpload := s.blobUploads[p.WorkerID] == 1
+	if p.TokenID != "" {
+		s.grantTokenBlobsLocked(p.TokenID, s.now(), hash)
+	}
+	s.Unlock()
+	if firstUpload {
+		log.Printf("blob upload succeeded worker=%q bytes=%d", p.WorkerID, len(raw))
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"blob_hash": hash,
 		"byte_len":  len(raw),
@@ -1333,18 +1347,19 @@ func (s *State) handleV3Stats(w http.ResponseWriter, r *http.Request) {
 			actN = wi.ActiveN
 		}
 		workersList = append(workersList, map[string]any{
-			"worker_id":       wi.WorkerID,
-			"device_type":     wi.DeviceType,
-			"online":          online,
-			"last_seen":       wi.LastSeen.Format(time.RFC3339),
-			"jobs_leased":     wi.JobsLeased,
-			"jobs_completed":  wi.JobsCompleted,
-			"total_layouts":   wi.TotalLayouts,
-			"active_stage":    actStage,
-			"active_n":        actN,
-			"last_throughput": workerEffectiveThroughputLocked(wi, now),
-			"version":         wi.Version,
-			"capabilities":    wi.Capabilities,
+			"worker_id":                wi.WorkerID,
+			"blob_uploads_since_start": s.blobUploads[wi.WorkerID],
+			"device_type":              wi.DeviceType,
+			"online":                   online,
+			"last_seen":                wi.LastSeen.Format(time.RFC3339),
+			"jobs_leased":              wi.JobsLeased,
+			"jobs_completed":           wi.JobsCompleted,
+			"total_layouts":            wi.TotalLayouts,
+			"active_stage":             actStage,
+			"active_n":                 actN,
+			"last_throughput":          workerEffectiveThroughputLocked(wi, now),
+			"version":                  wi.Version,
+			"capabilities":             wi.Capabilities,
 		})
 	}
 	sort.Slice(workersList, func(i, j int) bool {

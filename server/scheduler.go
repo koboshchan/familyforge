@@ -808,6 +808,9 @@ func (s *State) ingestCandidatesLocked(
 				c.BlobHash = h
 			}
 		}
+		if c.BlobHash != "" && !s.Blobs.Has(c.BlobHash) {
+			continue
+		}
 		c.CoordsB64 = ""
 		c.UpdatedAt = now.Format(time.RFC3339)
 

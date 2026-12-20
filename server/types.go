@@ -266,6 +266,13 @@ type SyncEvent struct {
 }
 
 type State struct {
+	snapshotMu sync.Mutex   // serialize snapshot rotation and GC durable-root capture
+	gcMarkMu   sync.RWMutex // validation-to-reference transactions versus GC mark
+	gcRunMu    sync.Mutex
+	stopGC     chan struct{}
+	gcDone     chan struct{}
+	gcGrace    time.Duration
+
 	sync.Mutex
 	Hall          map[int][]Entry
 	Tokens        map[string]string // token -> device name
@@ -297,6 +304,7 @@ type State struct {
 	baselineMtime     time.Time
 
 	WorkerTokens    map[string]*WorkerTokenRecord
+	blobUploads     map[string]int64 // successful uploads since server start (admin stats only)
 	tokenBlobGrants map[string]map[string]time.Time
 	wsMu            sync.Mutex
 	wsNextID        uint64

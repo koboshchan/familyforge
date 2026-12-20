@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 const blobMemCacheMax = 512
@@ -20,6 +21,8 @@ const blobMemCacheMax = 512
 // In-memory fallback is automatic when rootDir == "" (used by ephemeral unit tests).
 type BlobStore struct {
 	rootDir string
+	blobDir string
+	ioMu    sync.Mutex // serializes access/touch with GC unlink
 	mu      sync.RWMutex
 	mem     map[string][]byte
 	memKeys []string
@@ -27,13 +30,24 @@ type BlobStore struct {
 }
 
 func NewBlobStore(dataDir string) *BlobStore {
+	return NewBlobStoreAt(dataDir, "")
+}
+
+// NewBlobStoreAt keeps certified CSVs with metadata while allowing blobs on another volume.
+func NewBlobStoreAt(dataDir, blobDir string) *BlobStore {
+	if blobDir == "" && dataDir != "" {
+		blobDir = filepath.Join(dataDir, "blobs")
+	}
 	bs := &BlobStore{
 		rootDir: dataDir,
+		blobDir: blobDir,
 		mem:     make(map[string][]byte),
 		csvMem:  make(map[int]string),
 	}
+	if blobDir != "" {
+		_ = os.MkdirAll(blobDir, 0700)
+	}
 	if dataDir != "" {
-		_ = os.MkdirAll(filepath.Join(dataDir, "blobs"), 0700)
 		_ = os.MkdirAll(filepath.Join(dataDir, "certified"), 0700)
 	}
 	return bs
@@ -53,7 +67,7 @@ func isValidHexHash(h string) bool {
 }
 
 func (bs *BlobStore) blobPath(hash string) string {
-	return filepath.Join(bs.rootDir, "blobs", hash[:2], hash+".bin")
+	return filepath.Join(bs.blobDir, hash[:2], hash+".bin")
 }
 
 func (bs *BlobStore) cachePut(hash string, raw []byte) {
@@ -62,7 +76,7 @@ func (bs *BlobStore) cachePut(hash string, raw []byte) {
 	bs.mu.Lock()
 	defer bs.mu.Unlock()
 	if _, exists := bs.mem[hash]; !exists {
-		if bs.rootDir != "" && len(bs.memKeys) >= blobMemCacheMax {
+		if bs.blobDir != "" && len(bs.memKeys) >= blobMemCacheMax {
 			evict := bs.memKeys[0]
 			bs.memKeys = bs.memKeys[1:]
 			delete(bs.mem, evict)
@@ -110,6 +124,8 @@ func GzipBytes(raw []byte) ([]byte, error) {
 
 // Put stores canonical (uncompressed) bytes and returns their SHA-256 hex digest.
 func (bs *BlobStore) Put(raw []byte) (string, error) {
+	bs.ioMu.Lock()
+	defer bs.ioMu.Unlock()
 	if len(raw) == 0 {
 		return "", fmt.Errorf("empty blob")
 	}
@@ -119,7 +135,7 @@ func (bs *BlobStore) Put(raw []byte) (string, error) {
 	sum := sha256.Sum256(raw)
 	hash := hex.EncodeToString(sum[:])
 
-	if bs.rootDir != "" {
+	if bs.blobDir != "" {
 		dst := bs.blobPath(hash)
 		if _, err := os.Stat(dst); os.IsNotExist(err) {
 			if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
@@ -127,6 +143,7 @@ func (bs *BlobStore) Put(raw []byte) (string, error) {
 			}
 			tmp := fmt.Sprintf("%s.%s.tmp", dst, randHex(4))
 			if err := os.WriteFile(tmp, raw, 0600); err != nil {
+				_ = os.Remove(tmp)
 				return "", err
 			}
 			if err := os.Rename(tmp, dst); err != nil {
@@ -138,14 +155,26 @@ func (bs *BlobStore) Put(raw []byte) (string, error) {
 			}
 		}
 	}
+	if bs.blobDir != "" {
+		if err := bs.touchLocked(hash); err != nil {
+			return "", err
+		}
+	}
 	bs.cachePut(hash, raw)
 	return hash, nil
 }
 
 func (bs *BlobStore) Get(hash string) ([]byte, error) {
+	bs.ioMu.Lock()
+	defer bs.ioMu.Unlock()
 	hash = strings.ToLower(strings.TrimSpace(hash))
 	if !isValidHexHash(hash) {
 		return nil, fmt.Errorf("invalid blob hash %q", hash)
+	}
+	if bs.blobDir != "" {
+		if err := bs.touchLocked(hash); err != nil {
+			return nil, err
+		}
 	}
 	bs.mu.RLock()
 	if data, ok := bs.mem[hash]; ok {
@@ -156,7 +185,7 @@ func (bs *BlobStore) Get(hash string) ([]byte, error) {
 	}
 	bs.mu.RUnlock()
 
-	if bs.rootDir == "" {
+	if bs.blobDir == "" {
 		return nil, os.ErrNotExist
 	}
 	raw, err := os.ReadFile(bs.blobPath(hash))
@@ -167,22 +196,28 @@ func (bs *BlobStore) Get(hash string) ([]byte, error) {
 	return raw, nil
 }
 
+// touchLocked refreshes reuse grace even for deduplicated uploads and cached reads.
+// GC uses a fixed mark-time cutoff, so any access after marking protects the file
+// for the entire sweep, regardless of how long the sweep takes.
+func (bs *BlobStore) touchLocked(hash string) error {
+	now := time.Now()
+	return os.Chtimes(bs.blobPath(hash), now, now)
+}
+
 func (bs *BlobStore) Has(hash string) bool {
+	bs.ioMu.Lock()
+	defer bs.ioMu.Unlock()
 	hash = strings.ToLower(strings.TrimSpace(hash))
 	if !isValidHexHash(hash) {
 		return false
 	}
+	if bs.blobDir != "" {
+		return bs.touchLocked(hash) == nil
+	}
 	bs.mu.RLock()
+	defer bs.mu.RUnlock()
 	_, ok := bs.mem[hash]
-	bs.mu.RUnlock()
-	if ok {
-		return true
-	}
-	if bs.rootDir == "" {
-		return false
-	}
-	_, err := os.Stat(bs.blobPath(hash))
-	return err == nil
+	return ok
 }
 
 func (bs *BlobStore) PutCoordsB64(n int, b64 string) (string, error) {

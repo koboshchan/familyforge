@@ -181,3 +181,35 @@ These measurements predate the sparse Cholesky update. The comparison used match
 | CPU `close_certify`: exact closer (`n=147`, vs C++ HiGHS) | `4,287.5 ms` | **`4,460.7 ms`** | **`~1.0x`** |
 
 *(On an idle RTX 4070 SUPER without concurrent GPU load, fused shared-memory CUDA Stage 1 reaches `31,000+` layouts/s at `n=147` and `84,000+` layouts/s at `n=39`, while keeping all CPU worker threads in a single ~840 MB GIL-free process.)*
+
+## Blob storage maintenance
+
+The server sweeps unused content-addressed blobs every six hours by default.
+Configure `-blob-gc-interval` (`0` disables automatic sweeps) and
+`-blob-gc-grace` (positive duration, default `1h`). An administrator can
+POST `/api/v3/admin/blobs/gc` with their Bearer token to run the same sweep
+and receive scanned, retained, deleted and freed-byte counts. Worker-only
+tokens cannot run GC. Overlapping sweeps are rejected.
+
+GC retains hashes from every current snapshot field, temporary worker blob
+grants, and the persisted snapshot, both recovery WALs and legacy v2 state.
+Corrupt recovery metadata aborts marking before anything is deleted. Newly
+uploaded, deduplicated or reused blobs receive a fresh grace period. Marking
+is synchronized with validation-to-commit transactions; touching and unlinking
+are serialized. Unknown filenames and nonregular files are left alone.
+Successful per-worker upload counts since startup appear in authenticated
+v3 stats as `blob_uploads_since_start`.
+
+Metadata and certified CSVs remain in `-data-dir`. To place only binary blobs
+on another volume, set `-blob-dir /blobs` and bind-mount that directory, for
+example `F:/familyforge/blobs:/blobs`. The default remains `data-dir/blobs`.
+
+For a volume migration, stop only the server and leave workers running to
+reconnect. Back up metadata and WALs, run the offline maintenance command
+`familyforge-server -blob-gc-once -data-dir DATA -v2-state DATA/forge_v2_state.json`,
+then copy the surviving blob files. With the server still stopped, independently
+verify source and destination counts and SHA-256 content hashes against every
+filename before removing any original. Reconfigure the mount and `-blob-dir`,
+restart the server, and check authenticated worker upload counters. Keep the
+metadata backup until recovery and uploads are verified. Offline GC must never
+run against a store being served by another process.

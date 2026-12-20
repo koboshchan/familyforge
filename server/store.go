@@ -54,6 +54,7 @@ func atomicWriteBytes(path string, data []byte) error {
 	}
 	tmp := fmt.Sprintf("%s.%s.tmp", path, randHex(4))
 	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
@@ -83,6 +84,10 @@ func NewState(tokens map[string]string, sharedToken, v1Path, v2Path string, defa
 }
 
 func NewStateWithDir(tokens map[string]string, sharedToken, v1Path, v2Path, dataDir string, defaultTTL int, autoWave bool) *State {
+	return newStateWithBlobDir(tokens, sharedToken, v1Path, v2Path, dataDir, "", defaultTTL, autoWave)
+}
+
+func newStateWithBlobDir(tokens map[string]string, sharedToken, v1Path, v2Path, dataDir, blobDir string, defaultTTL int, autoWave bool) *State {
 	if defaultTTL <= 0 {
 		defaultTTL = DefaultLeaseTTL
 	}
@@ -114,7 +119,7 @@ func NewStateWithDir(tokens map[string]string, sharedToken, v1Path, v2Path, data
 		BaselineMainL: map[int]float64{},
 		BaselineBlobs: map[int]string{},
 		WorkerTokens:  map[string]*WorkerTokenRecord{},
-		Blobs:         NewBlobStore(dataDir),
+		Blobs:         NewBlobStoreAt(dataDir, blobDir),
 		Events:        NewEventBus(EventRingSize),
 		StartedAt:     time.Now().UTC(),
 		Now:           func() time.Time { return time.Now().UTC() },
@@ -935,6 +940,8 @@ func (s *State) pruneCompletedV3JobsLocked(keepCompleted int) {
 // FlushSnapshot writes compact state_meta.json outside s.Mutex and atomically rotates wal.ndjson
 // so continuous worker traffic never prevents WAL compaction.
 func (s *State) FlushSnapshot() error {
+	s.snapshotMu.Lock()
+	defer s.snapshotMu.Unlock()
 	if s.DataDir == "" {
 		return nil
 	}
@@ -942,12 +949,26 @@ func (s *State) FlushSnapshot() error {
 	s.pruneAllBasinsLocked(MaxBasinsPerN)
 	snap := s.cloneSnapshotLocked()
 	walRotated := false
+	pendingRotation := false
 	if wp, fp := s.walPath(), s.walFlushingPath(); wp != "" && fp != "" {
-		_ = os.Remove(fp)
-		if err := os.Rename(wp, fp); err == nil {
-			walRotated = true
+		if _, err := os.Stat(fp); err == nil {
+			// A failed prior snapshot (or replay on startup) still needs this WAL.
+			// Do not overwrite it. The new snapshot will cover both WAL files.
+			pendingRotation = true
+		} else if !os.IsNotExist(err) {
+			s.Unlock()
+			return err
+		}
+		if !pendingRotation {
+			if err := os.Rename(wp, fp); err == nil {
+				walRotated = true
+			} else if !os.IsNotExist(err) {
+				s.Unlock()
+				return err
+			}
 		}
 	}
+
 	s.walOps = 0
 	s.Unlock()
 
@@ -958,7 +979,7 @@ func (s *State) FlushSnapshot() error {
 	if err := atomicWriteBytes(s.metaPath(), data); err != nil {
 		return err
 	}
-	if walRotated {
+	if walRotated || pendingRotation {
 		_ = os.Remove(s.walFlushingPath())
 	} else {
 		s.Lock()
@@ -1001,6 +1022,11 @@ func (s *State) StartFlusher(interval time.Duration) {
 }
 
 func (s *State) Close() {
+	if s.stopGC != nil {
+		close(s.stopGC)
+		<-s.gcDone
+		s.stopGC = nil
+	}
 	if s.stopBaseline != nil {
 		close(s.stopBaseline)
 		<-s.baselineDone
