@@ -54,8 +54,8 @@ type publicBestSummary struct {
 	CertifiedWins     int     `json:"certified_wins"`
 	ExactTies         int     `json:"exact_ties"`
 	TargetsScoreDelta float64 `json:"targets_score_delta"`
-	BaselineSHA       string  `json:"baseline_sha,omitempty"`
 	BaselineScore     float64 `json:"baseline_score,omitempty"`
+	CurrentScore      float64 `json:"current_score,omitempty"`
 }
 
 type publicBestRow struct {
@@ -238,16 +238,12 @@ func (s *State) handlePublicStats(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Best current results summary & leaderboard (scores/n/summary only; never layouts, coordinates, hashes, or solver families)
-	shortBaseSHA := s.BaselineSHA
-	if len(shortBaseSHA) > 8 {
-		shortBaseSHA = shortBaseSHA[:8]
-	}
 	bestSummary := publicBestSummary{
 		TotalTargets:  len(s.Targets),
 		EliteGroups:   len(s.V2.Elites),
-		BaselineSHA:   shortBaseSHA,
 		BaselineScore: s.BaselineScore,
 	}
+	var certifiedDelta float64
 	seenResultN := make(map[int]bool, len(s.V2.Elites)+len(s.V2.CertifiedWins))
 	bestRows := make([]publicBestRow, 0, len(s.V2.Elites))
 
@@ -289,6 +285,10 @@ func (s *State) handlePublicStats(w http.ResponseWriter, r *http.Request) {
 			}
 			if win.L <= mainL-1e-6 {
 				status = "certified"
+				// A better elite may be unverified. Only the certified length
+				// replaces main's contribution to the overall score.
+				certifiedDelta += (win.L - mainL) / math.Sqrt(float64(n))
+				bestSummary.CertifiedWins++
 			} else if status == "open" {
 				status = "closed"
 			}
@@ -301,9 +301,6 @@ func (s *State) handlePublicStats(w http.ResponseWriter, r *http.Request) {
 		scoreDelta := diff / math.Sqrt(float64(n))
 		if diff <= -1e-6 {
 			bestSummary.StrictWins++
-			if status == "certified" {
-				bestSummary.CertifiedWins++
-			}
 			bestSummary.TargetsScoreDelta += scoreDelta
 		} else if math.Abs(diff) < 1e-6 {
 			bestSummary.ExactTies++
@@ -324,6 +321,9 @@ func (s *State) handlePublicStats(w http.ResponseWriter, r *http.Request) {
 	}
 	for n := range s.V2.CertifiedWins {
 		collectN(n)
+	}
+	if s.BaselineScore > 0 {
+		bestSummary.CurrentScore = s.BaselineScore + certifiedDelta
 	}
 	sort.Slice(bestRows, func(i, j int) bool {
 		if bestRows[i].GapMM != bestRows[j].GapMM {
@@ -437,6 +437,11 @@ const publicStatsHTML = `<!DOCTYPE html>
       <div class="kpi" id="kUptime">-</div>
       <div class="kpi-sub" id="kDedup">-</div>
     </div>
+    <div class="card">
+      <h2>Current Score</h2>
+      <div class="kpi" id="kScore">-</div>
+      <div class="kpi-sub" id="kScoreSub">Awaiting baseline</div>
+    </div>
   </div>
 
   <div class="two">
@@ -542,9 +547,15 @@ async function poll() {
     const bc = d.best_current || {};
     const bs = bc.summary || {};
     const br = bc.results || [];
+    const hasScore = Number.isFinite(bs.current_score);
+    const wins = bs.certified_wins || 0;
+    document.getElementById('kScore').textContent = hasScore ? bs.current_score.toFixed(8) : '-';
+    document.getElementById('kScoreSub').textContent = !hasScore ? 'Awaiting baseline'
+      : wins ? 'Main + ' + fmtInt(wins) + ' certified ' + (wins === 1 ? 'win' : 'wins') : 'Main baseline';
+
     const deltaScore = Number(bs.targets_score_delta || 0);
     const baseTag = (Number(bs.baseline_score || 0) > 0)
-      ? (' &middot; baseline ' + (bs.baseline_sha ? esc(bs.baseline_sha) + ' ' : '') + '(' + Number(bs.baseline_score).toFixed(6) + ')')
+      ? (' &middot; baseline ' + Number(bs.baseline_score).toFixed(8))
       : '';
     document.getElementById('bestSummary').innerHTML =
       '<span class="win">' + fmtInt(bs.strict_wins) + ' strict wins</span> (' + fmtInt(bs.certified_wins) + ' certified) &middot; ' +

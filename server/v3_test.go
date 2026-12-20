@@ -597,6 +597,38 @@ func TestV3HeartbeatCancelAndConcurrentMixedFleetStress(t *testing.T) {
 	wg.Wait()
 }
 
+func TestPublicCurrentScoreUsesOnlyUnmergedCertifiedWins(t *testing.T) {
+	s := NewState(nil, "", "", "", 120)
+	mux := s.buildMux()
+	summary := func() publicBestSummary {
+		t.Helper()
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/public/stats", nil))
+		var stats publicStatsPayload
+		if err := json.Unmarshal(w.Body.Bytes(), &stats); err != nil {
+			t.Fatal(err)
+		}
+		return stats.BestCurrent.Summary
+	}
+
+	s.BaselineScore = 22.125
+	s.BaselineMainL = map[int]float64{4: 2.2, 9: 3.3, 16: 4.4, 25: 5.5, 36: 6.6}
+	s.V2.Elites[4] = []EliteCandidate{{L: 2.01}}
+	s.V2.Elites[16] = []EliteCandidate{{L: 4.1, Closed: true}}
+	s.V2.CertifiedWins[25] = EliteCandidate{L: 5.5}    // merged
+	s.V2.CertifiedWins[36] = EliteCandidate{L: 6.6001} // beaten by main
+	if got := summary(); got.CurrentScore != s.BaselineScore || got.CertifiedWins != 0 {
+		t.Fatalf("without unmerged wins, expected main score, got %+v", got)
+	}
+
+	s.V2.CertifiedWins[4] = EliteCandidate{L: 2.16} // better uncertified elite
+	s.V2.CertifiedWins[9] = EliteCandidate{L: 3.27} // no elite or active target
+	want := s.BaselineScore - 0.04/2 - 0.03/3
+	if got := summary(); math.Abs(got.CurrentScore-want) > 1e-12 || got.CertifiedWins != 2 {
+		t.Fatalf("expected two certified wins and score %.9f, got %+v", want, got)
+	}
+}
+
 func TestPublicStatsOnlyNoResultsLeakAndWorkerAuthEnforced(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 18, 15, 0, 0, 0, time.UTC)
@@ -657,6 +689,10 @@ func TestPublicStatsOnlyNoResultsLeakAndWorkerAuthEnforced(t *testing.T) {
 	if recRoot.Code != 200 || !strings.Contains(recRoot.Body.String(), "/api/public/stats") || !strings.Contains(recRoot.Body.String(), "Best Current Results") {
 		t.Fatalf("expected 200 public stats page with Best Current Results on /, got %d", recRoot.Code)
 	}
+	html := recRoot.Body.String()
+	if strings.Count(html, `class="kpi"`) != 5 || !strings.Contains(html, "<h2>Current Score</h2>") || !strings.Contains(html, "bs.current_score") {
+		t.Fatal("expected a fifth public stat card for the current score")
+	}
 
 	// Seed an old stale worker (>10 min ago) and verify it is hidden from public fleet list
 	s.Lock()
@@ -675,6 +711,9 @@ func TestPublicStatsOnlyNoResultsLeakAndWorkerAuthEnforced(t *testing.T) {
 		t.Fatalf("expected 200 on /api/public/stats, got %d", recPub.Code)
 	}
 	pubBody := recPub.Body.String()
+	if strings.Contains(pubBody, `"current_score"`) {
+		t.Fatal("current score should be unavailable until a baseline is loaded")
+	}
 	for _, forbidden := range []string{
 		"coords_b64", "SECRET_COORDS_BASE64_PAYLOAD", "id,x,y,deg", "266_0", "s0.5000",
 		"blob_hash", "deadbeefblobhash266", "graph_hash", "cafebabebasinhash266",
@@ -882,15 +921,19 @@ func TestAutoBaselineRefreshThroughputWindowInterleaveAndWalCompaction(t *testin
 		t.Fatalf("baseline v2 upload failed: %d %s", recB2.Code, recB2.Body.String())
 	}
 
-	// Verify n=405 win was automatically retired while n=542 remains certified, and public stats shows short SHA without leaks
+	// Only n=542 still improves the refreshed baseline. Keep the baseline hash private.
 	recPub := httptest.NewRecorder()
 	mux.ServeHTTP(recPub, httptest.NewRequest("GET", "/api/public/stats", nil))
 	var pub publicStatsPayload
 	if err := json.Unmarshal(recPub.Body.Bytes(), &pub); err != nil {
 		t.Fatalf("public stats json: %v", err)
 	}
-	if pub.BestCurrent.Summary.BaselineSHA != "9a3bfbc3" || pub.BestCurrent.Summary.CertifiedWins != 1 || pub.BestCurrent.Summary.StrictWins != 1 {
-		t.Fatalf("expected baseline_sha=9a3bfbc3 and 1 remaining unmerged certified win (n=542), got %+v", pub.BestCurrent.Summary)
+	if strings.Contains(recPub.Body.String(), "baseline_sha") || strings.Contains(recPub.Body.String(), "9a3bfbc3") {
+		t.Fatal("public stats exposed the baseline hash")
+	}
+	wantScore := s.BaselineScore + (23.776305-23.776309)/math.Sqrt(542)
+	if got := pub.BestCurrent.Summary; got.CertifiedWins != 1 || got.StrictWins != 1 || math.Abs(got.CurrentScore-wantScore) > 1e-12 {
+		t.Fatalf("expected only n=542 to improve the refreshed baseline, got %+v", got)
 	}
 
 	// 3. Verify FP32-dominant GPU (RTX 4070 SUPER) interleaves 2 squeeze_broad before 1 squeeze_refine,
