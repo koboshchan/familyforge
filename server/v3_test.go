@@ -1361,3 +1361,111 @@ func TestLLMsTxtAndRevocableWorkerOnlyTokensWithWSRevocation(t *testing.T) {
 		t.Fatalf("expected reloaded WorkerTokenRecord with revoked state and stats, got %+v", recReload)
 	}
 }
+
+func TestV3StreamWinAttributionBanditTieDiscountAndCloseMargin(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	s := NewStateWithDir(map[string]string{}, "adminTok", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, true)
+	defer s.Close()
+	s.Now = func() time.Time { return now }
+	mux := s.buildMux()
+
+	doJSON := func(method, path, wid string, body any) *httptest.ResponseRecorder {
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		req.Header.Set("Authorization", "Bearer adminTok")
+		if wid != "" {
+			req.Header.Set("X-Worker-ID", wid)
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		return w
+	}
+
+	// Seed target n=590 with main_L=24.780
+	tr := true
+	w := doJSON("POST", "/api/v3/targets/seed", "admin", V3SeedRequest{
+		Targets: []V3TargetSeedItem{
+			{N: 590, MainL: 24.780, Tier: "within_shell_spike", Priority: 130.0, Families: []string{"soft_triple_konig", "motif_step_surgical"}},
+		},
+		EnableAutoWave: &tr,
+	})
+	if w.Code != 200 {
+		t.Fatalf("seed failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 1. Verify bandit discounts exact-tie clones vs strict improvements
+	s.Lock()
+	armTie := s.updateBanditLocked(590, "motif_step_surgical", 24.780, 1.0, 1, 1, 0)
+	armWin := s.updateBanditLocked(590, "soft_triple_konig", 24.778, 1.0, 1, 1, 1)
+	tieReward := armTie.RewardSum
+	winReward := armWin.RewardSum
+	// Verify close margin tightens as queue depth grows, while <= +1.5mm always passes
+	mLow := s.closeMarginForNLocked(590, 24.780, 4)
+	mHigh := s.closeMarginForNLocked(590, 24.780, 60)
+	alwaysAdmit := s.isCloseCandidateCompetitiveLocked(590, 24.781, 60)
+	s.Unlock()
+
+	if !(winReward > tieReward*5.0) {
+		t.Fatalf("expected strict win reward (%.3f) >> exact-tie reward (%.3f)", winReward, tieReward)
+	}
+	if !(mHigh < mLow*0.5) {
+		t.Fatalf("expected saturated close margin (%.5f) << idle margin (%.5f)", mHigh, mLow)
+	}
+	if !alwaysAdmit {
+		t.Fatalf("expected +1mm near-miss to always be admitted regardless of close queue depth")
+	}
+
+	// 2. Verify stream_candidates immediately credits OpStats & Bandit when recording a certified win
+	rawBlob := makeRawBlobF64(590, 0.5)
+	reqUp := httptest.NewRequest("POST", "/api/v3/blobs?n=590&dtype=f64", bytes.NewReader(rawBlob))
+	reqUp.Header.Set("Authorization", "Bearer adminTok")
+	wUp := httptest.NewRecorder()
+	mux.ServeHTTP(wUp, reqUp)
+	if wUp.Code != 200 {
+		t.Fatalf("blob upload failed: %d", wUp.Code)
+	}
+	var upOut struct {
+		BlobHash string `json:"blob_hash"`
+	}
+	_ = json.Unmarshal(wUp.Body.Bytes(), &upOut)
+
+	wStream := doJSON("POST", "/api/v3/candidates", "worker-1", V3StreamCandidatesRequest{
+		WorkerID: "worker-1",
+		N:        590,
+		Family:   "soft_triple_konig",
+		Stage:    StageCloseCertify,
+		Candidates: []EliteCandidate{{
+			N:                590,
+			L:                24.777,
+			RawL:             24.779,
+			Family:           "soft_triple_konig",
+			GraphHash:        "win_hash_590",
+			BlobHash:         upOut.BlobHash,
+			Closed:           true,
+			BeatsMain:        true,
+			DeltaMM:          3.0,
+			CertifiedLiteral: "24.77700000000000000000000000000000000000000000000000",
+			CertifiedPandas:  "24.77700000000000000000000000000000000000000000000000",
+			CSVText:          "id,x,y,deg\n590_0,s0.0,s0.0,s0.0\n",
+		}},
+	})
+	if wStream.Code != 200 {
+		t.Fatalf("stream_candidates failed: %d %s", wStream.Code, wStream.Body.String())
+	}
+
+	s.Lock()
+	opSt := s.V2.OpStats["soft_triple_konig"]
+	bArm := s.Bandit["within_shell_spike:soft_triple_konig"]
+	s.Unlock()
+	if opSt == nil || opSt.CertifiedWins != 1 || opSt.BestDeltaMM < 2.99 {
+		t.Fatalf("expected stream_candidates to credit OpStats certified win, got %+v", opSt)
+	}
+	if bArm == nil || bArm.Wins != 2 { // 1 from manual updateBanditLocked + 1 from stream_candidates
+		t.Fatalf("expected stream_candidates to credit Bandit arm wins, got %+v", bArm)
+	}
+}

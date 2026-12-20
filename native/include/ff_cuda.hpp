@@ -86,22 +86,22 @@ inline CudaGPUProfile derive_cuda_profile_for_n(CudaGPUProfile prof, int n, int 
         else if (n <= 300) { b1 = 4096; b2 = 256; k = std::min(28, std::max(1, n - 1)); }
         else if (n <= 600) { b1 = 3072; b2 = 192; k = 32; }
         else { b1 = 2048; b2 = 128; k = 32; }
-        steps1 = 300; outer2 = 7; iters2 = 30;
+        steps1 = 300; outer2 = 8; iters2 = 48;
     } else if (prof.vram_gb >= 20.0) {
         if (n <= 150) { b1 = 4096; b2 = 192; k = std::min(28, std::max(1, n - 1)); }
         else if (n <= 500) { b1 = 2048; b2 = 128; k = 32; }
         else { b1 = 1024; b2 = 96; k = 32; }
-        steps1 = 280; outer2 = 7; iters2 = 28;
+        steps1 = 280; outer2 = 7; iters2 = 44;
     } else if (prof.use_bf16 && prof.vram_gb >= 11.0) {
         if (n <= 150) { b1 = 3072; b2 = 96; k = std::min(28, std::max(1, n - 1)); }
         else if (n <= 500) { b1 = 1536; b2 = 64; k = 32; }
         else { b1 = 768; b2 = 48; k = 32; }
-        steps1 = 280; outer2 = 6; iters2 = 24;
+        steps1 = 280; outer2 = 7; iters2 = 44;
     } else {
         if (n <= 150) { b1 = 2048; b2 = 128; k = std::min(28, std::max(1, n - 1)); }
         else if (n <= 500) { b1 = 1024; b2 = 96; k = 32; }
         else { b1 = 512; b2 = 64; k = 32; }
-        steps1 = 260; outer2 = 6; iters2 = 24;
+        steps1 = 260; outer2 = 7; iters2 = 40;
     }
     if (prof.free_vram_gb > 0.0 && prof.free_vram_gb < 1.5) {
         b1 = std::min(b1, 1024);
@@ -128,7 +128,7 @@ Stage1CudaOutput relax_stage1_only_cuda(
     int target_B = 0,
     int top_k = 0,
     uint64_t fanout_seed = 0,
-    const std::vector<double>& target_deltas = {0.0005, 0.002, 0.006, 0.015, 0.03});
+    const std::vector<double>& target_deltas = {0.00015, 0.0006, 0.0020, 0.0055, 0.0130});
 
 // Pure CUDA C++ Stage 2: Zero-sync float64 PHR-ALM + per-block Two-Loop L-BFGS + exact all-pairs FP64 verify.
 Stage2CudaOutput relax_stage2_only_cuda(

@@ -50,7 +50,7 @@ std::vector<ScoredSeed> search_soft_triple_konig_seeds(
     uint64_t seed,
     const std::vector<Layout>& parent_layouts,
     const MainBank* main_bank,
-    double budget_sec = 2.5);
+    double budget_sec = 0.55);
 
 std::pair<std::vector<Layout>, std::vector<std::string>> generate_family_batch_cpu(
     const std::string& family,

@@ -931,18 +931,24 @@ std::vector<ScoredSeed> search_soft_triple_konig_seeds(
     std::mt19937_64 rng(seed ^ 0xD1B54A32D192ED03ull);
     DonorPool bank = pick_konig_donors_cpp(n, L_ref, parent_layouts, main_bank, 6);
 
+    auto elapsed = [&]() {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+
     std::vector<DonorEntry> donors;
     for (int kd : {n + 1, n + 2, n, n - 1, n + 3}) {
         auto it = bank.by_count.find(kd);
         if (it == bank.by_count.end()) continue;
-        for (size_t i = 0; i < std::min<size_t>(3, it->second.size()); ++i) {
+        for (size_t i = 0; i < std::min<size_t>(2, it->second.size()); ++i) {
             donors.push_back({it->second[i].L, it->second[i].tag + "_k" + std::to_string(kd), it->second[i].q_0L});
         }
     }
-    for (size_t i = 0; i < std::min<size_t>(4, bank.shell_donors.size()); ++i) {
+    // Only build up to 2 cross-shell clones if within preprocessing budget (< 25% of total budget)
+    const size_t max_sh = (donors.size() >= 4) ? 1 : 2;
+    for (size_t i = 0; i < std::min<size_t>(max_sh, bank.shell_donors.size()) && elapsed() < budget_sec * 0.25; ++i) {
         const auto& sd = bank.shell_donors[i];
         if (auto cl = dual_axis_clone_one(sd.q_0L, sd.Lk, -sd.dk, n, L_ref, "BLTR", 0.015, 0.001, rng)) {
-            if (std::get<2>(*cl) <= 0.022) {
+            if (std::get<2>(*cl) <= 0.028) {
                 donors.push_back({std::get<1>(*cl), "sh" + std::to_string(sd.k_cand), std::move(std::get<0>(*cl))});
             }
         }
@@ -953,7 +959,7 @@ std::vector<ScoredSeed> search_soft_triple_konig_seeds(
 
     auto accept_cand = [&](const Layout& merged, double T, const std::string& tag) {
         int ng = static_cast<int>(merged.size());
-        if (ng < n - 2) return;
+        if (ng < n - 3) return;
         Layout q_out;
         if (ng >= n) {
             auto comp = compact_k_subset(merged, n);
@@ -963,13 +969,16 @@ std::vector<ScoredSeed> search_soft_triple_konig_seeds(
             q_out = box_0L(fill_small_deficit_0L(merged, n, T, rng)).first;
         }
         auto st = pair_stress_stats(q_out);
-        if (st.max_ov > 0.038 || st.num_bad > std::max(20, n / 12)) return;
+        const bool need_more = (scored.size() < 8);
+        const double ov_lim = need_more ? 0.060 : 0.042;
+        const int bad_lim = need_more ? std::max(36, n / 6) : std::max(24, n / 10);
+        if (st.max_ov > ov_lim || st.num_bad > bad_lim) return;
         auto [qc, Lc] = center_box(q_out);
         double merit = (Lc - L_ref) + 0.12 * st.max_ov + 0.015 * st.sum_ov;
         scored.push_back({merit, Lc, st.max_ov, std::move(qc), tag + ";ng=" + std::to_string(ng)});
     };
 
-    static constexpr double SHRINKS[3] = {0.0010, 0.0025, 0.0048};
+    static constexpr double SHRINKS[3] = {0.0008, 0.0022, 0.0045};
     static constexpr double TOLS[3] = {0.016, 0.023, 0.028};
     double T_main = std::max(std::sqrt(static_cast<double>(n)) + 1e-4, L_ref - SHRINKS[seed % 3]);
 
@@ -978,19 +987,25 @@ std::vector<ScoredSeed> search_soft_triple_konig_seeds(
         std::vector<std::pair<std::string, Layout>> vars;
     };
     std::vector<DonorVars> vpd;
-    for (size_t di = 0; di < std::min<size_t>(7, donors.size()); ++di) {
+    const size_t max_donors = std::min<size_t>(5, donors.size());
+    for (size_t di = 0; di < max_donors && (vpd.size() < 2 || elapsed() < budget_sec * 0.45); ++di) {
         DonorVars dv;
         dv.name = donors[di].tag;
-        int syms[3] = {0, static_cast<int>(1 + (rng() % 3)), static_cast<int>(4 + (rng() % 4))};
-        for (int sym : syms) {
+        int syms[2] = {0, static_cast<int>(1 + (rng() % 7))};
+        for (int si = 0; si < 2; ++si) {
+            int sym = syms[si];
             Layout qs = apply_d4_0L(donors[di].q_0L, sym);
-            auto crop = max_count_crop_origin(qs, T_main);
-            if (crop.count >= 4) {
-                Layout sub;
-                for (size_t k = 0; k < qs.size(); ++k) {
-                    if (crop.mask[k]) sub.push_back({qs[k].x - crop.ox, qs[k].y - crop.oy, qs[k].a});
+            // Run O(n log n) witness crop only for sym==0 on top 3 donors; O(n) corner anchors are instant!
+            if (si == 0 && di < 3 && elapsed() < budget_sec * 0.35) {
+                auto crop = max_count_crop_origin(qs, T_main);
+                if (crop.count >= 4) {
+                    Layout sub;
+                    sub.reserve(crop.count);
+                    for (size_t k = 0; k < qs.size(); ++k) {
+                        if (crop.mask[k]) sub.push_back({qs[k].x - crop.ox, qs[k].y - crop.oy, qs[k].a});
+                    }
+                    dv.vars.emplace_back("s" + std::to_string(sym) + "opt", std::move(sub));
                 }
-                dv.vars.emplace_back("s" + std::to_string(sym) + "opt", std::move(sub));
             }
             const std::pair<const char*, std::pair<double, double>> anchors[4] = {
                 {"BL", {0.0, 0.0}},
@@ -1010,12 +1025,8 @@ std::vector<ScoredSeed> search_soft_triple_konig_seeds(
         if (!dv.vars.empty()) vpd.push_back(std::move(dv));
     }
 
-    auto elapsed = [&]() {
-        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    };
-
     const int nd = static_cast<int>(vpd.size());
-    for (int i = 0; i < nd && elapsed() < budget_sec; ++i) {
+    for (int i = 0; i < nd && (scored.empty() || elapsed() < budget_sec * 0.72); ++i) {
         const Layout* va = nullptr;
         const Layout* vb = nullptr;
         for (const auto& v : vpd[i].vars) {
@@ -1023,15 +1034,15 @@ std::vector<ScoredSeed> search_soft_triple_konig_seeds(
             if (!vb && v.first.size() >= 2 && v.first.substr(v.first.size() - 2) == "TR") vb = &v.second;
         }
         if (va && vb) {
-            for (int ti = 0; ti < 2; ++ti) {
+            for (int ti = 0; ti < 2 && (scored.empty() || elapsed() < budget_sec * 0.72); ++ti) {
                 double tol = TOLS[ti];
                 accept_cand(konig_mis_merge(*va, *vb, tol), T_main, "ostk;self=" + vpd[i].name);
-                if (nd >= 2) {
+                if (nd >= 2 && elapsed() < budget_sec * 0.72) {
                     const auto& vc = vpd[(i + 1) % nd].vars.front().second;
-                    auto [cp, seam] = select_seam_patch(*va, *vb, vc, tol, 10);
-                    auto snaps = dual_contact_snaps(cp, seam, T_main, 0.50, 3);
-                    for (size_t si = 0; si < snaps.size(); ++si) {
-                        accept_cand(soft_triple_konig_solve(*va, *vb, snaps[si], tol, 240), T_main,
+                    auto [cp, seam] = select_seam_patch(*va, *vb, vc, tol, 9);
+                    auto snaps = dual_contact_snaps(cp, seam, T_main, 0.50, 2);
+                    for (size_t si = 0; si < snaps.size() && elapsed() < budget_sec * 0.72; ++si) {
+                        accept_cand(soft_triple_konig_solve(*va, *vb, snaps[si], tol, 160), T_main,
                                     "ostk;self3=" + vpd[i].name + "+" + vpd[(i + 1) % nd].name);
                     }
                 }
@@ -1039,8 +1050,8 @@ std::vector<ScoredSeed> search_soft_triple_konig_seeds(
         }
     }
 
-    int max_rounds = std::max(12, std::min(40, B));
-    for (int r = 0; r < max_rounds && nd >= 1 && elapsed() < budget_sec; ++r) {
+    int max_rounds = std::max(10, std::min(28, B));
+    for (int r = 0; r < max_rounds && nd >= 1 && (scored.size() < 4 || elapsed() < budget_sec); ++r) {
         double T_cur = std::max(std::sqrt(static_cast<double>(n)) + 1e-4, L_ref - SHRINKS[r % 3]);
         double tol = TOLS[r % 3];
         int ia = static_cast<int>(rng() % nd);
@@ -1062,13 +1073,15 @@ std::vector<ScoredSeed> search_soft_triple_konig_seeds(
         Layout ab_m = konig_mis_merge(va, vb, tol);
         accept_cand(ab_m, T_cur, "ostk;ab=" + vpd[ia].name + "+" + vpd[ib].name);
 
-        auto [cp, seam] = select_seam_patch(va, vb, vc, tol, 11);
-        if (!cp.empty()) {
-            auto snaps = dual_contact_snaps(cp, seam, T_cur, 0.50, 3);
-            for (size_t si = 0; si < snaps.size(); ++si) {
-                Layout tri = soft_triple_konig_solve(va, vb, snaps[si], tol, 260);
-                if (tri.size() >= ab_m.size()) {
-                    accept_cand(tri, T_cur, "ostk;abc=" + vpd[ia].name + "+" + vpd[ib].name + "+" + vpd[ic].name);
+        if (elapsed() < budget_sec) {
+            auto [cp, seam] = select_seam_patch(va, vb, vc, tol, 9);
+            if (!cp.empty()) {
+                auto snaps = dual_contact_snaps(cp, seam, T_cur, 0.50, 2);
+                for (size_t si = 0; si < snaps.size() && elapsed() < budget_sec; ++si) {
+                    Layout tri = soft_triple_konig_solve(va, vb, snaps[si], tol, 160);
+                    if (tri.size() >= ab_m.size()) {
+                        accept_cand(tri, T_cur, "ostk;abc=" + vpd[ia].name + "+" + vpd[ib].name + "+" + vpd[ic].name);
+                    }
                 }
             }
         }

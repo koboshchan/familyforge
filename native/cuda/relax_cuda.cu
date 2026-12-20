@@ -213,26 +213,43 @@ __global__ void k_fanout_seed_pack_f32(
 
     int src_k = (b < K_seeds) ? b : ((b - K_seeds) % K_seeds);
     bool perturb = (b >= K_seeds);
-    int tier = perturb ? (((b - K_seeds) / (K_seeds > 0 ? K_seeds : 1)) & 3) : 0;
+    int mode = perturb ? (((b - K_seeds) / (K_seeds > 0 ? K_seeds : 1)) & 7) : 0;
 
-    const float sig_xy_tbl[4]  = {0.0006f, 0.0025f, 0.0080f, 0.0180f};
-    const float sig_ang_tbl[4] = {0.0008f, 0.0032f, 0.0100f, 0.0240f};
-    float sig_xy = sig_xy_tbl[tier];
-    float sig_ang = sig_ang_tbl[tier];
+    const float sig_xy_tbl[4]  = {0.0003f, 0.0015f, 0.0055f, 0.0150f};
+    const float sig_ang_tbl[4] = {0.0004f, 0.0020f, 0.0075f, 0.0200f};
 
     uint64_t b_rng = seed ^ (static_cast<uint64_t>(b) * 0xD1B54A32D192ED03ULL);
     bool flip_x = false;
     bool rot90 = false;
+    float anchor_x = 0.0f, anchor_y = 0.0f;
+    float pocket_r2 = 0.0f;
+    float strip_shift = 0.0f;
+    bool strip_y = false;
+    float wall_cut = 0.0f;
+
+    const float* src_base = d_seeds + static_cast<size_t>(src_k) * n * 3;
     if (perturb) {
         uint64_t sym_bits = splitmix64(b_rng);
         flip_x = (sym_bits & 1ULL) != 0;
         rot90 = (sym_bits & 2ULL) != 0;
+        int a_idx = static_cast<int>((sym_bits >> 8) % static_cast<uint64_t>(n));
+        anchor_x = src_base[3 * a_idx + 0];
+        anchor_y = src_base[3 * a_idx + 1];
+        if (mode == 4) {
+            pocket_r2 = 2.6f * 2.6f;
+        } else if (mode == 5) {
+            pocket_r2 = 4.2f * 4.2f;
+        } else if (mode == 6) {
+            strip_y = ((sym_bits & 4ULL) != 0);
+            strip_shift = (rand_uniform01(b_rng) - 0.5f) * 0.024f;
+        } else if (mode == 7) {
+            wall_cut = fmaxf(1.0f, 0.5f * sqrtf(static_cast<float>(n)) - 2.2f);
+        }
     }
 
     float rx[MAX_PER_THREAD], ry[MAX_PER_THREAD], ra[MAX_PER_THREAD];
     float min_x = 1e30f, max_x = -1e30f, min_y = 1e30f, max_y = -1e30f;
 
-    const float* src_base = d_seeds + static_cast<size_t>(src_k) * n * 3;
     #pragma unroll
     for (int s = 0; s < MAX_PER_THREAD; ++s) {
         const int i = tid + s * BLOCK_THREADS;
@@ -245,6 +262,35 @@ __global__ void k_fanout_seed_pack_f32(
                 uint64_t st = seed ^ (static_cast<uint64_t>(b) * 1000003ULL + static_cast<uint64_t>(i) * 9176ULL);
                 float2 nxy = rand_normal2(st);
                 float2 na = rand_normal2(st);
+                float sig_xy = 0.00015f;
+                float sig_ang = 0.00020f;
+                if (mode < 4) {
+                    sig_xy = sig_xy_tbl[mode];
+                    sig_ang = sig_ang_tbl[mode];
+                } else if (mode == 4 || mode == 5) {
+                    // Localized defect pocket: preserve exterior crystal contacts while unlocking a local rearrangement
+                    float dx = x - anchor_x;
+                    float dy = y - anchor_y;
+                    if (dx * dx + dy * dy <= pocket_r2) {
+                        sig_xy = (mode == 4) ? 0.0090f : 0.0170f;
+                        sig_ang = (mode == 4) ? 0.0140f : 0.0260f;
+                    }
+                } else if (mode == 6) {
+                    // Coherent strip/seam shear + local jitter along one row or column band
+                    float dist_s = fabsf((strip_y ? y : x) - (strip_y ? anchor_y : anchor_x));
+                    if (dist_s <= 1.6f) {
+                        if (strip_y) x += strip_shift;
+                        else y += strip_shift;
+                        sig_xy = 0.0045f;
+                        sig_ang = 0.0070f;
+                    }
+                } else {
+                    // Boundary-layer unlock: free outer rim squares while holding interior lattice tight
+                    if (fmaxf(fabsf(x), fabsf(y)) >= wall_cut) {
+                        sig_xy = 0.0075f;
+                        sig_ang = 0.0130f;
+                    }
+                }
                 x += nxy.x * sig_xy;
                 y += nxy.y * sig_xy;
                 a += na.x * sig_ang;
@@ -608,7 +654,12 @@ __global__ void k_stage1_sat_adam_fused_f32(
         float bc1 = 1.0f - powf(beta1, static_cast<float>(t));
         float bc2 = 1.0f - powf(beta2, static_cast<float>(t));
         float inv_bc2 = 1.0f / bc2;
-        float cos_mult = 0.06f + 0.47f * (1.0f + cosf(3.14159265358979323846f * static_cast<float>(t - 1) / denom_steps));
+        float prog = static_cast<float>(t - 1) / denom_steps;
+        float cos_mult = 0.06f + 0.47f * (1.0f + cosf(3.14159265358979323846f * prog));
+        if (prog > 0.85f) {
+            float tail = (prog - 0.85f) * (1.0f / 0.15f);
+            cos_mult *= (1.0f - 0.75f * tail);  // smooth final-15% settle without hurting mid-run relaxation
+        }
         float step_xy = (cos_mult / bc1) * lr_xy;
         float step_ang = (cos_mult / bc1) * lr_ang;
 
@@ -1568,21 +1619,24 @@ __global__ void k_stage2_adam_step_f64(
     }
 }
 
-// Per-layout Two-Loop L-BFGS direction + Verlet cap + z1/z2 trial points in ONE kernel!
+// Per-layout Two-Loop L-BFGS direction + Hessian-scaled init + adaptive step scale + z1/z2 trial points!
 __global__ void k_lbfgs_direction_f64(
-    const double* __restrict__ d_z,     // [B, D]
-    const double* __restrict__ d_g,     // [B, D]
-    const double* __restrict__ d_S,     // [B, LBFGS_HIST, D]
-    const double* __restrict__ d_Y,     // [B, LBFGS_HIST, D]
-    const double* __restrict__ d_R,     // [B, LBFGS_HIST]
+    const double* __restrict__ d_z,         // [B, D]
+    const double* __restrict__ d_g,         // [B, D]
+    const double* __restrict__ d_S,         // [B, LBFGS_HIST, D]
+    const double* __restrict__ d_Y,         // [B, LBFGS_HIST, D]
+    const double* __restrict__ d_R,         // [B, LBFGS_HIST]
+    const double* __restrict__ d_rho,       // [B]
+    const double* __restrict__ d_step_sc,   // [B]
+    const int* __restrict__ d_hist_cnt,     // [B]
+    const int* __restrict__ d_head,         // [B]
     int B,
     int D,
-    int count,
-    int head,
-    double* __restrict__ d_dir,         // [B, D]
-    double* __restrict__ d_dg,          // [B]
-    double* __restrict__ d_z1,          // [B, D]
-    double* __restrict__ d_z2           // [B, D]
+    double L_lb,
+    double* __restrict__ d_dir,             // [B, D]
+    double* __restrict__ d_dg,              // [B]
+    double* __restrict__ d_z1,              // [B, D]
+    double* __restrict__ d_z2               // [B, D]
 ) {
     __shared__ double sh_red[2][16];
     __shared__ double sh_alpha[LBFGS_HIST];
@@ -1596,6 +1650,11 @@ __global__ void k_lbfgs_direction_f64(
     const double* S = d_S + static_cast<size_t>(b) * LBFGS_HIST * D;
     const double* Y = d_Y + static_cast<size_t>(b) * LBFGS_HIST * D;
     const double* R = d_R + static_cast<size_t>(b) * LBFGS_HIST;
+
+    const double rho_b = d_rho[b];
+    const double step_sc = d_step_sc[b];
+    const int count = d_hist_cnt[b];
+    const int head = d_head[b];
 
     double q_reg[MAX_D_PER_THREAD];
     double g2_local = 0.0;
@@ -1615,7 +1674,7 @@ __global__ void k_lbfgs_direction_f64(
 
     const int m_cur = (count < LBFGS_HIST) ? count : LBFGS_HIST;
 
-    // Loop 1:Newest to oldest
+    // Loop 1: Newest to oldest
     for (int k = 0; k < m_cur; ++k) {
         int slot = (head - 1 - k + LBFGS_HIST * 4) % LBFGS_HIST;
         const double* s_k = S + static_cast<size_t>(slot) * D;
@@ -1638,7 +1697,8 @@ __global__ void k_lbfgs_direction_f64(
     }
     __syncthreads();
 
-    double gamma = 1.0;
+    // Curvature-aware default gamma: matches ~1/rho PHR-ALM Hessian so iteration 0 accepts Armijo!
+    double gamma = fmin(0.02 / fmax(1.0, gnorm), 0.5 / fmax(1.0, rho_b));
     if (m_cur > 0) {
         int last = (head - 1 + LBFGS_HIST * 4) % LBFGS_HIST;
         const double* s_l = S + static_cast<size_t>(last) * D;
@@ -1651,11 +1711,9 @@ __global__ void k_lbfgs_direction_f64(
         }
         double sy_sum, yy_sum;
         block_reduce_sum2(sy_l, yy_l, sh_red, sy_sum, yy_sum);
-        if (yy_sum > 1e-30) {
-            gamma = fmin(1e3, fmax(1e-6, sy_sum / fmax(1e-30, yy_sum)));
+        if (yy_sum > 1e-30 && sy_sum > 1e-30) {
+            gamma = fmin(10.0, fmax(1e-8, sy_sum / yy_sum));
         }
-    } else {
-        gamma = 0.05 / fmax(1.0, gnorm);
     }
 
     #pragma unroll
@@ -1686,7 +1744,7 @@ __global__ void k_lbfgs_direction_f64(
         }
     }
 
-    // direction = -q_reg; check descent dg < -1e-20
+    // direction = -q_reg; fallback to curvature-scaled steepest descent if non-descent
     double dg_local = 0.0;
     #pragma unroll
     for (int s = 0; s < MAX_D_PER_THREAD; ++s) {
@@ -1699,14 +1757,14 @@ __global__ void k_lbfgs_direction_f64(
     double dg_sum, d3;
     block_reduce_sum2(dg_local, 0.0, sh_red, dg_sum, d3);
 
-    if (dg_sum >= -1e-20) {
-        double inv_gn = -1.0 / fmax(1.0, gnorm);
+    if (dg_sum >= -1e-24) {
+        double sd_sc = -fmin(0.02 / fmax(1.0, gnorm), 0.5 / fmax(1.0, rho_b));
         dg_local = 0.0;
         #pragma unroll
         for (int s = 0; s < MAX_D_PER_THREAD; ++s) {
             const int j = tid + s * BLOCK_THREADS;
             if (j < D) {
-                double sd = g[j] * inv_gn;
+                double sd = g[j] * sd_sc;
                 q_reg[s] = sd;
                 dg_local += sd * g[j];
             }
@@ -1714,7 +1772,7 @@ __global__ void k_lbfgs_direction_f64(
         block_reduce_sum2(dg_local, 0.0, sh_red, dg_sum, d3);
     }
 
-    // Cap single-step coordinate displacement (j < D - 1) to 0.20
+    // Cap single-step coordinate displacement (j < D - 1) to 0.15 and apply adaptive step_sc
     double max_c_local = 0.0;
     #pragma unroll
     for (int s = 0; s < MAX_D_PER_THREAD; ++s) {
@@ -1725,7 +1783,7 @@ __global__ void k_lbfgs_direction_f64(
     }
     double dmin, max_comp;
     block_reduce_minmax(0.0, max_c_local, sh_red, dmin, max_comp);
-    double cap = (max_comp > 0.20) ? (0.20 / fmax(1e-12, max_comp)) : 1.0;
+    double cap = ((max_comp > 0.15) ? (0.15 / fmax(1e-12, max_comp)) : 1.0) * step_sc;
 
     double* dir_out = d_dir + static_cast<size_t>(b) * D;
     double* z1_out = d_z1 + static_cast<size_t>(b) * D;
@@ -1737,9 +1795,15 @@ __global__ void k_lbfgs_direction_f64(
         if (j < D) {
             double dj = q_reg[s] * cap;
             double zj = z[j];
+            double z1v = zj + dj;
+            double z2v = zj + 0.20 * dj;
+            if (j + 1 == D) {
+                z1v = fmax(L_lb, z1v);
+                z2v = fmax(L_lb, z2v);
+            }
             dir_out[j] = dj;
-            z1_out[j] = zj + dj;
-            z2_out[j] = zj + 0.25 * dj;
+            z1_out[j] = z1v;
+            z2_out[j] = z2v;
         }
     }
     if (tid == 0) {
@@ -1747,7 +1811,7 @@ __global__ void k_lbfgs_direction_f64(
     }
 }
 
-// Branchless 2-point Armijo selection + L-BFGS curvature history update
+// Adaptive 2-point Armijo selection + clean per-block L-BFGS curvature history & step-scale backoff
 __global__ void k_lbfgs_accept_f64(
     double* __restrict__ d_z,
     double* __restrict__ d_f,
@@ -1762,9 +1826,11 @@ __global__ void k_lbfgs_accept_f64(
     double* __restrict__ d_S,
     double* __restrict__ d_Y,
     double* __restrict__ d_R,
+    double* __restrict__ d_step_sc,
+    int* __restrict__ d_hist_cnt,
+    int* __restrict__ d_head,
     int B,
-    int D,
-    int head
+    int D
 ) {
     __shared__ double sh_red[2][16];
     const int b = blockIdx.x;
@@ -1777,7 +1843,7 @@ __global__ void k_lbfgs_accept_f64(
     double f2 = d_f2[b];
 
     bool ok1 = isfinite(f1) && (f1 <= f0 + 1e-4 * dg);
-    bool ok2 = (!ok1) && isfinite(f2) && (f2 <= f0 + 2.5e-5 * dg);
+    bool ok2 = (!ok1) && isfinite(f2) && (f2 <= f0 + 2e-5 * dg);
     bool accepted = ok1 || ok2;
 
     double* z = d_z + static_cast<size_t>(b) * D;
@@ -1795,8 +1861,9 @@ __global__ void k_lbfgs_accept_f64(
     }
     double sy_sum, dummy;
     block_reduce_sum2(sy_local, 0.0, sh_red, sy_sum, dummy);
-    bool valid_curv = accepted && (sy_sum > 1e-18);
+    bool valid_curv = accepted && (sy_sum > 1e-22);
 
+    const int head = d_head[b];
     double* S_slot = d_S + (static_cast<size_t>(b) * LBFGS_HIST + head) * D;
     double* Y_slot = d_Y + (static_cast<size_t>(b) * LBFGS_HIST + head) * D;
 
@@ -1804,9 +1871,6 @@ __global__ void k_lbfgs_accept_f64(
         if (valid_curv) {
             S_slot[j] = zn[j] - z[j];
             Y_slot[j] = gn[j] - g[j];
-        } else {
-            S_slot[j] = 0.0;
-            Y_slot[j] = 0.0;
         }
         if (accepted) {
             z[j] = zn[j];
@@ -1814,10 +1878,33 @@ __global__ void k_lbfgs_accept_f64(
         }
     }
     if (tid == 0) {
-        d_R[static_cast<size_t>(b) * LBFGS_HIST + head] = valid_curv ? (1.0 / fmax(1e-30, sy_sum)) : 0.0;
-        if (ok1) d_f[b] = f1;
-        else if (ok2) d_f[b] = f2;
+        if (valid_curv) {
+            d_R[static_cast<size_t>(b) * LBFGS_HIST + head] = 1.0 / sy_sum;
+            d_head[b] = (head + 1) % LBFGS_HIST;
+            d_hist_cnt[b] = d_hist_cnt[b] + 1;
+        }
+        if (ok1) {
+            d_f[b] = f1;
+            d_step_sc[b] = fmin(1.0, d_step_sc[b] * 1.5);
+        } else if (ok2) {
+            d_f[b] = f2;
+            d_step_sc[b] = fmax(1e-6, d_step_sc[b] * 0.5);
+        } else {
+            double ns = fmax(1e-7, d_step_sc[b] * 0.15);
+            d_step_sc[b] = ns;
+            // Reset stale curvature history if line search stalled so next step takes clean curvature-scaled SD
+            if (ns < 1e-2 && d_hist_cnt[b] > 0) {
+                d_hist_cnt[b] = 0;
+                d_head[b] = 0;
+                d_step_sc[b] = 1.0;
+            }
+        }
     }
+}
+
+__global__ void k_fill_double_const(double* d_arr, int B, double val) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < B) d_arr[i] = val;
 }
 
 __global__ void k_pick_better_inflated_f64(
@@ -1968,7 +2055,7 @@ Stage1CudaOutput relax_stage1_only_cuda(
     }
 
     std::vector<float> h_deltas;
-    if (target_deltas.empty()) h_deltas = {0.0005f, 0.002f, 0.006f, 0.015f, 0.03f};
+    if (target_deltas.empty()) h_deltas = {0.00015f, 0.0006f, 0.0020f, 0.0055f, 0.0130f};
     else for (double d : target_deltas) h_deltas.push_back(static_cast<float>(d));
 
     float* d_seeds = pool.get<float>(0, h_seeds.size());
@@ -2164,12 +2251,16 @@ Stage2CudaOutput relax_stage2_only_cuda(
 
     double* d_part_e   = (G_m0 > 1) ? pool.get<double>(55, static_cast<size_t>(B) * G_m0) : nullptr;
     double* d_part_gL  = (G_m0 > 1) ? pool.get<double>(56, static_cast<size_t>(B) * G_m0) : nullptr;
+    double* d_step_sc  = pool.get<double>(57, B);
+    int* d_hist_cnt    = pool.get<int>(58, B);
+    int* d_head        = pool.get<int>(59, B);
+    const double L_lb_s2 = std::sqrt(static_cast<double>(n)) * 0.99;
 
     FF_CUDA_CHECK(cudaMemcpy(d_p_in, h_in.data(), h_in.size() * sizeof(double), cudaMemcpyHostToDevice));
 
     auto t0 = std::chrono::steady_clock::now();
 
-    k_init_stage2_z_f64<<<B, BLOCK_THREADS>>>(d_p_in, B, n, L_ref, 350.0, d_z, d_rho);
+    k_init_stage2_z_f64<<<B, BLOCK_THREADS>>>(d_p_in, B, n, L_ref, 250.0, d_z, d_rho);
 
     FF_CUDA_CHECK(cudaMemsetAsync(d_lwx, 0, static_cast<size_t>(B) * n * sizeof(double)));
     FF_CUDA_CHECK(cudaMemsetAsync(d_lwy, 0, static_cast<size_t>(B) * n * sizeof(double)));
@@ -2222,20 +2313,22 @@ Stage2CudaOutput relax_stage2_only_cuda(
             FF_CUDA_CHECK(cudaMemsetAsync(d_S, 0, static_cast<size_t>(B) * LBFGS_HIST * D * sizeof(double)));
             FF_CUDA_CHECK(cudaMemsetAsync(d_Y, 0, static_cast<size_t>(B) * LBFGS_HIST * D * sizeof(double)));
             FF_CUDA_CHECK(cudaMemsetAsync(d_R, 0, static_cast<size_t>(B) * LBFGS_HIST * sizeof(double)));
+            FF_CUDA_CHECK(cudaMemsetAsync(d_hist_cnt, 0, static_cast<size_t>(B) * sizeof(int)));
+            FF_CUDA_CHECK(cudaMemsetAsync(d_head, 0, static_cast<size_t>(B) * sizeof(int)));
+            k_fill_double_const<<<(B + 127) / 128, 128>>>(d_step_sc, B, 1.0);
 
             launch_eval_m0(d_z, d_f, d_g);
 
-            int head = 0;
             for (int it = 0; it < inner_iters; ++it) {
                 k_lbfgs_direction_f64<<<B, BLOCK_THREADS>>>(
-                    d_z, d_g, d_S, d_Y, d_R, B, D, it, head, d_dir, d_dg, d_z1, d_z2);
+                    d_z, d_g, d_S, d_Y, d_R, d_rho, d_step_sc, d_hist_cnt, d_head,
+                    B, D, L_lb_s2, d_dir, d_dg, d_z1, d_z2);
                 launch_eval_m0(d_z1, d_f1, d_g1);
                 // Skip z2 evaluation for blocks whose unit step z1 already satisfied Armijo!
                 launch_eval_m0(d_z2, d_f2, d_g2, d_f, d_dg, d_f1);
                 k_lbfgs_accept_f64<<<B, BLOCK_THREADS>>>(
                     d_z, d_f, d_g, d_dg, d_z1, d_f1, d_g1, d_z2, d_f2, d_g2,
-                    d_S, d_Y, d_R, B, D, head);
-                head = (head + 1) % LBFGS_HIST;
+                    d_S, d_Y, d_R, d_step_sc, d_hist_cnt, d_head, B, D);
             }
         }
 
@@ -2251,7 +2344,7 @@ Stage2CudaOutput relax_stage2_only_cuda(
                 std::swap(d_nbr, d_new_nbr);
                 std::swap(d_lpr, d_new_lpr);
             }
-            k_scale_rho_f64<<<(B + 127) / 128, 128>>>(d_rho, B, 3.5);
+            k_scale_rho_f64<<<(B + 127) / 128, 128>>>(d_rho, B, 3.2);
         }
     }
 

@@ -1911,12 +1911,13 @@ CloseResult hybrid_close_candidate_cpp(
 
         double length = bounding_extent(chosen_q);
         if (last - length < 1e-7) {
-            if (++stall_streak >= 3) break;
+            if (++stall_streak >= (best_L <= L_main + 0.003 ? 2 : 3)) break;
         } else {
             stall_streak = 0;
         }
         if (k > 0 && length > last + 1e-7) trust *= 0.35;
         else if (length > last - 1e-8) trust *= 0.42;
+        if (k >= 2 && best_L > L_main + 0.0055 && (last - length) < 0.0008) break;
         if (k > 3 && length > L_main + 0.008 && best_L > L_main + 0.004) break;
         if (trust < 1e-5) break;
         last = length;
@@ -1925,11 +1926,8 @@ CloseResult hybrid_close_candidate_cpp(
     }
 
     // Stage D: Fast Sparse Corner-SOC (adaptive step budget based on proximity to L_main)
-    double rem_soc = time_budget_sec - elapsed();
-    if (best_L <= L_main + 0.016 && rem_soc > 0.25) {
-        int soc_steps = (best_L <= L_main + 0.0045) ? 24 : 12;
-        double soc_budget = (best_L <= L_main + 0.0045) ? std::min(5.0, rem_soc) : std::min(2.0, rem_soc);
-        if (auto q_soc = sparse_corner_soc_cpp(best_p, soc_steps, soc_budget)) {
+    auto try_soc_improve = [&](const Layout& start_p, int steps, double bud, double r0) {
+        if (auto q_soc = sparse_corner_soc_cpp(start_p, steps, bud, r0)) {
             double ov = sat_max_overlap(*q_soc);
             if (ov < -2e-15) {
                 double e_soc = bounding_extent(*q_soc);
@@ -1945,6 +1943,61 @@ CloseResult hybrid_close_candidate_cpp(
                     best_gap = isoc.min_gap;
                     best_p = std::move(isoc.p);
                 }
+            }
+        }
+    };
+
+    double rem_soc = time_budget_sec - elapsed();
+    if (best_L <= L_main + 0.014 && rem_soc > 0.25) {
+        const bool hot = (best_L <= L_main + 0.006);
+        int soc_steps = hot ? 28 : 12;
+        double soc_budget = hot ? std::min(6.0, rem_soc) : std::min(2.0, rem_soc);
+        double soc_r0 = (best_L <= L_main + 0.001) ? 0.00025 : 0.0005;
+        try_soc_improve(best_p, soc_steps, soc_budget, soc_r0);
+    }
+
+    // Near-miss escape polish: if within +0.6mm of beating main (or already beating main),
+    // try one localized high-stress boundary micro-shake + quick ALM + SOC to unlock a better contact graph!
+    double rem_esc = time_budget_sec - elapsed();
+    if (best_L > L_main - 1e-12 && best_L <= L_main + 0.0006 && rem_esc >= 1.5 && best_p.size() >= 16) {
+        const int n_sq = static_cast<int>(best_p.size());
+        // Find most wall-pinched square as pocket anchor
+        int anchor = 0;
+        double worst_wall = -1e9;
+        for (int i = 0; i < n_sq; ++i) {
+            double h = half_extent(best_p[i].a);
+            double w = std::max(std::abs(best_p[i].x) + h, std::abs(best_p[i].y) + h);
+            if (w > worst_wall) { worst_wall = w; anchor = i; }
+        }
+        Layout shaken = best_p;
+        uint64_t rng_st = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(n_sq * 2654435761ULL) ^
+                          static_cast<uint64_t>(std::llround(best_L * 1e9));
+        auto next_u = [&]() {
+            uint64_t z = (rng_st += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            z ^= (z >> 31);
+            return static_cast<double>(z >> 11) * (1.0 / 9007199254740992.0) - 0.5;
+        };
+        const double ax = shaken[anchor].x, ay = shaken[anchor].y;
+        for (int i = 0; i < n_sq; ++i) {
+            double dx = shaken[i].x - ax, dy = shaken[i].y - ay;
+            if (dx * dx + dy * dy <= 9.0) {
+                shaken[i].x += next_u() * 0.0018;
+                shaken[i].y += next_u() * 0.0018;
+                shaken[i].a += next_u() * 0.0024;
+            }
+        }
+        if (auto q_sh = phr_alm_prepolish_cpp(shaken, L_main, 4, 65)) {
+            auto inf_sh = inflated_layout(*q_sh);
+            if (inf_sh.L < best_L) {
+                best_L = inf_sh.L;
+                best_gap = inf_sh.min_gap;
+                best_p = inf_sh.p;
+            }
+            double rem_esc2 = time_budget_sec - elapsed();
+            if (inf_sh.L <= L_main + 0.003 && rem_esc2 > 0.35) {
+                try_soc_improve(inf_sh.p, 16, std::min(2.0, rem_esc2), 0.0003);
             }
         }
     }

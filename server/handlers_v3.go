@@ -688,7 +688,45 @@ func (s *State) handleV3Candidates(w http.ResponseWriter, r *http.Request) {
 			stage = StageSqueezeRefine
 		}
 	}
-	acc, wins, ds, _, recs := s.ingestCandidatesLocked(req.N, req.Family, stage, workerID, req.Candidates, nil, now)
+	acc, wins, ds, uniqBasins, recs := s.ingestCandidatesLocked(req.N, req.Family, stage, workerID, req.Candidates, nil, now)
+	// Credit OpStats & Bandit immediately when stream_candidates records a certified win
+	// (otherwise handleV3Report sees CertifiedWins[n] already populated and credits 0 wins!).
+	if wins > 0 {
+		fam := normalizeFamilyName(req.Family)
+		bestWinL := 0.0
+		bestDeltaMM := 0.0
+		for _, c := range req.Candidates {
+			if c.BeatsMain {
+				if c.Family != "" {
+					fam = normalizeFamilyName(c.Family)
+				}
+				if bestWinL == 0.0 || (c.L > 0 && c.L < bestWinL) {
+					bestWinL = c.L
+				}
+				if c.DeltaMM > bestDeltaMM {
+					bestDeltaMM = c.DeltaMM
+				}
+			}
+		}
+		if fam == "" {
+			fam = "unknown"
+		}
+		st, ok := s.V2.OpStats[fam]
+		if !ok {
+			st = &OperatorStats{Family: fam}
+			s.V2.OpStats[fam] = st
+		}
+		st.CertifiedWins += wins
+		if bestDeltaMM > st.BestDeltaMM {
+			st.BestDeltaMM = bestDeltaMM
+		}
+		cpOp := *st
+		recs = append(recs, walRecord{Op: "op_stat_set", OpStat: &cpOp})
+
+		arm := s.updateBanditLocked(req.N, fam, bestWinL, 0.0, int64(wins), uniqBasins, wins)
+		cpArm := *arm
+		recs = append(recs, walRecord{Op: "bandit_set", Bandit: &cpArm})
+	}
 	s.appendWalBatchLocked(recs...)
 	bestL := s.BestL[req.N]
 	seq := s.Events.CurrentSeq()

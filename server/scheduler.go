@@ -71,7 +71,7 @@ func (s *State) stage1RefineCutoffLocked(n int, mainL float64) float64 {
 	if refL <= 0 {
 		return math.Inf(1)
 	}
-	return refL + 0.042 + 0.0016*math.Sqrt(float64(n))
+	return refL + 0.028 + 0.0010*math.Sqrt(float64(n))
 }
 
 func (s *State) bestClosedLForLocked(n int) float64 {
@@ -123,13 +123,18 @@ func closeJobBestItemL(j *V3Job) float64 {
 }
 
 func (s *State) closeMarginForNLocked(n int, mainL float64, pendingClose int) float64 {
-	margin := 0.012 + 0.0008*math.Sqrt(float64(n))
+	sqN := math.Sqrt(float64(n))
+	margin := 0.010 + 0.00045*sqN
 	if pendingClose < 8 {
-		margin += 0.015
+		margin += 0.012
+	} else if pendingClose >= 48 {
+		margin = 0.0028 + 0.00016*sqN
+	} else if pendingClose >= 20 {
+		margin = 0.0055 + 0.00028*sqN
 	}
-	kWall := math.Ceil(math.Sqrt(float64(n)))
+	kWall := math.Ceil(sqN)
 	if mainL > 0 && math.Abs(mainL-kWall) < 1e-7 && s.closedEliteCountLocked(n) >= 2 {
-		margin = 0.004
+		margin = math.Min(margin, 0.0035)
 	}
 	return margin
 }
@@ -146,7 +151,11 @@ func (s *State) isCloseCandidateCompetitiveLocked(n int, candL float64, pendingC
 	if refL <= 0 {
 		return true
 	}
-	if s.closedEliteCountLocked(n) < 2 && (mainL <= 0 || candL <= mainL+0.10) {
+	// Always admit strict improvements or ultra-tight near-misses (<= +1.5mm) regardless of queue depth!
+	if candL <= refL+0.0015 {
+		return true
+	}
+	if s.closedEliteCountLocked(n) < 2 && (mainL <= 0 || candL <= mainL+0.06) {
 		return true
 	}
 	return candL <= refL+s.closeMarginForNLocked(n, mainL, pendingClose)
@@ -735,8 +744,15 @@ func (s *State) enqueueCloseCertifyLocked(n int, mainL float64, items []Candidat
 		}
 		prio := 220.0
 		if mainL > 0 {
-			// Higher priority the closer (or below!) main_L
-			prio += math.Max(-40.0, math.Min(120.0, (mainL-bestItemL)*800.0))
+			// Strongly prioritize strict improvements and sub-2mm near-misses ahead of distant tail basins
+			gap := bestItemL - mainL
+			if gap < 0 {
+				prio += 200.0 + math.Min(150.0, (-gap)*5000.0)
+			} else if gap <= 0.002 {
+				prio += 80.0 + (0.002-gap)*30000.0
+			} else {
+				prio += math.Max(-40.0, math.Min(60.0, (-gap)*800.0))
+			}
 		}
 		id := fmt.Sprintf("v3_close_n%04d_%s", n, randHex(5))
 		j := &V3Job{
@@ -1074,16 +1090,24 @@ func (s *State) updateBanditLocked(n int, family string, bestL float64, wallSec 
 	arm.UniqueBasins += uniqueBasins
 	arm.Wins += newWins
 
-	reward := 0.15 * math.Min(1.0, float64(uniqueBasins)/4.0)
+	reward := 0.12 * math.Min(1.0, float64(uniqueBasins)/4.0)
+	if newWins > 0 {
+		reward += 2.5 * float64(newWins)
+	}
 	if mainL > 0 && bestL > 0 && !math.IsInf(bestL, 0) && !math.IsNaN(bestL) {
 		gap := bestL - mainL
 		if gap < arm.BestGapToMain {
 			arm.BestGapToMain = gap
 		}
-		if gap < 0 {
-			reward += 1.0 + math.Min(1.0, (-gap*1000.0)/5.0)
+		if gap < -1e-7 {
+			// Strong reward for real strict improvements over main!
+			reward += 1.8 + math.Min(1.8, (-gap*1000.0)/2.0)
+		} else if gap <= 1e-7 {
+			// Discount trivial exact ties with main[n] so copying main cannot hijack 90%+ of fleet UCB pulls
+			reward += 0.15
 		} else {
-			reward += 0.85 * math.Exp(-gap/0.04)
+			// Reward genuine near-misses (< 5mm), decaying quickly for distant basins
+			reward += 0.52 * math.Exp(-gap/0.010)
 		}
 		// Penalize trivial integer-wall ties/collapses (L >= k - 1e-7) so UCB only rewards sub-integer breakthroughs!
 		k := math.Ceil(math.Sqrt(float64(n)))
@@ -1091,7 +1115,7 @@ func (s *State) updateBanditLocked(n int, family string, bestL float64, wallSec 
 			reward *= 0.18
 		}
 	} else if feasible > 0 {
-		reward += 0.3
+		reward += 0.25
 	}
 	arm.RewardSum += reward
 	return arm
@@ -1102,9 +1126,11 @@ func (s *State) pickAutoTargetAndFamilyLocked(stage string, caps WorkerCapabilit
 		return nil, "", 0
 	}
 	totalBanditPulls := 1
+	tierPulls := map[string]int{}
 	for _, arm := range s.Bandit {
 		if arm != nil {
 			totalBanditPulls += arm.Pulls
+			tierPulls[arm.Tier] += arm.Pulls
 		}
 	}
 	logTotal := math.Log(float64(totalBanditPulls) + 1.0)
@@ -1117,15 +1143,25 @@ func (s *State) pickAutoTargetAndFamilyLocked(stage string, caps WorkerCapabilit
 		if tm == nil || tm.N < caps.MinN || tm.N > caps.MaxN {
 			continue
 		}
-		nScore := tm.BasePriority - 1.8*math.Log1p(float64(tm.CompletedJobs)) - 0.8*float64(tm.WaveCursor)
-		// Intensify near-miss targets!
+		nScore := tm.BasePriority - 2.6*math.Log1p(float64(tm.CompletedJobs)) - 1.0*float64(tm.WaveCursor)
+		// Intensify near-miss targets & neighbors of recent wins; cool off exact-tie dead targets!
 		if bl, ok := s.BestL[tm.N]; ok && tm.MainL > 0 {
 			gap := bl - tm.MainL
-			if gap > 0 && gap <= 0.015 {
-				nScore += 14.0 * (1.0 - gap/0.015)
-			} else if gap < 0 {
-				// Already beating main: still allow occasional deeper polish, slightly lower base urgency
-				nScore += 4.0
+			if gap > 1e-7 && gap <= 0.010 {
+				nScore += 15.0 * (1.0 - gap/0.010)
+			} else if gap < -1e-7 {
+				// Already beating main: keep slight polish urgency for deeper wins
+				nScore += 5.0
+			} else if math.Abs(gap) <= 1e-7 && tm.CompletedJobs >= 8 {
+				// Repeatedly tying main with no breakthrough: shift compute to fresher/higher-n targets
+				nScore -= 6.0
+			}
+		}
+		// Neighbor win cascade boost (empirical wins cluster around n±1, n±2!)
+		for _, dn := range []int{-2, -1, 1, 2} {
+			if _, hasWin := s.V2.CertifiedWins[tm.N+dn]; hasWin {
+				nScore += 10.0
+				break
 			}
 		}
 		// Hardware VRAM affinity (only bias low-VRAM <6GB cards toward smaller n; 11-12GB cards handle n<=1000 at full speed)
@@ -1150,15 +1186,16 @@ func (s *State) pickAutoTargetAndFamilyLocked(stage string, caps WorkerCapabilit
 		}
 		if len(famAllow) > 0 {
 			for f := range famAllow {
-				if f != "cross_elite_graft" || (stage == StageFamilySearch && s.canCrossEliteGraftLocked(tm.N)) {
+				if f != "cross_elite_graft" || s.canCrossEliteGraftLocked(tm.N) {
 					addUniqueStr(&candFams, f)
 				}
 			}
 		}
-		if stage == StageFamilySearch && s.canCrossEliteGraftLocked(tm.N) {
+		if s.canCrossEliteGraftLocked(tm.N) {
 			addUniqueStr(&candFams, "cross_elite_graft")
 		}
 
+		tPulls := tierPulls[tm.Tier]
 		for _, fam := range candFams {
 			if len(famAllow) > 0 && !famAllow[fam] {
 				continue
@@ -1166,11 +1203,17 @@ func (s *State) pickAutoTargetAndFamilyLocked(stage string, caps WorkerCapabilit
 			key := tm.Tier + ":" + fam
 			arm := s.Bandit[key]
 			ucb := 0.55 // optimistic prior for unexplored (tier, family)
+			famPulls := 0
 			if arm != nil && arm.Pulls > 0 {
+				famPulls = arm.Pulls
 				mean := arm.RewardSum / float64(arm.Pulls)
-				ucb = mean + 0.35*math.Sqrt(logTotal/float64(arm.Pulls+1))
+				ucb = mean + 0.55*math.Sqrt(logTotal/float64(arm.Pulls+1))
 			} else {
-				ucb += 0.35 * math.Sqrt(logTotal)
+				ucb += 0.55 * math.Sqrt(logTotal)
+			}
+			// Floor diversity bonus: prevent any active topology-changing operator from being locked out (<8% tier share)
+			if tPulls >= 20 && float64(famPulls) < 0.08*float64(tPulls) {
+				ucb += 0.35
 			}
 			recBonus := 0.0
 			for _, rf := range tm.Families {
@@ -1180,7 +1223,7 @@ func (s *State) pickAutoTargetAndFamilyLocked(stage string, caps WorkerCapabilit
 				}
 			}
 			if fam == "cross_elite_graft" {
-				recBonus = 5.5
+				recBonus = 4.5
 			} else if stage == StageFamilySearch && (fam == "soft_triple_konig" || fam == "dual_axis_konig") {
 				recBonus += 3.5
 			}
@@ -1559,7 +1602,15 @@ func (s *State) leaseV3JobLocked(
 			maxWorkerFS = 8
 		}
 		hasexplicitFS := s.pendingV3StageCountLocked(StageFamilySearch, false) > 0
-		if (pendingClose == 0 || dedicatedFS) &&
+		// Allow 1 hybrid CPU slot to synthesize fresh König/graft seed packs whenever GPU seed packs run dry
+		// and no high-priority close backlog is saturated (avoiding permanent family_search starvation).
+		seedTarget := activeGPUs * 2
+		if seedTarget < 2 {
+			seedTarget = 2
+		}
+		needSeedPacks := (pendingSeedPacks + leasedFSAll) < seedTarget
+		allowHybridFS := needSeedPacks && leasedFSWorker == 0 && pendingClose < 12
+		if (pendingClose == 0 || dedicatedFS || allowHybridFS) &&
 			(hasexplicitFS || ((pendingSeedPacks+leasedFSAll) < maxSeedQueue && leasedFSWorker < maxWorkerFS)) &&
 			s.totalRefineItemsLocked() < BackpressureMaxRefine {
 			var picked *V3Job

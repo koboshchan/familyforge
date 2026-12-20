@@ -719,7 +719,6 @@ private:
                     out.parent_count = static_cast<int>(out.parents.size());
                     std::string fam = job["family"].as_string();
                     if (fam.empty()) fam = "mixed_all";
-                    std::string gen_fam = (fam == "cross_elite_graft") ? "motif_param_evolve" : fam;
                     uint64_t seed = static_cast<uint64_t>(std::max<int64_t>(1, job["seed"].as_int(1)));
                     double L_main = get_main_L(n, job, bank);
                     double L_ref = client_.mirror().get_best_L(n, L_main);
@@ -728,7 +727,7 @@ private:
                     int B = (args_.batch_size > 0) ? args_.batch_size : ((job_B > 0) ? job_B : prof_est.stage1_batch);
                     int K_init = std::min(B, 64);
                     auto [gen_p, gen_g] = generate_family_batch_cpu(
-                        gen_fam, n, L_ref, K_init, seed, out.parents,
+                        fam, n, L_ref, K_init, seed, out.parents,
                         bank.layouts.empty() ? nullptr : &bank);
                     out.seed_pack = std::move(gen_p);
                     out.seed_genomes = std::move(gen_g);
@@ -909,10 +908,9 @@ private:
                             src_note = "parents=" + std::to_string(fetched->parent_count) +
                                        "(bg_pack=" + std::to_string(pack.size()) + "->" + std::to_string(B) + ")";
                         } else {
-                            std::string gen_fam = (fam == "cross_elite_graft") ? "motif_param_evolve" : fam;
                             int K_init = std::min(B, 64);
                             auto [gen_p, gen_g] = generate_family_batch_cpu(
-                                gen_fam, n, L_ref, K_init, seed, fetched->parents,
+                                fam, n, L_ref, K_init, seed, fetched->parents,
                                 bank.layouts.empty() ? nullptr : &bank);
                             pack = std::move(gen_p);
                             pack_genomes = std::move(gen_g);
@@ -986,7 +984,7 @@ private:
                 std::vector<std::pair<Layout, JsonValue>> survivors;
                 int local_dedup_skip = 0;
                 const double s1_emit_cutoff = (stage == STAGE_SQUEEZE_BROAD && L_ref > 0.0)
-                    ? (L_ref + 0.045 + 0.0018 * std::sqrt(static_cast<double>(n)))
+                    ? (L_ref + 0.032 + 0.0012 * std::sqrt(static_cast<double>(n)))
                     : 1e300;
 
                 for (size_t ri = 0; ri < L_top.size(); ++ri) {
@@ -1275,8 +1273,8 @@ private:
                             NativeCertReport cr;
                             bool beats = false;
                             // Run native C++ official MPFR+GMP interval-escalating certification check
-                            // (overlapped with WebSocket blob upload!) whenever competitive or beating main.
-                            if (cl.L_best <= L_main + 1e-4) {
+                            // (overlapped with WebSocket blob upload!) whenever strictly beating or tying within rounding.
+                            if (cl.L_best <= L_main + 1e-9) {
                                 cr = certify_single_candidate_native(n, cl.p_best, L_main);
                                 beats = cr.certified && cr.beats_main;
                             }
