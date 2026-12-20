@@ -306,6 +306,7 @@ type State struct {
 	WorkerTokens    map[string]*WorkerTokenRecord
 	blobUploads     map[string]int64 // successful uploads since server start (admin stats only)
 	tokenBlobGrants map[string]map[string]time.Time
+	nextGrantSweep  time.Time
 	wsMu            sync.Mutex
 	wsNextID        uint64
 	wsConns         map[string]map[uint64]func()

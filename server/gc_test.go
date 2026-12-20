@@ -53,6 +53,7 @@ func TestBlobGCAllRootsAndGrace(t *testing.T) {
 	}
 	fresh := gcBlob(t, s, "fresh", false)
 	orphan := gcBlob(t, s, "orphan", true)
+	s.tokenBlobGrants["token"][orphan] = s.now().Add(-time.Minute)
 	reused := gcBlob(t, s, "reuse", true)
 	if _, err := s.Blobs.Put([]byte("reuse")); err != nil {
 		t.Fatal(err)

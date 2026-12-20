@@ -12,10 +12,10 @@ import (
 )
 
 const (
-	RoleAdmin             = "admin"
-	RoleWorker            = "worker"
-	TokenBlobGrantTTL     = 45 * time.Minute
-	MaxBlobGrantsPerToken = 1024
+	RoleAdmin              = "admin"
+	RoleWorker             = "worker"
+	TokenBlobGrantTTL      = 45 * time.Minute
+	blobGrantSweepInterval = time.Minute
 )
 
 type AuthPrincipal struct {
@@ -188,10 +188,29 @@ func (s *State) isPrincipalActive(p AuthPrincipal) bool {
 	return active
 }
 
+// Sweep all tokens so idle devices don't retain expired grants. A token may
+// serve many devices, so only expiry or revocation should remove a live grant.
+func (s *State) pruneBlobGrantsLocked(now time.Time) {
+	for tokenID, grants := range s.tokenBlobGrants {
+		for hash, exp := range grants {
+			if now.After(exp) {
+				delete(grants, hash)
+			}
+		}
+		if len(grants) == 0 {
+			delete(s.tokenBlobGrants, tokenID)
+		}
+	}
+	s.nextGrantSweep = now.Add(blobGrantSweepInterval)
+}
+
 // Lease-scoped blob read grants so worker-only tokens can download ONLY blobs needed for their leased jobs.
 func (s *State) grantTokenBlobsLocked(tokenID string, now time.Time, hashes ...string) {
 	if tokenID == "" || len(hashes) == 0 {
 		return
+	}
+	if !now.Before(s.nextGrantSweep) {
+		s.pruneBlobGrantsLocked(now)
 	}
 	if s.tokenBlobGrants == nil {
 		s.tokenBlobGrants = map[string]map[string]time.Time{}
@@ -206,29 +225,6 @@ func (s *State) grantTokenBlobsLocked(tokenID string, now time.Time, hashes ...s
 		h = strings.ToLower(strings.TrimSpace(h))
 		if h != "" {
 			gm[h] = exp
-		}
-	}
-	if len(gm) > MaxBlobGrantsPerToken {
-		for k, tExp := range gm {
-			if now.After(tExp) {
-				delete(gm, k)
-			}
-		}
-		if len(gm) > MaxBlobGrantsPerToken {
-			type kv struct {
-				h string
-				t time.Time
-			}
-			all := make([]kv, 0, len(gm))
-			for k, tExp := range gm {
-				all = append(all, kv{k, tExp})
-			}
-			sort.Slice(all, func(i, j int) bool { return all[i].t.After(all[j].t) })
-			kept := make(map[string]time.Time, MaxBlobGrantsPerToken)
-			for i := 0; i < MaxBlobGrantsPerToken && i < len(all); i++ {
-				kept[all[i].h] = all[i].t
-			}
-			s.tokenBlobGrants[tokenID] = kept
 		}
 	}
 }
@@ -248,12 +244,16 @@ func (s *State) canPrincipalReadBlobLocked(p AuthPrincipal, hash string, now tim
 	if gm == nil {
 		return false
 	}
-	exp, ok := gm[strings.ToLower(strings.TrimSpace(hash))]
+	hash = strings.ToLower(strings.TrimSpace(hash))
+	exp, ok := gm[hash]
 	if !ok {
 		return false
 	}
 	if now.After(exp) {
-		delete(gm, strings.ToLower(strings.TrimSpace(hash)))
+		delete(gm, hash)
+		if len(gm) == 0 {
+			delete(s.tokenBlobGrants, p.TokenID)
+		}
 		return false
 	}
 	return true

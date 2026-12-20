@@ -122,6 +122,7 @@ func (s *State) CollectBlobGarbage(grace time.Duration) (BlobGCResult, error) {
 		defer s.Unlock()
 		markHashValues(reflect.ValueOf(s.cloneSnapshotLocked()), refs)
 		markHashValues(reflect.ValueOf(s.Hall), refs)
+		s.pruneBlobGrantsLocked(s.now())
 		markHashValues(reflect.ValueOf(s.tokenBlobGrants), refs)
 		for _, path := range []string{s.metaPath(), s.walFlushingPath(), s.walPath(), s.V2Path} {
 			if path != "" {
