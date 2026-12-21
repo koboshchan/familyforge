@@ -1956,20 +1956,13 @@ CloseResult hybrid_close_candidate_cpp(
         try_soc_improve(best_p, soc_steps, soc_budget, soc_r0);
     }
 
-    // Near-miss escape polish: if within +0.6mm of beating main (or already beating main),
-    // try one localized high-stress boundary micro-shake + quick ALM + SOC to unlock a better contact graph!
+    // Multi-kick defect-targeted basin-hopping & dust-to-nondust deepening:
+    // Triggers on hot near-misses (<= +1.5mm) AND newly-found dust/small wins (delta < 50um)
+    // to escape local contact frustration into certified non-dust wins (>= 1um)!
     double rem_esc = time_budget_sec - elapsed();
-    if (best_L > L_main - 1e-12 && best_L <= L_main + 0.0006 && rem_esc >= 1.5 && best_p.size() >= 16) {
+    const bool is_hot_near_miss = (best_L <= L_main + 0.0015 && best_L > L_main - 5e-5);
+    if (is_hot_near_miss && rem_esc >= 1.4 && best_p.size() >= 16) {
         const int n_sq = static_cast<int>(best_p.size());
-        // Find most wall-pinched square as pocket anchor
-        int anchor = 0;
-        double worst_wall = -1e9;
-        for (int i = 0; i < n_sq; ++i) {
-            double h = half_extent(best_p[i].a);
-            double w = std::max(std::abs(best_p[i].x) + h, std::abs(best_p[i].y) + h);
-            if (w > worst_wall) { worst_wall = w; anchor = i; }
-        }
-        Layout shaken = best_p;
         uint64_t rng_st = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(n_sq * 2654435761ULL) ^
                           static_cast<uint64_t>(std::llround(best_L * 1e9));
         auto next_u = [&]() {
@@ -1979,25 +1972,63 @@ CloseResult hybrid_close_candidate_cpp(
             z ^= (z >> 31);
             return static_cast<double>(z >> 11) * (1.0 / 9007199254740992.0) - 0.5;
         };
-        const double ax = shaken[anchor].x, ay = shaken[anchor].y;
+
+        // Locate (a) tightest wall-pinched square and (b) tightest wall-closest tilted defect square
+        int wall_anchor = 0, defect_anchor = -1;
+        double worst_wall = -1e9, best_def_sc = -1e9;
         for (int i = 0; i < n_sq; ++i) {
-            double dx = shaken[i].x - ax, dy = shaken[i].y - ay;
-            if (dx * dx + dy * dy <= 9.0) {
-                shaken[i].x += next_u() * 0.0018;
-                shaken[i].y += next_u() * 0.0018;
-                shaken[i].a += next_u() * 0.0024;
+            double h = half_extent(best_p[i].a);
+            double w = std::max(std::abs(best_p[i].x) + h, std::abs(best_p[i].y) + h);
+            if (w > worst_wall) { worst_wall = w; wall_anchor = i; }
+            if (std::abs(fold_angle_pm_pi4(best_p[i].a)) > 0.006) {
+                if (w > best_def_sc) { best_def_sc = w; defect_anchor = i; }
             }
         }
-        if (auto q_sh = phr_alm_prepolish_cpp(shaken, L_main, 4, 65)) {
-            auto inf_sh = inflated_layout(*q_sh);
-            if (inf_sh.L < best_L) {
-                best_L = inf_sh.L;
-                best_gap = inf_sh.min_gap;
-                best_p = inf_sh.p;
+        if (defect_anchor < 0) defect_anchor = wall_anchor;
+
+        // Kick 0: tilted-defect pocket hop; Kick 1: wall-pinched relief hop;
+        // Kick 2: broader win-deepening / escape hop (runs if Kick 0/1 improved or basin is dust/<= +0.4mm).
+        bool improved_any = false;
+        for (int kick = 0; kick < 3; ++kick) {
+            double rem_k = time_budget_sec - elapsed();
+            if (rem_k < 0.85) break;
+            if (kick == 2 && !improved_any && best_L > L_main + 0.0004) break;
+
+            const double prev_best_L = best_L;
+            const int anc = (kick == 1) ? wall_anchor : defect_anchor;
+            const double ax = best_p[anc].x, ay = best_p[anc].y;
+            const double rad2 = (kick == 0) ? 9.0 : ((kick == 1) ? 11.5 : 17.6);
+            const double amp_xy = (kick == 0) ? 0.0022 : ((kick == 1) ? 0.0026 : 0.0042);
+            const double amp_a  = (kick == 0) ? 0.0032 : ((kick == 1) ? 0.0034 : 0.0058);
+            const double pull_in = (kick == 1) ? 0.9997 : 0.99985;
+
+            Layout shaken = best_p;
+            for (int i = 0; i < n_sq; ++i) {
+                double dx = shaken[i].x - ax, dy = shaken[i].y - ay;
+                if (dx * dx + dy * dy <= rad2) {
+                    shaken[i].x = shaken[i].x * pull_in + next_u() * amp_xy;
+                    shaken[i].y = shaken[i].y * pull_in + next_u() * amp_xy;
+                    shaken[i].a += next_u() * amp_a;
+                }
             }
-            double rem_esc2 = time_budget_sec - elapsed();
-            if (inf_sh.L <= L_main + 0.003 && rem_esc2 > 0.35) {
-                try_soc_improve(inf_sh.p, 16, std::min(2.0, rem_esc2), 0.0003);
+            const int alm_o = (kick == 2) ? 5 : 4;
+            const int alm_i = (kick == 2) ? 80 : 65;
+            if (auto q_sh = phr_alm_prepolish_cpp(shaken, std::min(L_main, best_L), alm_o, alm_i)) {
+                auto inf_sh = inflated_layout(*q_sh);
+                if (inf_sh.L < best_L) {
+                    best_L = inf_sh.L;
+                    best_gap = inf_sh.min_gap;
+                    best_p = inf_sh.p;
+                }
+                double rem_s = time_budget_sec - elapsed();
+                if (inf_sh.L <= std::min(L_main, best_L) + 0.0035 && rem_s > 0.35) {
+                    int s_steps = (kick == 2) ? 22 : 18;
+                    double s_bud = std::min((kick == 2) ? 2.2 : 1.8, rem_s);
+                    try_soc_improve(inf_sh.p, s_steps, s_bud, 0.0003);
+                }
+            }
+            if (best_L < prev_best_L - 1e-9) {
+                improved_any = true;
             }
         }
     }
