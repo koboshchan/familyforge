@@ -233,6 +233,19 @@ __global__ void k_fanout_seed_pack_f32(
         flip_x = (sym_bits & 1ULL) != 0;
         rot90 = (sym_bits & 2ULL) != 0;
         int a_idx = static_cast<int>((sym_bits >> 8) % static_cast<uint64_t>(n));
+        // For localized defect-pocket & strip modes, probe up to 8 candidates to anchor on a tilted defect square!
+        if (mode >= 4 && mode <= 6) {
+            uint64_t probe_rng = b_rng ^ 0x94D049BB133111EBULL;
+            for (int pr = 0; pr < 8; ++pr) {
+                int cand = static_cast<int>(splitmix64(probe_rng) % static_cast<uint64_t>(n));
+                float ang = src_base[3 * cand + 2];
+                float folded = ang - 1.5707963267948966f * rintf(ang * 0.6366197723675813f);
+                if (fabsf(folded) > 0.008f) {
+                    a_idx = cand;
+                    break;
+                }
+            }
+        }
         anchor_x = src_base[3 * a_idx + 0];
         anchor_y = src_base[3 * a_idx + 1];
         if (mode == 4) {
@@ -643,6 +656,8 @@ __global__ void k_stage1_sat_adam_fused_f32(
     constexpr float eps2_wall = 1e-14f;
     constexpr float eps2_pair = 1e-10f;
 
+    const float lr_mult = ((b & 1) == 0) ? 1.0f : 0.72f;
+    const float aniso_sign = ((b & 3) == 2) ? 1.0f : (((b & 3) == 3) ? -1.0f : 0.0f);
     const float denom_steps = static_cast<float>((total_steps > 1) ? (total_steps - 1) : 1);
 
     for (int t = t_start; t <= t_end; ++t) {
@@ -650,18 +665,25 @@ __global__ void k_stage1_sat_adam_fused_f32(
             ? (L_s + (L_t - L_s) * (static_cast<float>(t) / static_cast<float>(ramp_steps)))
             : L_t;
         float half_L = 0.5f * L_cur;
+        float prog = static_cast<float>(t - 1) / denom_steps;
+        // Mild temporary anisotropic box breathing on 50% of runs during first 35% of steps
+        // to help square-locked defect pockets slide past saddle points before locking square!
+        float aniso = (aniso_sign != 0.0f && prog < 0.35f)
+            ? (aniso_sign * 0.004f * (1.0f - prog * (1.0f / 0.35f)))
+            : 0.0f;
+        float half_Lx = half_L * (1.0f + aniso);
+        float half_Ly = half_L * (1.0f - aniso);
 
         float bc1 = 1.0f - powf(beta1, static_cast<float>(t));
         float bc2 = 1.0f - powf(beta2, static_cast<float>(t));
         float inv_bc2 = 1.0f / bc2;
-        float prog = static_cast<float>(t - 1) / denom_steps;
         float cos_mult = 0.06f + 0.47f * (1.0f + cosf(3.14159265358979323846f * prog));
         if (prog > 0.85f) {
             float tail = (prog - 0.85f) * (1.0f / 0.15f);
             cos_mult *= (1.0f - 0.75f * tail);  // smooth final-15% settle without hurting mid-run relaxation
         }
-        float step_xy = (cos_mult / bc1) * lr_xy;
-        float step_ang = (cos_mult / bc1) * lr_ang;
+        float step_xy = (cos_mult / bc1) * lr_xy * lr_mult;
+        float step_ang = (cos_mult / bc1) * lr_ang * lr_mult;
 
         s = 0;
         for (int i = tid; i < n; i += BLOCK_THREADS, ++s) {
@@ -675,8 +697,8 @@ __global__ void k_stage1_sat_adam_fused_f32(
             float h = 0.5f * (c2w * inv_sc + s2w * inv_ss);
             float dh_da = 0.5f * ci * si * (inv_ss - inv_sc);
 
-            float wx = fmaxf(fabsf(xi) + h - half_L, 0.0f);
-            float wy = fmaxf(fabsf(yi) + h - half_L, 0.0f);
+            float wx = fmaxf(fabsf(xi) + h - half_Lx, 0.0f);
+            float wy = fmaxf(fabsf(yi) + h - half_Ly, 0.0f);
 
             float gx = ((xi > 0.0f) ? 1.0f : ((xi < 0.0f) ? -1.0f : 0.0f)) * wx;
             float gy = ((yi > 0.0f) ? 1.0f : ((yi < 0.0f) ? -1.0f : 0.0f)) * wy;

@@ -198,6 +198,26 @@ std::pair<std::vector<Layout>, std::vector<std::string>> gen_motif_shell_peel_cp
     return {std::move(out), std::move(genomes)};
 }
 
+// Identify indices of tilted/defect squares (|fold_angle(a)| > 0.006) plus wall-pinched squares.
+std::vector<int> collect_defect_anchors(const Layout& w, double L_box) {
+    std::vector<int> tilted, boundary;
+    tilted.reserve(w.size());
+    boundary.reserve(w.size());
+    const double wall_thr = 0.5 * L_box - 0.04;
+    for (int i = 0; i < static_cast<int>(w.size()); ++i) {
+        if (std::abs(fold_angle_pm_pi4(w[i].a)) > 0.006) {
+            tilted.push_back(i);
+        } else {
+            double h = half_extent(w[i].a);
+            if (std::abs(w[i].x) + h >= wall_thr || std::abs(w[i].y) + h >= wall_thr) {
+                boundary.push_back(i);
+            }
+        }
+    }
+    if (!tilted.empty()) return tilted;
+    return boundary;
+}
+
 std::pair<std::vector<Layout>, std::vector<std::string>> gen_motif_step_surgical_cpp(
     int n, double L_ref, int B, uint64_t seed, const std::vector<Layout>& parents, const MainBank* bank) {
     std::mt19937_64 rng(seed ^ 0x33445566778899AAull);
@@ -269,19 +289,22 @@ std::pair<std::vector<Layout>, std::vector<std::string>> gen_motif_step_surgical
         }
 
         if (mode == 3 || (src_m == n && mode == 2)) {
-            // Localized pocket micro-perturbation: preserve exterior crystal contacts while unlocking a local defect pocket
+            // Defect-targeted localized pocket perturbation: preserve exterior crystal while unlocking a tilted/defect pocket
             if (!has_pocket && !w.empty()) {
-                const auto& anchor = w[rng() % w.size()];
-                pocket_cx = anchor.x;
-                pocket_cy = anchor.y;
+                auto defects = collect_defect_anchors(w, bounding_extent(w));
+                int a_idx = (!defects.empty() && (rng() & 3) != 0)
+                    ? defects[rng() % defects.size()]
+                    : static_cast<int>(rng() % w.size());
+                pocket_cx = w[a_idx].x;
+                pocket_cy = w[a_idx].y;
             }
-            double rad = 2.4 + 2.2 * u01(rng);
+            double rad = 2.4 + 2.0 * u01(rng);
             double rad2 = rad * rad;
             double j_in = (mode == 3) ? 0.011 : 0.0065;
             for (auto& s : w) {
                 double dx = s.x - pocket_cx, dy = s.y - pocket_cy;
                 double d2 = dx * dx + dy * dy;
-                double j = (d2 <= rad2) ? j_in : 0.00025;
+                double j = (d2 <= rad2) ? j_in : 0.00020;
                 s.x = s.x * 0.9996 + norm(rng) * j;
                 s.y = s.y * 0.9996 + norm(rng) * j;
                 s.a += norm(rng) * j * 1.25;
@@ -318,17 +341,77 @@ std::pair<std::vector<Layout>, std::vector<std::string>> gen_motif_param_evolve_
 
     for (int b = 0; b < B; ++b) {
         Layout w = apply_d4_centered(exact[b % exact.size()], static_cast<int>(rng() & 7));
+        double wL = bounding_extent(w);
+        auto defects = collect_defect_anchors(w, wL);
         double delta_theta = d_ang(rng);
         int mode = b & 3;
-        const auto& anchor = w[rng() % w.size()];
-        double pcx = anchor.x, pcy = anchor.y;
-        double rad2 = (2.6 + 2.0 * u01(rng));
-        rad2 *= rad2;
 
-        for (auto& s : w) {
-            bool in_pocket = ((s.x - pcx) * (s.x - pcx) + (s.y - pcy) * (s.y - pcy)) <= rad2;
-            bool is_tilted = std::abs(fold_angle_pm_pi4(s.a)) > 0.006;
-            if (mode == 3) {
+        auto pick_anchor = [&]() -> int {
+            if (!defects.empty() && (rng() & 3) != 0) {
+                return defects[rng() % defects.size()];
+            }
+            return static_cast<int>(rng() % w.size());
+        };
+
+        int a1 = pick_anchor();
+        double pcx = w[a1].x, pcy = w[a1].y, pa = fold_angle_pm_pi4(w[a1].a);
+
+        if (mode == 0 && !defects.empty()) {
+            // Mode 0: Coherent Tilted-Grain Cluster Evolution (rigidly shift + micro-rotate one tilted domain)
+            double grain_r2 = (3.4 + 2.0 * u01(rng));
+            grain_r2 *= grain_r2;
+            double dth = delta_theta * 0.45;
+            double cs = std::cos(dth), sn = std::sin(dth);
+            double shift_x = norm(rng) * 0.008;
+            double shift_y = norm(rng) * 0.008;
+            for (auto& s : w) {
+                double dx = s.x - pcx, dy = s.y - pcy;
+                double fa = fold_angle_pm_pi4(s.a);
+                bool same_grain = (dx * dx + dy * dy <= grain_r2) &&
+                                  (std::abs(fa) > 0.006) &&
+                                  (std::abs(fa - pa) < 0.14);
+                if (same_grain) {
+                    s.x = pcx + (dx * cs - dy * sn) * 0.9992 + shift_x + norm(rng) * 0.0018;
+                    s.y = pcy + (dx * sn + dy * cs) * 0.9992 + shift_y + norm(rng) * 0.0018;
+                    s.a += dth + norm(rng) * 0.0022;
+                } else if (dx * dx + dy * dy <= grain_r2 * 1.35) {
+                    // Interface ring around grain gets light relaxation freedom
+                    s.x = s.x * 0.9996 + norm(rng) * 0.0024;
+                    s.y = s.y * 0.9996 + norm(rng) * 0.0024;
+                    s.a += norm(rng) * 0.0030;
+                } else {
+                    s.x *= 0.9997;
+                    s.y *= 0.9997;
+                }
+            }
+        } else if (mode == 2 && defects.size() >= 2) {
+            // Mode 2: Dual-Pocket Joint Defect Relief (relieve two distinct defect pockets simultaneously)
+            int a2 = defects[rng() % defects.size()];
+            double p2x = w[a2].x, p2y = w[a2].y;
+            double r2 = (2.3 + 1.2 * u01(rng));
+            r2 *= r2;
+            for (auto& s : w) {
+                double d1 = (s.x - pcx) * (s.x - pcx) + (s.y - pcy) * (s.y - pcy);
+                double d2 = (s.x - p2x) * (s.x - p2x) + (s.y - p2y) * (s.y - p2y);
+                if (d1 <= r2 || d2 <= r2) {
+                    bool is_tilted = std::abs(fold_angle_pm_pi4(s.a)) > 0.006;
+                    if (is_tilted) s.a += delta_theta * 0.6;
+                    else if ((rng() % 10) == 0) s.a += BASE_ANGLES[1 + (rng() % 6)] * ((rng() & 1) ? 1.0 : -1.0);
+                    s.x = s.x * 0.9995 + norm(rng) * 0.0075;
+                    s.y = s.y * 0.9995 + norm(rng) * 0.0075;
+                    s.a += norm(rng) * 0.0090;
+                } else {
+                    s.x *= 0.9997;
+                    s.y *= 0.9997;
+                }
+            }
+        } else if (mode == 3) {
+            // Mode 3: Single Defect-Seam Pocket Surgery (anchored on tilted/defect seam!)
+            double rad2 = (2.6 + 2.0 * u01(rng));
+            rad2 *= rad2;
+            for (auto& s : w) {
+                bool in_pocket = ((s.x - pcx) * (s.x - pcx) + (s.y - pcy) * (s.y - pcy)) <= rad2;
+                bool is_tilted = std::abs(fold_angle_pm_pi4(s.a)) > 0.006;
                 if (in_pocket) {
                     if (is_tilted) s.a += delta_theta * 0.7;
                     else if ((rng() % 8) == 0) s.a += BASE_ANGLES[1 + (rng() % 6)] * ((rng() & 1) ? 1.0 : -1.0);
@@ -339,14 +422,19 @@ std::pair<std::vector<Layout>, std::vector<std::string>> gen_motif_param_evolve_
                     s.x *= 0.9997;
                     s.y *= 0.9997;
                 }
-            } else {
+            }
+        } else {
+            // Mode 1 (or fallback when no tilted squares): alternating ultra-fine & medium tilted-angle evolution
+            const bool fine = ((b & 4) == 0);
+            for (auto& s : w) {
+                bool is_tilted = std::abs(fold_angle_pm_pi4(s.a)) > 0.006;
                 if (is_tilted) {
-                    s.a += delta_theta * ((mode == 0) ? 0.35 : 1.0);
-                } else if (mode == 2 && (rng() % 24 == 0)) {
-                    s.a += BASE_ANGLES[1 + (rng() % 6)];
+                    s.a += delta_theta * (fine ? 0.35 : 0.90);
+                } else if (!fine && (rng() % 24) == 0) {
+                    s.a += BASE_ANGLES[1 + (rng() % 6)] * ((rng() & 1) ? 1.0 : -1.0);
                 }
-                double j = (mode == 0) ? 0.0010 : 0.0055;
-                double sc = (mode == 0) ? 0.9994 : 0.9986;
+                double j = fine ? 0.0010 : 0.0045;
+                double sc = fine ? 0.9994 : 0.9988;
                 s.x = s.x * sc + norm(rng) * j;
                 s.y = s.y * sc + norm(rng) * j;
                 s.a += norm(rng) * j;
