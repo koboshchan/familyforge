@@ -37,6 +37,8 @@ type BaselineMetaDisk struct {
 type ParsedBaseline struct {
 	Sides        map[int]float64
 	LayoutsF64   map[int][]byte
+	TiltFrac     map[int]float64
+	AngleModes   map[int]int
 	Score        float64
 	ContentSHA64 string
 }
@@ -123,6 +125,8 @@ func ParseMergedCSV(raw []byte) (*ParsedBaseline, error) {
 
 	sides := make(map[int]float64, 1000)
 	blobs := make(map[int][]byte, 1000)
+	tiltFrac := make(map[int]float64, 1000)
+	angleModes := make(map[int]int, 1000)
 	scoreSum := 0.0
 
 	for n := 1; n <= 1000; n++ {
@@ -157,13 +161,23 @@ func ParseMergedCSV(raw []byte) (*ParsedBaseline, error) {
 		cy := 0.5 * (minY + maxY)
 
 		buf := make([]byte, n*24)
+		tiltedCnt := 0
+		modes := make(map[int]struct{}, 16)
+		const halfPi = math.Pi * 0.5
 		for i := 0; i < n; i++ {
 			binary.LittleEndian.PutUint64(buf[(i*3+0)*8:], math.Float64bits(g[i].x-cx))
 			binary.LittleEndian.PutUint64(buf[(i*3+1)*8:], math.Float64bits(g[i].y-cy))
 			binary.LittleEndian.PutUint64(buf[(i*3+2)*8:], math.Float64bits(g[i].a))
+			fa := math.Abs(g[i].a - halfPi*math.Round(g[i].a/halfPi))
+			if fa > 0.008 {
+				tiltedCnt++
+				modes[int(math.Round(fa*100.0))] = struct{}{}
+			}
 		}
 		sides[n] = L
 		blobs[n] = buf
+		tiltFrac[n] = float64(tiltedCnt) / float64(n)
+		angleModes[n] = len(modes)
 		scoreSum += L/math.Sqrt(float64(n)) - 1.0
 	}
 
@@ -171,6 +185,8 @@ func ParseMergedCSV(raw []byte) (*ParsedBaseline, error) {
 	return &ParsedBaseline{
 		Sides:        sides,
 		LayoutsF64:   blobs,
+		TiltFrac:     tiltFrac,
+		AngleModes:   angleModes,
 		Score:        scoreSum,
 		ContentSHA64: hex.EncodeToString(sum256[:]),
 	}, nil
@@ -194,6 +210,12 @@ func isLockedSqrt2Plateau(L, nextL float64) bool {
 
 // RankAnomalyTargets ranks the top trend-anomaly & donor-unlocked search targets across n=1..1000.
 func RankAnomalyTargets(sides map[int]float64, recentlyImproved map[int]bool, maxTargets int) []*TargetMeta {
+	return RankAnomalyTargetsWithStructure(sides, nil, nil, recentlyImproved, maxTargets)
+}
+
+// RankAnomalyTargetsWithStructure combines 1D L(n) trend anomalies with per-n structural defect
+// complexity (tilted square fraction and distinct angle modes) to prioritize packings with real topological slack.
+func RankAnomalyTargetsWithStructure(sides map[int]float64, tiltFrac map[int]float64, angleModes map[int]int, recentlyImproved map[int]bool, maxTargets int) []*TargetMeta {
 	if maxTargets <= 0 {
 		maxTargets = 240
 	}
@@ -302,7 +324,15 @@ func RankAnomalyTargets(sides map[int]float64, recentlyImproved map[int]bool, ma
 		excessIso := math.Max(0.0, isoUpGain-asym*0.85)
 		weaknessMM := isoConvBump*1600.0 + excessIso*1350.0 +
 			plateauCascade*1350.0 + inShellD2*1250.0 + stepCliff*1650.0
-		if weaknessMM < 1.5 && !donorFresh {
+		tf := 0.0
+		am := 0
+		hasStruct := len(tiltFrac) > 0 && len(angleModes) > 0
+		if hasStruct {
+			tf = tiltFrac[n]
+			am = angleModes[n]
+		}
+		highDefect := hasStruct && !isWall && !lockedDiag && n >= 260 && tf >= 0.22 && am >= 8
+		if weaknessMM < 1.5 && !donorFresh && !highDefect {
 			continue
 		}
 
@@ -313,11 +343,20 @@ func RankAnomalyTargets(sides map[int]float64, recentlyImproved map[int]bool, ma
 		if lockedDiag {
 			prio -= 24.0
 		}
-		// Prefer mid/high-n interior targets (n >= 220) where most unmined non-algebraic slack remains
+		// Prefer mid/high-n interior targets (n >= 260) where most unmined non-algebraic slack remains
 		if n >= 260 {
 			prio += 10.0
 		} else if n < 130 {
 			prio -= 12.0
+		}
+		if hasStruct && !isWall && !lockedDiag {
+			if n >= 260 && tf >= 0.12 && am >= 5 {
+				prio += 14.0 + 10.0*math.Min(1.0, float64(am-4)/10.0) + 12.0*math.Min(1.0, tf/0.35)
+			} else if n < 220 && am <= 2 {
+				prio -= 16.0
+			} else if tf < 0.02 && am <= 1 {
+				prio -= 12.0
+			}
 		}
 		if donorFresh && !isWall && !lockedDiag {
 			prio += 16.0
@@ -458,7 +497,7 @@ func (s *State) ApplyBaselineCSV(sha string, raw []byte, source string) (map[str
 	}
 
 	// Re-rank active search targets against the refreshed 1000-group baseline
-	ranked := RankAnomalyTargets(parsed.Sides, recentlyImproved, 240)
+	ranked := RankAnomalyTargetsWithStructure(parsed.Sides, parsed.TiltFrac, parsed.AngleModes, recentlyImproved, 240)
 	newTargets := make(map[int]*TargetMeta, len(ranked))
 	recs = append(recs, walRecord{Op: "targets_replace"})
 	for _, tm := range ranked {

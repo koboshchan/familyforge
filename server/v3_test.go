@@ -1469,3 +1469,48 @@ func TestV3StreamWinAttributionBanditTieDiscountAndCloseMargin(t *testing.T) {
 		t.Fatalf("expected stream_candidates to credit Bandit arm wins, got %+v", bArm)
 	}
 }
+
+func TestRankAnomalyTargetsWithStructurePrioritizesFrustratedDefectPackings(t *testing.T) {
+	sides := make(map[int]float64, 1000)
+	tiltFrac := make(map[int]float64, 1000)
+	angleModes := make(map[int]int, 1000)
+	for n := 1; n <= 1000; n++ {
+		k := math.Ceil(math.Sqrt(float64(n)))
+		km := k - 1
+		if int(k)*int(k) == n {
+			sides[n] = k
+		} else {
+			s := float64(n - int(km)*int(km))
+			sides[n] = km + 0.15 + 0.80*(s/(2.0*km))
+		}
+		tiltFrac[n] = 0.01
+		angleModes[n] = 1
+	}
+	// Create two identical 1D-curve anomalies: one rigid low-n crystal (n=151), one frustrated high-n defect packing (n=590)
+	sides[151] += 0.008
+	sides[590] += 0.008
+	tiltFrac[590] = 0.30
+	angleModes[590] = 12
+	// Also test a smooth-curve high-defect packing (n=873) that has <1.5mm 1D anomaly but rich multi-angle slack
+	tiltFrac[873] = 0.38
+	angleModes[873] = 10
+
+	rankedAll := RankAnomalyTargetsWithStructure(sides, tiltFrac, angleModes, nil, 1000)
+	rankAll := map[int]int{}
+	for idx, tm := range rankedAll {
+		rankAll[tm.N] = idx + 1
+	}
+	r590, ok590 := rankAll[590]
+	r151, ok151 := rankAll[151]
+	if !ok590 || !ok151 || !(r590 < r151) {
+		t.Fatalf("expected frustrated high-n target 590 (rank=%d, ok=%v) to outrank rigid crystal 151 (rank=%d, ok=%v)", r590, ok590, r151, ok151)
+	}
+	ranked240 := RankAnomalyTargetsWithStructure(sides, tiltFrac, angleModes, nil, 240)
+	in240 := map[int]bool{}
+	for _, tm := range ranked240 {
+		in240[tm.N] = true
+	}
+	if !in240[590] || !in240[873] {
+		t.Fatalf("expected both n=590 (in240=%v) and smooth-curve high-defect n=873 (in240=%v) in top 240 targets", in240[590], in240[873])
+	}
+}
