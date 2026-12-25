@@ -59,6 +59,12 @@ WorkerTelemetry::WorkerTelemetry()
     : started_tp_(std::chrono::steady_clock::now()),
       last_rate_tp_(started_tp_) {}
 
+WorkerTelemetry::~WorkerTelemetry() {
+    std::lock_guard<std::mutex> lk(g_rate_mu);
+    g_rate_windows.erase(this);
+    g_local_eval_ns.erase(this);
+}
+
 void WorkerTelemetry::configure_hardware(
     int cpu_threads,
     int max_cpu_threads,
@@ -136,8 +142,11 @@ void WorkerTelemetry::request_logout() {
     pause_cv_.notify_all();
 }
 
-void WorkerTelemetry::on_job_started(int n, const std::string& stage, double main_L, double known_best_L) {
+void WorkerTelemetry::on_job_started(int n, const std::string& stage, double main_L, double known_best_L,
+                                     double server_best_L) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (server_best_L > 0.0 && server_best_L < 1e50) server_L_by_n_[n] = server_best_L;
+    else server_L_by_n_.erase(n);
     active_n_ = n;
     active_stage_ = stage;
     if (main_L > 0.0) {
@@ -185,6 +194,8 @@ void WorkerTelemetry::on_job_started(int n, const std::string& stage, double mai
 void WorkerTelemetry::on_candidate_progress(int n, const std::string& stage, double best_L, double main_L) {
     if (!(best_L > 0.0 && best_L < 1e50)) return;
     std::lock_guard<std::mutex> lk(mu_);
+    auto [local, inserted] = local_L_by_n_.try_emplace(n, best_L);
+    if (!inserted) local->second = std::min(local->second, best_L);
     if (main_L > 0.0) main_L_by_n_[n] = main_L;
 
     auto bit = best_L_by_n_.find(n);
@@ -239,6 +250,8 @@ void WorkerTelemetry::on_job_finished(
 
     double disp_L = (best_L > 0.0 && best_L < 1e50) ? best_L : 0.0;
     if (disp_L > 0.0) {
+        auto [local, inserted] = local_L_by_n_.try_emplace(n, disp_L);
+        if (!inserted) local->second = std::min(local->second, disp_L);
         auto bit = best_L_by_n_.find(n);
         if (bit == best_L_by_n_.end() || disp_L < bit->second) {
             best_L_by_n_[n] = disp_L;
@@ -334,6 +347,7 @@ void WorkerTelemetry::apply_server_stats(const JsonValue& st) {
             double bL = item["best_L"].as_double(0.0);
             double mL = item["main_L"].as_double(0.0);
             if (n <= 0 || bL <= 0.0) continue;
+            server_L_by_n_[n] = bL;
             if (mL > 0.0) main_L_by_n_[n] = mL;
             auto bit = best_L_by_n_.find(n);
             if (bit == best_L_by_n_.end() || bL < bit->second) {
@@ -393,6 +407,10 @@ TelemetrySnapshot WorkerTelemetry::snapshot() const {
     out.active_stage = active_stage_;
     out.active_worker_L = active_worker_L_;
     out.active_main_L = active_main_L_;
+    auto local = local_L_by_n_.find(active_n_);
+    if (local != local_L_by_n_.end()) out.active_local_L = local->second;
+    auto server = server_L_by_n_.find(active_n_);
+    if (server != server_L_by_n_.end()) out.active_server_L = server->second;
     out.throughput_per_sec = rate;
     out.jobs_done = jobs_done_;
     out.cpu_threads = target_cpu_threads_.load();

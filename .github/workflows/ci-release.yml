@@ -148,18 +148,24 @@ jobs:
 
       - name: Verify Zero Homebrew Dylibs, Strip, Codesign & Scan for Secrets
         run: |
-          echo "=== Mach-O linked libraries (otool -L) ==="
-          otool -L build/familyforge_v3_native
-          if otool -L build/familyforge_v3_native | grep -E '(/opt/homebrew|/usr/local)'; then
-            echo "ERROR: macOS binary links external Homebrew/usr-local dylib!"
-            exit 1
-          fi
-          strip -x build/familyforge_v3_native
+          app="build/FamilyForge Worker.app"
+          gui="$app/Contents/MacOS/FamilyForge Worker"
+          for binary in build/familyforge_v3_native "$gui"; do
+            otool -L "$binary"
+            if otool -L "$binary" | grep -E '(/opt/homebrew|/usr/local)'; then
+              echo "ERROR: macOS binary links external Homebrew/usr-local dylib!"
+              exit 1
+            fi
+            strip -x "$binary"
+          done
           codesign --force --sign - build/familyforge_v3_native
+          codesign --force --sign - "$app"
+          codesign --verify --strict build/familyforge_v3_native "$app"
           ./build/familyforge_v3_native --help >/dev/null
+          "$gui" --help >/dev/null
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Contents/Info.plist")" = "$GITHUB_RUN_NUMBER"
           python3 - <<'PY'
           import pathlib, re, sys
-          data = pathlib.Path("build/familyforge_v3_native").read_bytes()
           patterns = [
               rb"ffw_[0-9a-f]{24,}",
               rb"ghp_[A-Za-z0-9]{20,}",
@@ -168,20 +174,33 @@ jobs:
               rb"FAMILYFORGE_SHARED_TOKEN=[A-Za-z0-9_-]{8,}",
               rb"BEGIN [A-Z ]*PRIVATE KEY",
           ]
-          for pat in patterns:
-              if re.search(pat, data):
-                  sys.exit(f"ERROR: Secret pattern {pat!r} detected in binary!")
-          print("Binary secret scan clean.")
+          for binary in (
+              "build/familyforge_v3_native",
+              "build/FamilyForge Worker.app/Contents/MacOS/FamilyForge Worker",
+          ):
+              data = pathlib.Path(binary).read_bytes()
+              for pat in patterns:
+                  if re.search(pat, data):
+                      sys.exit(f"ERROR: Secret pattern {pat!r} detected in {binary}!")
+          print("Binary secret scans clean.")
           PY
 
       - name: Package macOS Apple Silicon Release Archive
         run: |
           mkdir -p stage_mac dist
           cp build/familyforge_v3_native stage_mac/familyforge_v3_native
+          ditto "build/FamilyForge Worker.app" "stage_mac/FamilyForge Worker.app"
+          printf '%s %s\n' "$GITHUB_RUN_NUMBER" "$GITHUB_SHA" > stage_mac/familyforge-build.txt
           chmod 0755 stage_mac/familyforge_v3_native
           cat > stage_mac/QUICKSTART.txt <<'EOF'
           FamilyForge Native Worker — macOS Apple Silicon (arm64 Metal + CPU)
           ===================================================================
+          Desktop: Open FamilyForge Worker.app, sign in with your personal
+          worker token, and click Start. The app stores the token in Keychain
+          and checks GitHub Releases at launch. If an update is required,
+          click Update to install and restart.
+
+          Command line:
           1. Clear Gatekeeper quarantine if downloaded via browser:
                xattr -d com.apple.quarantine ./familyforge_v3_native 2>/dev/null || true
                chmod +x ./familyforge_v3_native
@@ -199,7 +218,7 @@ jobs:
           Live public fleet telemetry:            https://forge.kjt.lol/
           EOF
           tar -C stage_mac -czf dist/familyforge-worker-macos-arm64-metal.tar.gz \
-            familyforge_v3_native QUICKSTART.txt
+            "FamilyForge Worker.app" familyforge_v3_native familyforge-build.txt QUICKSTART.txt
 
       - uses: actions/upload-artifact@v4
         with:
@@ -398,11 +417,11 @@ jobs:
 
           FamilyForge-Build: ${GITHUB_RUN_NUMBER}
 
-          Mandatory blob format 2. Update the entire worker package. Windows GUI launches check GitHub before work begins.
+          Mandatory blob format 2. Update the entire worker package. Windows and macOS GUI launches check GitHub before work begins.
 
           ### Downloads
           - **Windows 10/11 (\`x64\`, Desktop GUI + CLI, NVIDIA CUDA + CPU fallback):** \`familyforge-worker-windows-x64-cuda.zip\`
-          - **macOS Apple Silicon (\`arm64\`, M1/M2/M3/M4 native Metal GPU + CPU):** \`familyforge-worker-macos-arm64-metal.tar.gz\`
+          - **macOS Apple Silicon (\`arm64\`, Desktop GUI + CLI, native Metal GPU + CPU):** \`familyforge-worker-macos-arm64-metal.tar.gz\`
           - **Linux (\`x86_64\`, NVIDIA CUDA \`sm_75..sm_90+\` + CPU fallback):** \`familyforge-worker-linux-x86_64-cuda.tar.gz\`
           - **Checksums:** \`SHA256SUMS.txt\`
 

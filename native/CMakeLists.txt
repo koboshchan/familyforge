@@ -348,6 +348,30 @@ if(WIN32)
     add_executable(familyforge_v3_gui WIN32 src/worker_main.cpp src/cuda_stub.cpp)
     target_compile_definitions(familyforge_v3_gui PRIVATE FF_WIN32_GUI_SUBSYSTEM=1)
     target_link_libraries(familyforge_v3_gui PRIVATE ff_core)
+elseif(APPLE AND FF_ENABLE_METAL)
+    find_library(FF_APPKIT_FRAMEWORK AppKit REQUIRED)
+    find_library(FF_SECURITY_FRAMEWORK Security REQUIRED)
+    set(FF_MAC_RELEASE_BUILD 0 CACHE STRING "FamilyForge macOS release build number (0 for local builds)")
+    if(DEFINED ENV{GITHUB_RUN_NUMBER})
+        set(FF_MAC_RELEASE_BUILD "$ENV{GITHUB_RUN_NUMBER}")
+    endif()
+    if(NOT FF_MAC_RELEASE_BUILD MATCHES "^[0-9]+$")
+        message(FATAL_ERROR "FF_MAC_RELEASE_BUILD must be a decimal build number")
+    endif()
+    add_executable(familyforge_v3_gui MACOSX_BUNDLE
+        src/worker_main.cpp macos/worker_ui.mm macos/update_gui.mm)
+    set_target_properties(familyforge_v3_gui PROPERTIES
+        OUTPUT_NAME "FamilyForge Worker"
+        MACOSX_BUNDLE_GUI_IDENTIFIER "org.familyforge.worker"
+        MACOSX_BUNDLE_BUNDLE_NAME "FamilyForge Worker"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${FF_MAC_RELEASE_BUILD}"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "3.0")
+    target_compile_definitions(familyforge_v3_gui PRIVATE
+        FF_MACOS_GUI=1 FF_RELEASE_BUILD=${FF_MAC_RELEASE_BUILD})
+    target_compile_options(familyforge_v3_gui PRIVATE
+        $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc;-Wall;-Wextra>)
+    target_link_libraries(familyforge_v3_gui PRIVATE ff_core ff_cuda_backend
+        "${FF_APPKIT_FRAMEWORK}" "${FF_SECURITY_FRAMEWORK}")
 endif()
 
 enable_testing()

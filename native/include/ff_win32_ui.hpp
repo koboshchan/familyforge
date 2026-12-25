@@ -41,6 +41,8 @@ struct TelemetrySnapshot {
     std::string active_stage;
     double active_worker_L = 0.0;
     double active_main_L = 0.0;
+    double active_local_L = 0.0;
+    double active_server_L = 0.0;
 
     double throughput_per_sec = 0.0;
     int jobs_done = 0;
@@ -58,6 +60,7 @@ struct TelemetrySnapshot {
 class WorkerTelemetry {
 public:
     WorkerTelemetry();
+    ~WorkerTelemetry();
 
     void configure_hardware(
         int cpu_threads,
@@ -82,7 +85,8 @@ public:
     bool quit_requested() const { return quit_requested_.load(); }
     bool logout_requested() const { return logout_requested_.load(); }
 
-    void on_job_started(int n, const std::string& stage, double main_L, double known_best_L);
+    void on_job_started(int n, const std::string& stage, double main_L, double known_best_L,
+                        double server_best_L = 0.0);
     void on_candidate_progress(int n, const std::string& stage, double best_L, double main_L);
     void on_job_finished(int n, const std::string& stage, double best_L, double main_L, int attempts, double wall_sec, int new_wins);
     void on_job_aborted(int n, const std::string& stage);
@@ -128,6 +132,8 @@ private:
 
     std::unordered_map<int, double> best_L_by_n_;
     std::unordered_map<int, double> main_L_by_n_;
+    std::unordered_map<int, double> local_L_by_n_;
+    std::unordered_map<int, double> server_L_by_n_;
     std::vector<RecentTargetEntry> recent_;
 };
 

@@ -6,6 +6,10 @@
 #include "ff_json.hpp"
 #include "ff_v3_client.hpp"
 #include "ff_win32_ui.hpp"
+#ifdef FF_MACOS_GUI
+#include "ff_macos_ui.hpp"
+#include "ff_sha256.hpp"
+#endif
 #include "upload_survivors.hpp"
 #include "report_recovery.hpp"
 
@@ -57,7 +61,7 @@ constexpr const char* STAGE_CLOSE_CERTIFY  = "close_certify";
 
 std::atomic<bool> g_signal_stop{false};
 
-void on_posix_signal(int sig) {
+[[maybe_unused]] void on_posix_signal(int sig) {
     std::fprintf(stderr, "\n[v3-native] Signal %d received; stopping cleanly & releasing active leases...\n", sig);
     std::fflush(stderr);
     g_signal_stop.store(true);
@@ -153,7 +157,7 @@ struct WorkerArgs {
     bool allow_auto_wave = true;
     bool seed_targets_if_empty = true;
     std::string self_bench_out;
-#ifdef FF_WIN32_GUI_SUBSYSTEM
+#if defined(FF_WIN32_GUI_SUBSYSTEM) || defined(FF_MACOS_GUI)
     bool ui_mode = true;
 #else
     bool ui_mode = false;
@@ -846,7 +850,7 @@ private:
                 double L_ref = client_.mirror().get_best_L(n, L_main);
                 if (telemetry_) {
                     double known_L = client_.mirror().get_best_L(n, 0.0);
-                    telemetry_->on_job_started(n, stage, L_main, known_L);
+                    telemetry_->on_job_started(n, stage, L_main, known_L, resp["best_L"].as_double());
                 }
 
                 bool can_prefetch = false;
@@ -1211,7 +1215,8 @@ private:
             double L_main = get_main_L(n, job, bank);
             auto t0 = std::chrono::steady_clock::now();
             if (telemetry_) {
-                telemetry_->on_job_started(n, stage, L_main, client_.mirror().get_best_L(n, 0.0));
+                telemetry_->on_job_started(n, stage, L_main, client_.mirror().get_best_L(n, 0.0),
+                                           resp["best_L"].as_double());
             }
 
             try {
@@ -1653,12 +1658,12 @@ int run_self_benchmark(const WorkerArgs& args) {
 void print_usage(const char* prog) {
     std::printf(
         "Usage: %s [options]\n"
-        "  --ui                       Launch native Windows GUI (token login, live score/targets/stats, Start/Stop)\n"
+        "  --ui                       Launch the desktop worker (Windows or macOS GUI build)\n"
         "  --autostart                In GUI mode, start running jobs immediately upon login (default: wait for Start)\n"
         "  --no-autostart             In GUI mode, open paused and wait for Start button\n"
-        "  --logout                   Clear locally saved (DPAPI) worker token before starting\n"
+        "  --logout                   Clear the locally saved GUI worker token before starting\n"
         "  --server-url <url>         FamilyForge v3 server URL (alias: --server; overrides saved setting)\n"
-        "  --auth-token <token>       Bearer token (alias: --token; overrides saved DPAPI token)\n"
+        "  --auth-token <token>       Bearer token (alias: --token; overrides saved GUI token)\n"
         "  --checkpoint-dir <dir>     Local blob cache & elite checkpoint directory (default: ./forge_ckpt)\n"
         "  --worker-id <id>           Explicit worker ID (default: stable persisted <host>-<device>)\n"
         "  --role <role>              auto | gpu | cpu | hybrid | comma-separated stages\n"
@@ -1893,10 +1898,17 @@ int entry_main(int argc, char** argv) {
                 args.cpu_close_budget_sec = saved.cpu_close_budget_sec;
             }
         }
+#elif defined(FF_MACOS_GUI)
+        if (!args.server_url_explicit) args.server_url = mac_gui_saved_server();
+        if (!args.cpu_workers_explicit) args.cpu_workers = mac_gui_saved_cpu_threads();
+        if (!args.checkpoint_dir_explicit) args.checkpoint_dir = mac_gui_data_dir() / "forge_ckpt";
+        if (args.cpu_workers == 0) args.cpu_workers = 1;
 #endif
 
+#ifndef FF_MACOS_GUI
         std::signal(SIGINT, on_posix_signal);
         std::signal(SIGTERM, on_posix_signal);
+#endif
 #ifdef _WIN32
         SetConsoleCtrlHandler(on_win_ctrl, TRUE);
 #endif
@@ -1925,20 +1937,21 @@ int entry_main(int argc, char** argv) {
         }
 #endif
 
-        MainBank initial_bank;
-        auto csv_path = resolve_merged_csv_path(args.merged_csv);
-        std::filesystem::path cached_base_csv = args.checkpoint_dir / "baseline_merged.csv";
-        if (std::filesystem::exists(csv_path)) {
-            initial_bank = load_main_merged_csv(csv_path.string());
-        } else if (std::filesystem::exists(cached_base_csv)) {
-            try { initial_bank = load_main_merged_csv(cached_base_csv.string()); } catch (...) {}
-        }
-        auto shared_bank_ptr = std::make_shared<SharedMainBank>(std::move(initial_bank));
+        auto load_initial_bank = [&](const std::filesystem::path& checkpoint_dir) {
+            auto csv_path = resolve_merged_csv_path(args.merged_csv);
+            if (std::filesystem::exists(csv_path)) return load_main_merged_csv(csv_path.string());
+            auto cached_base_csv = checkpoint_dir / "baseline_merged.csv";
+            if (std::filesystem::exists(cached_base_csv)) {
+                try { return load_main_merged_csv(cached_base_csv.string()); } catch (...) {}
+            }
+            return MainBank{};
+        };
+        auto shared_bank_ptr = std::make_shared<SharedMainBank>(load_initial_bank(args.checkpoint_dir));
         SharedMainBank& shared_bank = *shared_bank_ptr;
 
         JsonValue primary_caps = !plan.gpu_roles.empty() ? plan.gpu_caps : plan.cpu_caps;
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(FF_MACOS_GUI)
         if (args.ui_mode) {
             if (!plan.cpu_roles.empty()) {
                 plan.cpu_workers = std::clamp(plan.cpu_workers > 0 ? plan.cpu_workers : 1, 1, std::max(1, plan.total_cores));
@@ -1948,7 +1961,12 @@ int entry_main(int argc, char** argv) {
                 ? "hybrid"
                 : (!plan.gpu_roles.empty() ? "gpu" : "cpu");
 
+#ifdef FF_MACOS_GUI
+            MacUiAppHooks hooks;
+            hooks.clear_saved_token = args.logout_saved_token;
+#else
             Win32UiAppHooks hooks;
+#endif
             hooks.server_url = args.server_url;
             hooks.initial_token = args.logout_saved_token ? "" : args.auth_token;
             hooks.autostart = args.autostart;
@@ -1959,16 +1977,18 @@ int entry_main(int argc, char** argv) {
             hooks.has_gpu = plan.has_gpu && !plan.gpu_roles.empty();
             hooks.gpu_device_id = plan.gpu_profile.device_id;
             hooks.initial_main_score = (shared_bank.official_score() > 0.1) ? shared_bank.official_score() : 22.05629376;
+#ifdef _WIN32
             hooks.on_cpu_threads_changed = [](int new_threads) {
                 SavedUiSettings s = load_ui_settings();
                 s.cpu_workers = new_threads;
                 save_ui_settings(s);
             };
+#endif
 
-            hooks.verify_token = [&](const std::string& tok, JsonValue* st_out) -> std::string {
+            auto verify_token = [&](const std::string& server_url, const std::string& tok, JsonValue* st_out) -> std::string {
                 try {
                     FamilyForgeV3Client probe(
-                        args.server_url, tok, args.checkpoint_dir,
+                        server_url, tok, args.checkpoint_dir,
                         args.worker_id, plan.device_label, primary_caps, 12000);
                     JsonValue st = probe.get_worker_session();
                     if (probe.is_admin_session()) {
@@ -1978,13 +1998,17 @@ int entry_main(int argc, char** argv) {
                     return "";
                 } catch (const std::exception& exc) {
                     std::string msg = exc.what();
-                    if (msg.find("401") != std::string::npos) {
+                    if (msg.find("HTTP 401") != std::string::npos) {
                         return "Invalid or revoked worker token (401 Unauthorized).";
                     }
-                    if (msg.find("403") != std::string::npos) {
+                    if (msg.find("HTTP 403") != std::string::npos) {
                         return "Access denied for this token (403 Forbidden).";
                     }
+#ifdef FF_MACOS_GUI
+                    return "Couldn’t connect to the server. Check the URL and try again.";
+#else
                     return "Connection error: " + msg.substr(0, 72);
+#endif
                 }
             };
 
@@ -2016,8 +2040,17 @@ int entry_main(int argc, char** argv) {
                       runner(client, ckpt, pl, *sb_ptr, a, tel_ptr.get(), gpu_client_owner.get()) {}
             };
 
-            hooks.start_worker_session = [&](const std::string& tok, std::shared_ptr<WorkerTelemetry> tel) -> std::function<void()> {
-                auto sess = std::make_shared<RunningUiSession>(args, tok, plan, shared_bank_ptr, primary_caps, tel);
+            auto start_worker_session = [&](const std::string& server_url, const std::string& tok,
+                                            std::shared_ptr<WorkerTelemetry> tel) -> std::function<void()> {
+                WorkerArgs session_args = args;
+                session_args.server_url = server_url;
+                auto session_bank = shared_bank_ptr;
+#ifdef FF_MACOS_GUI
+                session_args.auth_token.clear();
+                if (!args.checkpoint_dir_explicit) session_args.checkpoint_dir /= sha256_hex(server_url);
+                session_bank = std::make_shared<SharedMainBank>(load_initial_bank(session_args.checkpoint_dir));
+#endif
+                auto sess = std::make_shared<RunningUiSession>(session_args, tok, plan, session_bank, primary_caps, tel);
                 try {
                     JsonValue s0 = sess->client.get_worker_session();
                     if (sess->gpu_client_owner) {
@@ -2026,7 +2059,7 @@ int entry_main(int argc, char** argv) {
                     tel->apply_server_stats(s0);
                 } catch (...) {}
                 if (sess->client.is_admin_session()) {
-                    sync_baseline_from_server_if_needed(sess->client, *sess->sb_ptr, args.checkpoint_dir);
+                    sync_baseline_from_server_if_needed(sess->client, *sess->sb_ptr, session_args.checkpoint_dir);
                     if (args.seed_targets_if_empty && !sess->sb_ptr->empty()) {
                         try { seed_server_targets_if_needed(sess->client, *sess->sb_ptr->get()); } catch (...) {}
                     }
@@ -2034,7 +2067,7 @@ int entry_main(int argc, char** argv) {
                 sess->worker_thread = std::thread([sess]() {
                     try { (void)sess->runner.run(); } catch (...) {}
                 });
-                sess->stats_thread = std::thread([sess, ckpt_dir = args.checkpoint_dir]() {
+                sess->stats_thread = std::thread([sess, ckpt_dir = session_args.checkpoint_dir]() {
                     auto& t = *sess->tel_ptr;
                     while (!sess->poll_stop.load() && !t.quit_requested() && !t.logout_requested()) {
                         for (int i = 0; i < 40; ++i) {
@@ -2063,11 +2096,23 @@ int entry_main(int argc, char** argv) {
                 };
             };
 
+#ifdef FF_MACOS_GUI
+            hooks.verify_token = verify_token;
+            hooks.start_worker_session = start_worker_session;
+            return run_macos_worker_ui(hooks);
+#else
+            hooks.verify_token = [&](const std::string& tok, JsonValue* st) {
+                return verify_token(args.server_url, tok, st);
+            };
+            hooks.start_worker_session = [&](const std::string& tok, std::shared_ptr<WorkerTelemetry> tel) {
+                return start_worker_session(args.server_url, tok, std::move(tel));
+            };
             return run_win32_worker_ui(hooks);
+#endif
         }
 #else
         if (args.ui_mode) {
-            std::fprintf(stderr, "Error: --ui native Win32 window is only available on Windows builds.\n");
+            std::fprintf(stderr, "Error: use familyforge_v3_gui on Windows or FamilyForge Worker.app on macOS.\n");
             return 2;
         }
 #endif
