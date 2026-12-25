@@ -1,5 +1,6 @@
 #include "ff_v3_client.hpp"
 #include "ff_gzip.hpp"
+#include <sqlite3.h>
 #include "ff_sha256.hpp"
 #include "upload_survivors.hpp"
 #include "report_recovery.hpp"
@@ -31,61 +32,120 @@ std::string lower_trim(std::string s) {
 // LocalBlobCache
 // ---------------------------------------------------------------------------
 
-LocalBlobCache::LocalBlobCache(const std::filesystem::path& cache_dir, size_t max_mem_items)
-    : root_(cache_dir / "blobs"), max_mem_(max_mem_items) {
-    std::error_code ec;
-    std::filesystem::create_directories(root_, ec);
-}
+// Both hybrid clients share pending rows. The server remains authoritative:
+// losing the last unflushed cache batch only causes a fresh download.
+struct LocalBlobCache::Database {
+    sqlite3* db = nullptr;
+    std::mutex mu;
+    std::unordered_map<std::string, std::vector<uint8_t>> pending;
+    size_t bytes = 0;
+    explicit Database(const std::filesystem::path& dir) {
+        std::filesystem::create_directories(dir);
+        auto file = (dir / "cache.sqlite3").u8string();
+        if (sqlite3_open(reinterpret_cast<const char*>(file.c_str()), &db) != SQLITE_OK ||
+            sqlite3_busy_timeout(db, 5000) != SQLITE_OK ||
+            !exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
+                  "CREATE TABLE IF NOT EXISTS blobs(hash TEXT PRIMARY KEY, data BLOB NOT NULL)")) {
+            sqlite3_close(db);
+            throw std::runtime_error("Cannot initialize SQLite worker cache");
+        }
+    }
+    bool exec(const char* sql) { return sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK; }
+    void flush() {
+        if (pending.empty())
+            return;
+        sqlite3_stmt* st = nullptr;
+        bool ok =
+            exec("BEGIN IMMEDIATE") &&
+            sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO blobs VALUES(?,?)", -1, &st, nullptr) == SQLITE_OK;
+        for (const auto& [hash, data] : pending) {
+            if (!ok)
+                break;
+            ok = sqlite3_bind_text(st, 1, hash.c_str(), -1, SQLITE_STATIC) == SQLITE_OK &&
+                 sqlite3_bind_blob(st, 2, data.data(), static_cast<int>(data.size()), SQLITE_STATIC) ==
+                     SQLITE_OK &&
+                 sqlite3_step(st) == SQLITE_DONE;
+            sqlite3_reset(st);
+        }
+        sqlite3_finalize(st);
+        // Bound the disposable disk cache by insertion order. SQLite reuses free pages.
+        if (ok)
+            ok = exec("DELETE FROM blobs WHERE rowid <= (SELECT max(rowid)-32768 FROM blobs)");
+        if (!ok || !exec("COMMIT")) {
+            exec("ROLLBACK");
+            std::fprintf(stderr, "[cache] SQLite batch failed, dropping expendable local copies\n");
+        }
+        pending.clear();
+        bytes = 0;
+    }
+    ~Database() {
+        flush();
+        sqlite3_close(db);
+    }
+    std::optional<std::vector<uint8_t>> find(const std::string& hash) {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = pending.find(hash);
+        if (it != pending.end())
+            return it->second;
+        sqlite3_stmt* st = nullptr;
+        std::optional<std::vector<uint8_t>> result;
+        if (sqlite3_prepare_v2(db, "SELECT data FROM blobs WHERE hash=?", -1, &st, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(st, 1, hash.c_str(), -1, SQLITE_STATIC);
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                auto data = static_cast<const uint8_t*>(sqlite3_column_blob(st, 0));
+                int len = sqlite3_column_bytes(st, 0);
+                if (data && len > 0)
+                    result.emplace(data, data + len);
+            }
+        }
+        sqlite3_finalize(st);
+        return result;
+    }
+};
 
-std::filesystem::path LocalBlobCache::path_for(const std::string& h) const {
-    return root_ / h.substr(0, 2) / (h + ".bin");
+LocalBlobCache::LocalBlobCache(const std::filesystem::path& cache_dir, size_t max_mem_items)
+    : max_mem_(max_mem_items) {
+    static std::mutex registry_mu;
+    static std::unordered_map<std::filesystem::path, std::weak_ptr<Database>> registry;
+    std::lock_guard<std::mutex> lock(registry_mu);
+    auto& weak = registry[std::filesystem::absolute(cache_dir).lexically_normal()];
+    db_ = weak.lock();
+    if (!db_)
+        weak = db_ = std::make_shared<Database>(cache_dir);
 }
 
 std::optional<std::vector<uint8_t>> LocalBlobCache::get(const std::string& blob_hash) {
     std::string h = lower_trim(blob_hash);
-    if (h.size() != 64) return std::nullopt;
+    if (h.size() != 64 || h.find_first_not_of("0123456789abcdef") != std::string::npos)
+        return std::nullopt;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = mem_.find(h);
-        if (it != mem_.end()) return it->second;
+        if (it != mem_.end())
+            return it->second;
     }
-    auto p = path_for(h);
-    std::error_code ec;
-    if (!std::filesystem::exists(p, ec)) return std::nullopt;
-    std::ifstream in(p, std::ios::binary | std::ios::ate);
-    if (!in.is_open()) return std::nullopt;
-    auto sz = in.tellg();
-    if (sz <= 0) return std::nullopt;
-    in.seekg(0);
-    std::vector<uint8_t> raw(static_cast<size_t>(sz));
-    if (!in.read(reinterpret_cast<char*>(raw.data()), sz)) return std::nullopt;
-    if (sha256_hex(raw) != h) return std::nullopt;
-    put_mem(h, raw);
+    auto raw = db_->find(h);
+    if (!raw || sha256_hex(*raw) != h)
+        return std::nullopt;
+    put_mem(h, *raw);
     return raw;
 }
 
 std::string LocalBlobCache::put(const uint8_t* raw, size_t len) {
     std::string h = sha256_hex(raw, len);
-    auto p = path_for(h);
-    std::error_code ec;
-    if (!std::filesystem::exists(p, ec)) {
-        std::filesystem::create_directories(p.parent_path(), ec);
-        static thread_local std::mt19937_64 rng{std::random_device{}()};
-        auto tmp = p.parent_path() / ("." + h.substr(0, 8) + "_" + std::to_string(rng() & 0xFFFFFFull) + ".tmp");
-        {
-            std::ofstream out(tmp, std::ios::binary);
-            if (out.is_open()) {
-                out.write(reinterpret_cast<const char*>(raw), static_cast<std::streamsize>(len));
-                out.flush();
-            }
-        }
-        std::filesystem::rename(tmp, p, ec);
-        if (ec) {
-            std::filesystem::remove(tmp, ec);
-        }
+    put_verified(h, raw, len);
+    return h;
+}
+
+void LocalBlobCache::put_verified(const std::string& h, const uint8_t* raw, size_t len) {
+    {
+        std::lock_guard<std::mutex> lock(db_->mu);
+        if (db_->pending.try_emplace(h, raw, raw + len).second)
+            db_->bytes += len;
+        if (db_->pending.size() >= 64 || db_->bytes >= 4 * 1024 * 1024)
+            db_->flush();
     }
     put_mem(h, std::vector<uint8_t>(raw, raw + len));
-    return h;
 }
 
 void LocalBlobCache::put_mem(const std::string& h, std::vector<uint8_t> raw) {
@@ -498,7 +558,7 @@ std::string FamilyForgeV3Client::upload_blob(
     int n,
     const std::string& dtype,
     bool compress) {
-    std::string blob_hash = blobs_.put(raw);
+    std::string blob_hash = sha256_hex(raw);
     {
         std::lock_guard<std::mutex> lk(upload_mu_);
         if (uploaded_hashes_.find(blob_hash) != uploaded_hashes_.end()) {
@@ -540,6 +600,7 @@ std::string FamilyForgeV3Client::upload_blob(
     auto out = JsonValue::parse(resp.body_text());
     std::string srv_hash = out["blob_hash"].as_string();
     if (srv_hash != blob_hash) throw std::runtime_error("Uploaded blob SHA-256 mismatch");
+    blobs_.put_verified(blob_hash, raw.data(), raw.size());
     {
         std::lock_guard<std::mutex> lk(upload_mu_);
         uploaded_hashes_.insert(srv_hash);
@@ -850,9 +911,11 @@ void LocalCheckpointManager::save_elite(int n, const Layout& p, double L) {
     if (!std::isfinite(L) || static_cast<int>(p.size()) != n) return;
     std::lock_guard<std::mutex> lk(mu_);
     auto& vec = mem_elites_[n];
+    const bool improved = vec.empty() || L < vec.front().first;
     vec.emplace_back(L, p);
     std::sort(vec.begin(), vec.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     if (vec.size() > 8) vec.resize(8);
+    if (!improved) return;
 
     char fname[32];
     std::snprintf(fname, sizeof(fname), "n%04d_best.f64", n);

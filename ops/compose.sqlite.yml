@@ -1,0 +1,10 @@
+services:
+  familyforge:
+    environment:
+      FAMILYFORGE_BLOB_DIR: /var/lib/familyforge
+    volumes:
+      - blobs:/var/lib/familyforge
+volumes:
+  blobs:
+    external: true
+    name: familyforge-blobs

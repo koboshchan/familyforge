@@ -852,7 +852,7 @@ func main() {
 	path := flag.String("state", "hall.json", "legacy v1 hall state file")
 	v2Path := flag.String("v2-state", "forge_v2_state.json", "v2 job/elite/stats state file (migrated on first v3 boot)")
 	dataDir := flag.String("data-dir", "", "v3 split storage directory (defaults to dirname of -v2-state)")
-	blobDir := flag.String("blob-dir", "", "blob directory (defaults to data-dir/blobs); mount separately for another volume")
+	blobDir := flag.String("blob-dir", os.Getenv("FAMILYFORGE_BLOB_DIR"), "blob directory (defaults to data-dir/blobs); mount separately for another volume")
 	gcOnce := flag.Bool("blob-gc-once", false, "offline maintenance: collect blobs once and exit; server must be stopped")
 	gcInterval := flag.Duration("blob-gc-interval", 6*time.Hour, "periodic blob GC interval (0 disables)")
 	gcGrace := flag.Duration("blob-gc-grace", time.Hour, "minimum unused blob age before GC (must be positive)")
@@ -884,10 +884,18 @@ func main() {
 		resolvedDir = filepath.Dir(*v2Path)
 	}
 
+	if *blobDir != "" && resolvedDir != "" {
+		if _, err := os.Stat(filepath.Join(resolvedDir, "state_meta.json")); err == nil {
+			if _, err := os.Stat(filepath.Join(*blobDir, "blobs.sqlite3")); err != nil {
+				log.Fatalf("existing state requires migrated blob volume: %v", err)
+			}
+		}
+	}
 	s := newStateWithBlobDir(tokens, shared, *path, *v2Path, resolvedDir, *blobDir, *ttl, *autoWave)
 	s.gcGrace = *gcGrace
 	s.PoolGap = *poolGap
 	if *gcOnce {
+		defer s.Close()
 		result, err := s.CollectBlobGarbage(*gcGrace)
 		if err != nil {
 			log.Fatal(err)

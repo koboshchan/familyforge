@@ -12,7 +12,7 @@ import json
 import os
 from pathlib import Path
 import socket
-import tempfile
+import sqlite3
 import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Set
@@ -56,52 +56,54 @@ class LocalBlobCache:
     """Thread-safe disk + bounded-RAM content-addressed blob cache."""
 
     def __init__(self, cache_dir: Path, max_mem_items: int = 128) -> None:
-        self.root = Path(cache_dir) / "blobs"
+        self.root = Path(cache_dir)
         self.root.mkdir(parents=True, exist_ok=True)
         self.max_mem = max_mem_items
         self._lock = threading.Lock()
         self._mem: Dict[str, bytes] = {}
         self._order: List[str] = []
 
-    def _path(self, blob_hash: str) -> Path:
-        h = blob_hash.lower()
-        return self.root / h[:2] / f"{h}.bin"
+        self._db = sqlite3.connect(self.root / "cache.sqlite3", check_same_thread=False)
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA synchronous=NORMAL")
+        self._db.execute("CREATE TABLE IF NOT EXISTS blobs(hash TEXT PRIMARY KEY, data BLOB NOT NULL)")
+        self._pending: Dict[str, bytes] = {}
+        self._pending_bytes = 0
+
+    def _flush(self) -> None:
+        with self._db:
+            self._db.executemany("INSERT OR REPLACE INTO blobs VALUES(?,?)", self._pending.items())
+            self._db.execute("DELETE FROM blobs WHERE rowid <= (SELECT max(rowid)-32768 FROM blobs)")
+        self._pending.clear()
+        self._pending_bytes = 0
+
+    def close(self) -> None:
+        with self._lock:
+            if self._pending:
+                self._flush()
+            self._db.close()
 
     def get(self, blob_hash: str) -> Optional[bytes]:
         h = blob_hash.lower().strip()
-        if len(h) != 64:
-            return None
         with self._lock:
             if h in self._mem:
                 return self._mem[h]
-        p = self._path(h)
-        if not p.exists():
+            if h in self._pending:
+                return self._pending[h]
+            row = self._db.execute("SELECT data FROM blobs WHERE hash=?", (h,)).fetchone()
+        if not row or hashlib.sha256(row[0]).hexdigest() != h:
             return None
-        try:
-            raw = p.read_bytes()
-        except OSError:
-            return None
-        if hashlib.sha256(raw).hexdigest() != h:
-            return None
-        self._put_mem(h, raw)
-        return raw
+        self._put_mem(h, row[0])
+        return row[0]
 
     def put(self, raw: bytes) -> str:
         h = hashlib.sha256(raw).hexdigest()
-        p = self._path(h)
-        if not p.exists():
-            p.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=f".{h[:8]}.")
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    f.write(raw)
-                os.replace(tmp, p)
-            except OSError:
-                if os.path.exists(tmp):
-                    try:
-                        os.unlink(tmp)
-                    except OSError:
-                        pass
+        with self._lock:
+            if h not in self._pending:
+                self._pending[h] = raw
+                self._pending_bytes += len(raw)
+            if len(self._pending) >= 64 or self._pending_bytes >= 4 * 1024 * 1024:
+                self._flush()
         self._put_mem(h, raw)
         return h
 

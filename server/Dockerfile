@@ -6,7 +6,8 @@ RUN go test -v ./... && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s
 FROM alpine:latest
 RUN apk add --no-cache ca-certificates && mkdir -p /data
 COPY --from=builder /out/familyforge-server /usr/local/bin/familyforge-server
-VOLUME ["/data"]
+ENV FAMILYFORGE_BLOB_DIR=/var/lib/familyforge
+VOLUME ["/data", "/var/lib/familyforge"]
 EXPOSE 18379
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
   CMD wget -qO- http://127.0.0.1:18379/health | grep -qx ok || exit 1

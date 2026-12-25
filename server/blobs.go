@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -12,7 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
+
+	_ "modernc.org/sqlite"
 )
 
 const blobMemCacheMax = 512
@@ -22,7 +24,11 @@ const blobMemCacheMax = 512
 type BlobStore struct {
 	rootDir string
 	blobDir string
-	ioMu    sync.Mutex // serializes access/touch with GC unlink
+	ioMu    sync.Mutex
+	db      *sql.DB
+	batchMu sync.Mutex
+	writes  []blobWrite
+	touches map[string]int64
 	mu      sync.RWMutex
 	mem     map[string][]byte
 	memKeys []string
@@ -45,7 +51,9 @@ func NewBlobStoreAt(dataDir, blobDir string) *BlobStore {
 		csvMem:  make(map[int]string),
 	}
 	if blobDir != "" {
-		_ = os.MkdirAll(blobDir, 0700)
+		if err := bs.openDB(); err != nil {
+			panic(fmt.Errorf("open blob SQLite: %w", err))
+		}
 	}
 	if dataDir != "" {
 		_ = os.MkdirAll(filepath.Join(dataDir, "certified"), 0700)
@@ -64,10 +72,6 @@ func isValidHexHash(h string) bool {
 		}
 	}
 	return true
-}
-
-func (bs *BlobStore) blobPath(hash string) string {
-	return filepath.Join(bs.blobDir, hash[:2], hash+".bin")
 }
 
 func (bs *BlobStore) cachePut(hash string, raw []byte) {
@@ -124,8 +128,6 @@ func GzipBytes(raw []byte) ([]byte, error) {
 
 // Put stores canonical (uncompressed) bytes and returns their SHA-256 hex digest.
 func (bs *BlobStore) Put(raw []byte) (string, error) {
-	bs.ioMu.Lock()
-	defer bs.ioMu.Unlock()
 	if len(raw) == 0 {
 		return "", fmt.Errorf("empty blob")
 	}
@@ -135,89 +137,72 @@ func (bs *BlobStore) Put(raw []byte) (string, error) {
 	sum := sha256.Sum256(raw)
 	hash := hex.EncodeToString(sum[:])
 
-	if bs.blobDir != "" {
-		dst := bs.blobPath(hash)
-		if _, err := os.Stat(dst); os.IsNotExist(err) {
-			if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
-				return "", err
-			}
-			tmp := fmt.Sprintf("%s.%s.tmp", dst, randHex(4))
-			if err := os.WriteFile(tmp, raw, 0600); err != nil {
-				_ = os.Remove(tmp)
-				return "", err
-			}
-			if err := os.Rename(tmp, dst); err != nil {
-				_ = os.Remove(tmp)
-				// Another goroutine may have written the exact same content-addressed file.
-				if _, statErr := os.Stat(dst); statErr != nil {
-					return "", err
-				}
-			}
-		}
+	if bs.db == nil {
+		bs.cachePut(hash, raw)
+		return hash, nil
 	}
-	if bs.blobDir != "" {
-		if err := bs.touchLocked(hash); err != nil {
-			return "", err
-		}
+	req := blobWrite{hash, raw, make(chan error, 1)}
+	bs.batchMu.Lock()
+	bs.writes = append(bs.writes, req)
+	leader := len(bs.writes) == 1
+	bs.batchMu.Unlock()
+	if leader {
+		bs.submit()
 	}
-	bs.cachePut(hash, raw)
+	if err := <-req.done; err != nil {
+		return "", err
+	}
 	return hash, nil
 }
 
 func (bs *BlobStore) Get(hash string) ([]byte, error) {
-	bs.ioMu.Lock()
-	defer bs.ioMu.Unlock()
 	hash = strings.ToLower(strings.TrimSpace(hash))
 	if !isValidHexHash(hash) {
-		return nil, fmt.Errorf("invalid blob hash %q", hash)
+		return nil, fmt.Errorf("invalid blob hash")
 	}
-	if bs.blobDir != "" {
-		if err := bs.touchLocked(hash); err != nil {
+	bs.ioMu.Lock()
+	defer bs.ioMu.Unlock()
+	bs.mu.RLock()
+	data, ok := bs.mem[hash]
+	bs.mu.RUnlock()
+	if !ok {
+		if bs.db == nil {
+			return nil, os.ErrNotExist
+		}
+		err := bs.db.QueryRow("SELECT data FROM blobs WHERE hash=?", hash).Scan(&data)
+		if err == sql.ErrNoRows {
+			return nil, os.ErrNotExist
+		}
+		if err != nil {
 			return nil, err
 		}
+		if fmt.Sprintf("%x", sha256.Sum256(data)) != hash {
+			return nil, fmt.Errorf("corrupt blob %s", hash)
+		}
+		bs.cachePut(hash, data)
 	}
-	bs.mu.RLock()
-	if data, ok := bs.mem[hash]; ok {
-		out := make([]byte, len(data))
-		copy(out, data)
-		bs.mu.RUnlock()
-		return out, nil
-	}
-	bs.mu.RUnlock()
-
-	if bs.blobDir == "" {
-		return nil, os.ErrNotExist
-	}
-	raw, err := os.ReadFile(bs.blobPath(hash))
-	if err != nil {
-		return nil, err
-	}
-	bs.cachePut(hash, raw)
-	return raw, nil
-}
-
-// touchLocked refreshes reuse grace even for deduplicated uploads and cached reads.
-// GC uses a fixed mark-time cutoff, so any access after marking protects the file
-// for the entire sweep, regardless of how long the sweep takes.
-func (bs *BlobStore) touchLocked(hash string) error {
-	now := time.Now()
-	return os.Chtimes(bs.blobPath(hash), now, now)
+	bs.touch(hash)
+	return bytes.Clone(data), nil
 }
 
 func (bs *BlobStore) Has(hash string) bool {
-	bs.ioMu.Lock()
-	defer bs.ioMu.Unlock()
 	hash = strings.ToLower(strings.TrimSpace(hash))
 	if !isValidHexHash(hash) {
 		return false
 	}
-	if bs.blobDir != "" {
-		return bs.touchLocked(hash) == nil
-	}
+	bs.ioMu.Lock()
+	defer bs.ioMu.Unlock()
 	bs.mu.RLock()
-	defer bs.mu.RUnlock()
 	_, ok := bs.mem[hash]
-	return ok
+	bs.mu.RUnlock()
+	if !ok {
+		var one int
+		if bs.db == nil || bs.db.QueryRow("SELECT 1 FROM blobs WHERE hash=?", hash).Scan(&one) != nil {
+			return false
+		}
+	}
+	bs.touch(hash)
+	return true
 }
 
 func (bs *BlobStore) PutCoordsB64(n int, b64 string) (string, error) {
