@@ -20,8 +20,29 @@
 
 namespace ff {
 
+// Each mirror owns its current elite references. Hybrid clients share one WAL
+// database and pending batch per checkpoint directory.
+class LocalBlobCache {
+public:
+    explicit LocalBlobCache(const std::filesystem::path& dir);
+    ~LocalBlobCache();
+    LocalBlobCache(const LocalBlobCache&) = delete;
+    LocalBlobCache& operator=(const LocalBlobCache&) = delete;
+    void replace(int n, const std::vector<JsonValue>& elites);
+    void clear();
+    std::optional<std::vector<uint8_t>> get(int n, const std::string& hash) const;
+    void put(int n, const std::string& hash, const std::vector<uint8_t>& raw);
+
+private:
+    struct Database;
+    std::shared_ptr<Database> db_;
+    std::unordered_map<int, std::unordered_set<std::string>> live_;
+};
+
 class LiveStateMirror {
 public:
+    explicit LiveStateMirror(const std::filesystem::path& dir) : parents_(dir) {}
+    LocalBlobCache& parents() { return parents_; }
     void apply_lease_context(
         int n,
         double best_L,
@@ -38,15 +59,12 @@ public:
     std::unordered_set<std::string> get_closed_basins(int n) const;
     void mark_basin_closed(int n, const std::string& graph_hash);
     std::vector<JsonValue> get_elite_metas(int n, int radius = 2, size_t limit = 10) const;
-    std::optional<Layout> elite_parent(int n, const std::string& hash) const;
-    void remember_parent(int n, const std::string& hash, const Layout& layout);
     int64_t current_seq() const;
     std::string baseline_sha() const;
     void set_baseline_sha(const std::string& sha);
 
 private:
-    void prune_parents_locked(int n);
-    std::unordered_map<int, std::unordered_map<std::string, Layout>> parents_;
+    LocalBlobCache parents_;
     mutable std::mutex mu_;
     int64_t seq_ = 0;
     std::string baseline_sha_;
@@ -61,6 +79,7 @@ public:
     FamilyForgeV3Client(
         std::string server_url,
         std::string auth_token,
+        const std::filesystem::path& cache_dir,
         std::string worker_id,
         std::string device_type = "cpu",
         JsonValue capabilities = JsonValue::object(),

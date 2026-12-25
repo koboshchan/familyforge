@@ -204,6 +204,14 @@ endif()
 
 option(FF_ENABLE_OFFICIAL_CHECKER "Use MPFR+GMP native C++ official checker for close_certify certification" ON)
 
+FetchContent_Declare(ff_sqlite
+    URL https://www.sqlite.org/2025/sqlite-amalgamation-3500400.zip
+    URL_HASH SHA256=1d3049dd0f830a025a53105fc79fd2ab9431aea99e137809d064d8ee8356b032)
+FetchContent_MakeAvailable(ff_sqlite)
+add_library(ff_cache_sqlite STATIC ${ff_sqlite_SOURCE_DIR}/sqlite3.c)
+target_include_directories(ff_cache_sqlite PUBLIC ${ff_sqlite_SOURCE_DIR})
+target_compile_definitions(ff_cache_sqlite PRIVATE SQLITE_OMIT_LOAD_EXTENSION SQLITE_THREADSAFE=1)
+
 add_library(ff_core STATIC
     src/sha256.cpp
     src/gzip.cpp
@@ -218,7 +226,7 @@ add_library(ff_core STATIC
     src/close_cpu.cpp
     src/win32_ui.cpp
 )
-target_link_libraries(ff_core PRIVATE CURL::libcurl)
+target_link_libraries(ff_core PRIVATE CURL::libcurl ff_cache_sqlite)
 target_include_directories(ff_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 if(FF_ENABLE_OFFICIAL_CHECKER)

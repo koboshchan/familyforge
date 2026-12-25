@@ -68,12 +68,16 @@ restore matching metadata and repeat startup checks above.
 
 ## Worker
 
-Native and Python workers keep reusable elite parents in memory only while
-their hashes appear in the live elite list. Lease inputs and pending reports
-own their working data. Uploads, seed packs and one-off downloads never enter
-a disk cache. A restart starts cold. Checkpoints and the baseline CSV remain
-separate. Old blobs directories and experimental cache.sqlite3 files are
-ignored. Do not import them when upgrading.
+Native workers share a single SQLite WAL cache (cache.sqlite3) per checkpoint
+directory across CPU and GPU clients. Only verified elite parents requested by
+the solver are admitted. Writes batch up to 64 entries or 4 MiB. When the last
+mirror drops a reference, the pending or stored row is removed. SQLite reuses
+the pages. Startup drops stale entries left by an interrupted session. Python
+keeps the same kind of live parents in memory.
+
+Lease inputs and pending reports own their working data. Uploads, seed packs
+and one-off downloads never enter the cache. Checkpoints and the baseline CSV
+remain separate. Legacy blobs directories are ignored. Do not import them.
 
 ## Reproduce the storage checks
 

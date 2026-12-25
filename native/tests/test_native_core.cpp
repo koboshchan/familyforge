@@ -96,21 +96,40 @@ int main() {
                     rep26.L_literal.substr(0, 20).c_str());
     }
 
-    // 6. Only live elite parents survive a lease, including late GETs.
-    LiveStateMirror mirror;
-    auto hash = sha256_hex(encode_f64_layout(p26));
-    auto elites = JsonValue::array();
-    auto elite = JsonValue::object();
-    elite["blob_hash"] = hash;
-    elites.push_back(elite);
-    mirror.apply_lease_context(26, 0, elites, {}, {}, 1);
-    mirror.remember_parent(26, hash, p26);
-    auto cached = mirror.elite_parent(26, hash);
-    FF_CHECK(cached && cached->size() == p26.size());
-    mirror.apply_lease_context(26, 0, JsonValue::array(), {}, {}, 2);
-    FF_CHECK(!mirror.elite_parent(26, hash));
-    mirror.remember_parent(26, hash, p26);
-    FF_CHECK(!mirror.elite_parent(26, hash));
+    // 6. Share both pending and committed parents until their last live reference.
+    {
+        auto dir = std::filesystem::temp_directory_path() / "ff_public_test_cache";
+        LiveStateMirror cpu(dir), gpu(dir);
+        auto raw = encode_f64_layout(p26);
+        auto hash = sha256_hex(raw);
+        auto elite = JsonValue::object();
+        elite["blob_hash"] = hash;
+        auto elites = JsonValue::array({elite});
+        cpu.apply_lease_context(26, 0, elites, {}, {}, 1);
+        gpu.apply_lease_context(26, 0, elites, {}, {}, 1);
+        cpu.parents().put(26, hash, raw);
+        FF_CHECK(gpu.parents().get(26, hash) == raw);
+        for (int i = 0; i < 63; ++i) {
+            auto data = raw;
+            data.push_back(static_cast<uint8_t>(i));
+            auto h = sha256_hex(data);
+            elite["blob_hash"] = h;
+            cpu.parents().replace(100 + i, {elite});
+            cpu.parents().put(100 + i, h, data);
+        }
+        FF_CHECK(std::filesystem::exists(dir / "cache.sqlite3-wal"));
+        cpu.apply_lease_context(26, 0, JsonValue::array(), {}, {}, 2);
+        FF_CHECK(!cpu.parents().get(26, hash));
+        FF_CHECK(gpu.parents().get(26, hash) == raw);
+        gpu.apply_lease_context(26, 0, JsonValue::array(), {}, {}, 2);
+        gpu.parents().put(26, hash, raw);  // Late download after eviction.
+        cpu.apply_lease_context(26, 0, elites, {}, {}, 3);
+        FF_CHECK(!cpu.parents().get(26, hash));
+        cpu.parents().put(26, hash, raw);
+        cpu.apply_sync_payload(JsonValue::parse(R"({"full_resync":true})"));
+        cpu.apply_lease_context(26, 0, elites, {}, {}, 4);
+        FF_CHECK(!cpu.parents().get(26, hash));
+    }
 
     // 7. 2D sweep-line lazy segment-tree compact_k_subset & Hopcroft-Karp König MIS
     Layout core3x3;

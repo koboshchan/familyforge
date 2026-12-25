@@ -1658,7 +1658,7 @@ void print_usage(const char* prog) {
         "  --logout                   Clear locally saved (DPAPI) worker token before starting\n"
         "  --server-url <url>         FamilyForge v3 server URL (alias: --server; overrides saved setting)\n"
         "  --auth-token <token>       Bearer token (alias: --token; overrides saved DPAPI token)\n"
-        "  --checkpoint-dir <dir>     Local elite checkpoint directory (default: ./forge_ckpt)\n"
+        "  --checkpoint-dir <dir>     Live elite cache & checkpoint directory (default: ./forge_ckpt)\n"
         "  --worker-id <id>           Explicit worker ID (default: stable persisted <host>-<device>)\n"
         "  --role <role>              auto | gpu | cpu | hybrid | comma-separated stages\n"
         "  --cpu-workers <N>          Number of native C++ CPU worker threads (alias: --threads; default: auto)\n"
@@ -1967,7 +1967,7 @@ int entry_main(int argc, char** argv) {
             hooks.verify_token = [&](const std::string& tok, JsonValue* st_out) -> std::string {
                 try {
                     FamilyForgeV3Client probe(
-                        args.server_url, tok,
+                        args.server_url, tok, args.checkpoint_dir,
                         args.worker_id, plan.device_label, primary_caps, 12000);
                     JsonValue st = probe.get_worker_session();
                     if (probe.is_admin_session()) {
@@ -2008,9 +2008,9 @@ int entry_main(int argc, char** argv) {
                     : tel_ptr(std::move(tel)),
                       sb_ptr(std::move(sb)),
                       ckpt(a.checkpoint_dir),
-                      client(a.server_url, tok, a.worker_id, pl.device_label, caps),
+                      client(a.server_url, tok, a.checkpoint_dir, a.worker_id, pl.device_label, caps),
                       gpu_client_owner((!pl.gpu_roles.empty() && pl.has_gpu)
-                          ? std::make_unique<FamilyForgeV3Client>(a.server_url, tok, a.worker_id, pl.device_label, caps)
+                          ? std::make_unique<FamilyForgeV3Client>(a.server_url, tok, a.checkpoint_dir, a.worker_id, pl.device_label, caps)
                           : nullptr),
                       runner(client, ckpt, pl, *sb_ptr, a, tel_ptr.get(), gpu_client_owner.get()) {}
             };
@@ -2080,6 +2080,7 @@ int entry_main(int argc, char** argv) {
         FamilyForgeV3Client client(
             args.server_url,
             args.auth_token,
+            args.checkpoint_dir,
             args.worker_id,
             plan.device_label,
             primary_caps);
@@ -2099,7 +2100,7 @@ int entry_main(int argc, char** argv) {
         std::unique_ptr<FamilyForgeV3Client> gpu_client_owner;
         if (!plan.gpu_roles.empty() && plan.has_gpu) {
             gpu_client_owner = std::make_unique<FamilyForgeV3Client>(
-                args.server_url, args.auth_token,
+                args.server_url, args.auth_token, args.checkpoint_dir,
                 args.worker_id, plan.device_label, primary_caps);
             gpu_client_owner->set_admin_session(client.is_admin_session());
         }

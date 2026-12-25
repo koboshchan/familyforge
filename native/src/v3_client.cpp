@@ -1,6 +1,7 @@
 #include "ff_v3_client.hpp"
 #include "ff_gzip.hpp"
 #include "ff_sha256.hpp"
+#include <sqlite3.h>
 #include "upload_survivors.hpp"
 #include "report_recovery.hpp"
 
@@ -28,6 +29,166 @@ std::string lower_trim(std::string s) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
+// LocalBlobCache
+// ---------------------------------------------------------------------------
+
+// Both hybrid clients share pending rows. The server remains authoritative:
+// losing the last unflushed cache batch only causes a fresh download.
+struct LocalBlobCache::Database {
+    sqlite3* db = nullptr;
+    std::mutex mu;
+    std::unordered_map<std::string, std::vector<uint8_t>> pending;
+    std::unordered_map<std::string, size_t> refs;
+    std::unordered_set<std::string> stored, removed;
+    size_t bytes = 0;
+    explicit Database(const std::filesystem::path& dir) {
+        std::filesystem::create_directories(dir);
+        auto file = (dir / "cache.sqlite3").u8string();
+        if (sqlite3_open(reinterpret_cast<const char*>(file.c_str()), &db) != SQLITE_OK ||
+            sqlite3_busy_timeout(db, 5000) != SQLITE_OK ||
+            !exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
+                  "CREATE TABLE IF NOT EXISTS blobs(hash TEXT PRIMARY KEY, data BLOB NOT NULL);"
+                  // No leases survive a process restart. Reuse the freed pages.
+                  "DELETE FROM blobs;")) {
+            sqlite3_close(db);
+            throw std::runtime_error("Cannot initialize SQLite worker cache");
+        }
+    }
+    bool exec(const char* sql) { return sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK; }
+    void flush() {
+        if (pending.empty() && removed.empty())
+            return;
+        sqlite3_stmt* st = nullptr;
+        bool ok =
+            exec("BEGIN IMMEDIATE") &&
+            sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO blobs VALUES(?,?)", -1, &st, nullptr) == SQLITE_OK;
+        for (const auto& [hash, data] : pending) {
+            if (!ok)
+                break;
+            ok = sqlite3_bind_text(st, 1, hash.c_str(), -1, SQLITE_STATIC) == SQLITE_OK &&
+                 sqlite3_bind_blob(st, 2, data.data(), static_cast<int>(data.size()), SQLITE_STATIC) ==
+                     SQLITE_OK &&
+                 sqlite3_step(st) == SQLITE_DONE;
+            sqlite3_reset(st);
+        }
+        sqlite3_finalize(st);
+        if (ok && !removed.empty()) {
+            st = nullptr;
+            ok = sqlite3_prepare_v2(db, "DELETE FROM blobs WHERE hash=?", -1, &st, nullptr) == SQLITE_OK;
+            for (const auto& hash : removed) {
+                if (!ok) break;
+                ok = sqlite3_bind_text(st, 1, hash.c_str(), -1, SQLITE_STATIC) == SQLITE_OK &&
+                     sqlite3_step(st) == SQLITE_DONE;
+                sqlite3_reset(st);
+            }
+            sqlite3_finalize(st);
+        }
+        if (!ok || !exec("COMMIT")) {
+            exec("ROLLBACK");
+            std::fprintf(stderr, "[cache] SQLite batch failed, dropping expendable local copies\n");
+        } else {
+            for (const auto& entry : pending) stored.insert(entry.first);
+            for (const auto& hash : removed) stored.erase(hash);
+            removed.clear();
+        }
+        pending.clear();
+        bytes = 0;
+    }
+    void release(const std::string& hash) {
+        auto ref = refs.find(hash);
+        if (--ref->second != 0) return;
+        refs.erase(ref);
+        auto it = pending.find(hash);
+        if (it != pending.end()) {
+            bytes -= it->second.size();
+            pending.erase(it);
+        }
+        if (stored.count(hash)) removed.insert(hash);
+    }
+    ~Database() {
+        flush();
+        sqlite3_close(db);
+    }
+    std::optional<std::vector<uint8_t>> find(const std::string& hash) {
+        auto it = pending.find(hash);
+        if (it != pending.end())
+            return it->second;
+        sqlite3_stmt* st = nullptr;
+        std::optional<std::vector<uint8_t>> result;
+        if (sqlite3_prepare_v2(db, "SELECT data FROM blobs WHERE hash=?", -1, &st, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(st, 1, hash.c_str(), -1, SQLITE_STATIC);
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                auto data = static_cast<const uint8_t*>(sqlite3_column_blob(st, 0));
+                int len = sqlite3_column_bytes(st, 0);
+                if (data && len > 0)
+                    result.emplace(data, data + len);
+            }
+        }
+        sqlite3_finalize(st);
+        return result;
+    }
+};
+
+LocalBlobCache::LocalBlobCache(const std::filesystem::path& cache_dir) {
+    static std::mutex registry_mu;
+    static std::unordered_map<std::filesystem::path, std::weak_ptr<Database>> registry;
+    std::lock_guard<std::mutex> lock(registry_mu);
+    auto& weak = registry[std::filesystem::absolute(cache_dir).lexically_normal()];
+    db_ = weak.lock();
+    if (!db_)
+        weak = db_ = std::make_shared<Database>(cache_dir);
+}
+
+LocalBlobCache::~LocalBlobCache() { clear(); }
+
+void LocalBlobCache::replace(int n, const std::vector<JsonValue>& elites) {
+    std::unordered_set<std::string> next;
+    for (const auto& e : elites) {
+        const auto& h = e["blob_hash"].as_string();
+        if (!h.empty()) next.insert(h);
+    }
+    std::lock_guard<std::mutex> lk(db_->mu);
+    auto& old = live_[n];
+    for (const auto& h : next)
+        if (!old.count(h)) {
+            ++db_->refs[h];
+            db_->removed.erase(h);
+        }
+    for (const auto& h : old)
+        if (!next.count(h)) db_->release(h);
+    old.swap(next);
+    if (old.empty()) live_.erase(n);
+    if (!db_->removed.empty()) db_->flush();
+}
+
+void LocalBlobCache::clear() {
+    std::lock_guard<std::mutex> lk(db_->mu);
+    for (const auto& pool : live_)
+        for (const auto& h : pool.second) db_->release(h);
+    live_.clear();
+    if (!db_->removed.empty()) db_->flush();
+}
+
+std::optional<std::vector<uint8_t>> LocalBlobCache::get(int n, const std::string& hash) const {
+    std::lock_guard<std::mutex> lk(db_->mu);
+    auto pool = live_.find(n);
+    if (pool == live_.end() || !pool->second.count(hash)) return std::nullopt;
+    auto raw = db_->find(hash);
+    if (!raw || sha256_hex(*raw) != hash) return std::nullopt;
+    return raw;
+}
+
+void LocalBlobCache::put(int n, const std::string& hash, const std::vector<uint8_t>& raw) {
+    if (raw.empty() || sha256_hex(raw) != hash) return;
+    std::lock_guard<std::mutex> lk(db_->mu);
+    // A download can finish after the elite was replaced.
+    auto pool = live_.find(n);
+    if (pool == live_.end() || !pool->second.count(hash)) return;
+    if (db_->pending.try_emplace(hash, raw).second) db_->bytes += raw.size();
+    if (db_->pending.size() >= 64 || db_->bytes >= 4 * 1024 * 1024) db_->flush();
+}
+
+// ---------------------------------------------------------------------------
 // LiveStateMirror
 // ---------------------------------------------------------------------------
 
@@ -51,13 +212,14 @@ void LiveStateMirror::apply_lease_context(
     }
     if (elites.is_array()) {
         elites_meta_[n] = elites.arr_val;
-        prune_parents_locked(n);
+        parents_.replace(n, elites_meta_.at(n));
     }
     if (neighbor_elites.is_array()) {
         for (const auto& item : neighbor_elites.arr_val) {
             int en = item["n"].as_int(0);
             if (en > 0 && elites_meta_.find(en) == elites_meta_.end()) {
                 elites_meta_[en] = {item};
+                parents_.replace(en, elites_meta_[en]);
             }
         }
     }
@@ -100,6 +262,7 @@ int LiveStateMirror::apply_sync_payload(const JsonValue& payload) {
                 int n = std::atoi(kv.first.c_str());
                 if (n > 0 && kv.second.is_array() && !kv.second.arr_val.empty()) {
                     elites_meta_[n] = kv.second.arr_val;
+                    parents_.replace(n, elites_meta_[n]);
                 }
             }
         }
@@ -157,7 +320,7 @@ int LiveStateMirror::apply_sync_payload(const JsonValue& payload) {
                         return a["L"].as_double(1e9) < b["L"].as_double(1e9);
                     });
                     if (vec.size() > 12) vec.resize(12);
-                    prune_parents_locked(n);
+                    parents_.replace(n, elites_meta_.at(n));
                 }
                 if (data["closed"].as_bool(false) && !gh.empty()) {
                     closed_basins_[n].insert(gh);
@@ -233,43 +396,6 @@ std::vector<JsonValue> LiveStateMirror::get_elite_metas(int n, int radius, size_
     return out;
 }
 
-// Only decoded elite parents can outlive a lease. A download can finish
-// after a sync, so recheck membership under the mirror lock on insertion.
-std::optional<Layout> LiveStateMirror::elite_parent(int n, const std::string& hash) const {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto pool = parents_.find(n);
-    if (pool == parents_.end()) return std::nullopt;
-    auto it = pool->second.find(hash);
-    if (it == pool->second.end()) return std::nullopt;
-    return it->second;
-}
-
-void LiveStateMirror::remember_parent(int n, const std::string& hash, const Layout& layout) {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto pool = elites_meta_.find(n);
-    if (pool == elites_meta_.end()) return;
-    for (const auto& elite : pool->second) {
-        if (elite["blob_hash"].as_string() == hash) {
-            parents_[n].try_emplace(hash, layout);
-            return;
-        }
-    }
-}
-
-void LiveStateMirror::prune_parents_locked(int n) {
-    auto pool = parents_.find(n);
-    if (pool == parents_.end()) return;
-    const auto& elites = elites_meta_.at(n);
-    auto& layouts = pool->second;
-    for (auto it = layouts.begin(); it != layouts.end();) {
-        if (std::any_of(elites.begin(), elites.end(), [&](const JsonValue& e) {
-                return e["blob_hash"].as_string() == it->first;
-            })) ++it;
-        else it = layouts.erase(it);
-    }
-    if (layouts.empty()) parents_.erase(pool);
-}
-
 int64_t LiveStateMirror::current_seq() const {
     std::lock_guard<std::mutex> lk(mu_);
     return seq_;
@@ -293,6 +419,7 @@ void LiveStateMirror::set_baseline_sha(const std::string& sha) {
 FamilyForgeV3Client::FamilyForgeV3Client(
     std::string server_url,
     std::string auth_token,
+    const std::filesystem::path& cache_dir,
     std::string worker_id,
     std::string device_type,
     JsonValue capabilities,
@@ -301,7 +428,8 @@ FamilyForgeV3Client::FamilyForgeV3Client(
       worker_id_(std::move(worker_id)),
       device_type_(std::move(device_type)),
       capabilities_(std::move(capabilities)),
-      timeout_ms_(timeout_ms) {}
+      timeout_ms_(timeout_ms),
+      mirror_(cache_dir) {}
 
 FamilyForgeV3Client::~FamilyForgeV3Client() {
     stop_background_sync();
@@ -590,12 +718,10 @@ std::vector<Layout> FamilyForgeV3Client::fetch_parent_arrays(int n, const JsonVa
         [&](size_t i) {
             try {
                 const auto& parent = wanted[i];
-                decoded[i] = mirror_.elite_parent(parent.en, parent.bh);
-                if (!decoded[i]) {
-                    auto raw = get_blob(parent.bh);
-                    decoded[i] = decode_f64_layout(raw.data(), raw.size(), parent.en);
-                    mirror_.remember_parent(parent.en, parent.bh, *decoded[i]);
-                }
+                auto cached = mirror_.parents().get(parent.en, parent.bh);
+                auto raw = cached ? std::move(*cached) : get_blob(parent.bh);
+                decoded[i] = decode_f64_layout(raw.data(), raw.size(), parent.en);
+                if (!cached) mirror_.parents().put(parent.en, parent.bh, raw);
             } catch (...) {}
         },
         std::min<size_t>(8, wanted.size()));
