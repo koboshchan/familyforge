@@ -24,6 +24,14 @@ var llmsTxtBytes = []byte(strings.ReplaceAll(`# FamilyForge Worker — AI Assist
 
 ---
 
+## Mandatory worker update — blob format 2
+
+Install the [latest FamilyForge release](https://github.com/koboshchan/familyforge/releases/latest) before running jobs. Older workers receive HTTP 426 with an update link. For the first upgrade, download and verify the full archive manually. Keep the Windows GUI, native backend and runtime DLLs together.
+
+Every Windows GUI launch checks GitHub Releases before starting work. If a newer release exists, click **Update** to download, verify the archive against GitHub's SHA-256 digest, install the matching GUI and backend, and relaunch. Closing the prompt or failing the online check blocks work. Retry with GitHub reachable. There is no silent periodic installation. Mac and Linux users should install the latest archive manually.
+
+Custom workers must send ~~POST /api/v3/blobs?n=N&dtype=f64&format=2&encoding=gzip&sha256=HEX~~ (or ~~dtype=f32~~). Use the lowercase SHA-256 of the original uncompressed layout bytes. Set ~~encoding=raw~~ only for uncompressed bytes that do not start with ~~1f 8b~~. If the raw layout starts with those bytes, wrap it in gzip even if larger. Send exactly one gzip layer for ~~encoding=gzip~~. On downloads use the response encoding flag. Report the client version as ~~v3-native-blob2~~ or an equivalent format-2 identifier when leasing. Certification checks are unchanged.
+
 ## Step 1 — Detect the User's Platform & Hardware
 
 Run the platform check for the user's OS:

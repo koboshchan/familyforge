@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -18,6 +20,48 @@ import (
 
 	"github.com/gorilla/websocket"
 )
+
+func uploadPath(query string, raw []byte, gz bool) string {
+	enc := "raw"
+	if gz {
+		enc = "gzip"
+	}
+	return fmt.Sprintf("/api/v3/blobs?%s&format=2&encoding=%s&sha256=%x", query, enc, sha256.Sum256(raw))
+}
+
+func TestBlobFormat2(t *testing.T) {
+	dir := t.TempDir()
+	s := NewStateWithDir(nil, "test", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, false)
+	mux := s.buildMux()
+	check := func(path string, body []byte, status int) {
+		t.Helper()
+		req := httptest.NewRequest("POST", path, bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer test")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if w.Code != status || (status != 200 && !strings.Contains(w.Body.String(), "Update required")) {
+			t.Fatalf("got %d %s", w.Code, w.Body.String())
+		}
+	}
+	raw := makeRawBlobF64(12, 1)
+	raw[0], raw[1], raw[2] = 0x1f, 0x8b, 0xff
+	gz, err := GzipBytes(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const q = "n=12&dtype=f64"
+	check("/api/v3/blobs?"+q, raw, 426)
+	check("/api/v3/blobs?"+q, gz, 426)
+	check("/api/v3/lease", []byte(`{"version":"v3-native"}`), 426)
+	check(uploadPath(q, raw, false), raw, 400)
+	check(uploadPath(q, raw, true), raw, 400)
+	check(uploadPath(q, gz, true), gz, 400)
+	check(uploadPath(q, raw, true), gz, 200)
+	got, err := s.Blobs.Get(fmt.Sprintf("%x", sha256.Sum256(raw)))
+	if err != nil || !bytes.Equal(raw, got) {
+		t.Fatal("escaped upload did not round-trip")
+	}
+}
 
 func makeRawBlobF64(n int, seed float64) []byte {
 	buf := make([]byte, n*3*8)
@@ -67,7 +111,7 @@ func TestV3StagedPipelineFP64RoutingBasinDedupAndSync(t *testing.T) {
 				t.Fatalf("gzip failed: %v", err)
 			}
 		}
-		req := httptest.NewRequest("POST", "/api/v3/blobs?"+query, bytes.NewReader(payload))
+		req := httptest.NewRequest("POST", uploadPath(query, raw, useGzip), bytes.NewReader(payload))
 		req.Header.Set("Authorization", "Bearer sharedTok")
 		if useGzip {
 			req.Header.Set("Content-Encoding", "gzip")
@@ -489,7 +533,7 @@ func TestV3HeartbeatCancelAndConcurrentMixedFleetStress(t *testing.T) {
 
 	// Test heartbeat cancel when a close_certify basin is closed via mid-job stream by another worker
 	raw10 := makeRawBlobF64(10, 0.5)
-	reqUp := httptest.NewRequest("POST", "/api/v3/blobs?n=10&dtype=f64", bytes.NewReader(raw10))
+	reqUp := httptest.NewRequest("POST", uploadPath("n=10&dtype=f64", raw10, false), bytes.NewReader(raw10))
 	reqUp.Header.Set("Authorization", "Bearer sharedTok")
 	recUp := httptest.NewRecorder()
 	mux.ServeHTTP(recUp, reqUp)
@@ -568,7 +612,7 @@ func TestV3HeartbeatCancelAndConcurrentMixedFleetStress(t *testing.T) {
 					continue
 				}
 				raw := makeRawBlobF64(lr.Job.N, float64(idx*10+step))
-				upR := httptest.NewRequest("POST", "/api/v3/blobs?n="+itoa(lr.Job.N)+"&dtype=f64", bytes.NewReader(raw))
+				upR := httptest.NewRequest("POST", uploadPath("n="+itoa(lr.Job.N)+"&dtype=f64", raw, false), bytes.NewReader(raw))
 				upR.Header.Set("Authorization", "Bearer sharedTok")
 				upW := httptest.NewRecorder()
 				mux.ServeHTTP(upW, upR)
@@ -1086,7 +1130,7 @@ func TestLLMsTxtAndRevocableWorkerOnlyTokensWithWSRevocation(t *testing.T) {
 	if w := doCall("POST", "/api/v3/baseline/refresh?sha=abcdef1234567890", "adminSecretToken999", "admin", csvBase); w.Code != 200 {
 		t.Fatalf("baseline refresh failed: %d %s", w.Code, w.Body.String())
 	}
-	wUnleasedBlob := doCall("POST", "/api/v3/blobs?n=500&dtype=f64", "adminSecretToken999", "admin", makeRawBlobF64(500, 9.9))
+	wUnleasedBlob := doCall("POST", uploadPath("n=500&dtype=f64", makeRawBlobF64(500, 9.9), false), "adminSecretToken999", "admin", makeRawBlobF64(500, 9.9))
 	var unleasedOut struct {
 		BlobHash string `json:"blob_hash"`
 	}
@@ -1235,7 +1279,7 @@ func TestLLMsTxtAndRevocableWorkerOnlyTokensWithWSRevocation(t *testing.T) {
 	}
 
 	// Alice uploads survivor blob & reports her own lease
-	wAliceBlob := doCall("POST", "/api/v3/blobs?n=101&dtype=f64", aliceTok, "alice-pc", makeRawBlobF64(101, 3.14))
+	wAliceBlob := doCall("POST", uploadPath("n=101&dtype=f64", makeRawBlobF64(101, 3.14), false), aliceTok, "alice-pc", makeRawBlobF64(101, 3.14))
 	if wAliceBlob.Code != 200 {
 		t.Fatalf("alice blob upload failed: %d", wAliceBlob.Code)
 	}
@@ -1422,7 +1466,7 @@ func TestV3StreamWinAttributionBanditTieDiscountAndCloseMargin(t *testing.T) {
 
 	// 2. Verify stream_candidates immediately credits OpStats & Bandit when recording a certified win
 	rawBlob := makeRawBlobF64(590, 0.5)
-	reqUp := httptest.NewRequest("POST", "/api/v3/blobs?n=590&dtype=f64", bytes.NewReader(rawBlob))
+	reqUp := httptest.NewRequest("POST", uploadPath("n=590&dtype=f64", rawBlob, false), bytes.NewReader(rawBlob))
 	reqUp.Header.Set("Authorization", "Bearer adminTok")
 	wUp := httptest.NewRecorder()
 	mux.ServeHTTP(wUp, reqUp)

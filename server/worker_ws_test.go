@@ -85,7 +85,7 @@ func TestWorkerSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	send(5, "POST", "/api/v3/blobs?n=912&dtype=f64", gz)
+	send(5, "POST", uploadPath("n=912&dtype=f64", raw, true), gz)
 	var blob map[string]any
 	if err := json.Unmarshal(receive(5, 200), &blob); err != nil {
 		t.Fatal(err)

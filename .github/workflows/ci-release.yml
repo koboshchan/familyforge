@@ -264,6 +264,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path stage_win, dist | Out-Null
           Copy-Item "build\familyforge_v3_gui.exe" "stage_win\"
           Copy-Item "build\familyforge_v3_native.exe" "stage_win\"
+          Set-Content -Encoding ascii -Path stage_win\familyforge-build.txt -Value "$env:GITHUB_RUN_NUMBER $env:GITHUB_SHA"
 
           foreach ($dll in @("libmpfr-6.dll", "libgmp-10.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll")) {
             $src = "C:\msys64\ucrt64\bin\$dll"
@@ -394,6 +395,10 @@ jobs:
 
           cat > notes.md <<EOF
           Self-contained prebuilt FamilyForge v3 worker binaries built from commit \`${GITHUB_SHA}\` (zero secrets baked in; verified by CI).
+
+          FamilyForge-Build: ${GITHUB_RUN_NUMBER}
+
+          Mandatory blob format 2. Update the entire worker package. Windows GUI launches check GitHub before work begins.
 
           ### Downloads
           - **Windows 10/11 (\`x64\`, Desktop GUI + CLI, NVIDIA CUDA + CPU fallback):** \`familyforge-worker-windows-x64-cuda.zip\`

@@ -195,7 +195,7 @@ Stage1CudaOutput relax_stage1_cpu_ref(
     int top_k,
     uint64_t fanout_seed,
     int num_threads,
-    const std::vector<double>& target_deltas = {0.0005, 0.002, 0.006, 0.015, 0.03}
+    const std::vector<double>& target_deltas = {0.00015, 0.0006, 0.0020, 0.0055, 0.0130}
 ) {
     const int K_seeds = static_cast<int>(seed_pack.size());
     const int n = static_cast<int>(seed_pack[0].size());
@@ -215,15 +215,35 @@ Stage1CudaOutput relax_stage1_cpu_ref(
         auto& p = all_p[b];
         int src_k = (b < K_seeds) ? b : ((b - K_seeds) % K_seeds);
         bool perturb = (b >= K_seeds);
+        const bool cuda = profile.backend == "cuda";
         int tier = perturb ? (((b - K_seeds) / std::max(1, K_seeds)) & 3) : 0;
         const float sig_xy_tbl[4]  = {0.0006f, 0.0025f, 0.0080f, 0.0180f};
         const float sig_ang_tbl[4] = {0.0008f, 0.0032f, 0.0100f, 0.0240f};
         uint64_t b_rng = fanout_seed ^ (static_cast<uint64_t>(b) * 0xD1B54A32D192ED03ULL);
+        int mode = perturb ? (((b-K_seeds)/K_seeds)&7) : 0;
+        float ax=0, ay=0, shift=0;
+        bool stripY=false;
         bool flip_x = false, rot90 = false;
         if (perturb) {
             uint64_t sb = ref_splitmix64(b_rng);
             flip_x = (sb & 1ULL) != 0;
             rot90 = (sb & 2ULL) != 0;
+            if (cuda && mode >= 4 && mode <= 6) {
+                int anchor = (sb >> 8) % n;
+                uint64_t probe = b_rng ^ 0x94D049BB133111EBULL;
+                for (int k=0; k<8; ++k) {
+                    int j = ref_splitmix64(probe) % n;
+                    float angle = static_cast<float>(seed_pack[src_k][j].a);
+                    if (std::abs(angle - 1.5707963267948966f * std::rint(angle * 0.6366197723675813f)) > 0.008f) {
+                        anchor=j;
+                        break;
+                    }
+                }
+                ax=static_cast<float>(seed_pack[src_k][anchor].x);
+                ay=static_cast<float>(seed_pack[src_k][anchor].y);
+                stripY=(sb&4)!=0;
+                shift=(ref_rand_uniform01(b_rng)-0.5f)*0.024f;
+            }
         }
         float gx0 = 1e30f, gx1 = -1e30f, gy0 = 1e30f, gy1 = -1e30f;
         for (int i = 0; i < n; ++i) {
@@ -234,9 +254,30 @@ Stage1CudaOutput relax_stage1_cpu_ref(
                 uint64_t st = fanout_seed ^ (static_cast<uint64_t>(b) * 1000003ULL + static_cast<uint64_t>(i) * 9176ULL);
                 auto [nx, ny] = ref_rand_normal2(st);
                 auto [na, _] = ref_rand_normal2(st);
-                x += nx * sig_xy_tbl[tier];
-                y += ny * sig_xy_tbl[tier];
-                a += na * sig_ang_tbl[tier];
+                float xy=sig_xy_tbl[tier], ang=sig_ang_tbl[tier];
+                if (cuda) {
+                    const float pos[]={0.0003f,0.0015f,0.0055f,0.015f};
+                    const float rot[]={0.0004f,0.002f,0.0075f,0.020f};
+                    xy=0.00015f; ang=0.0002f;
+                    if (mode<4) { xy=pos[mode]; ang=rot[mode]; }
+                    else if (mode<=5) {
+                        float r=mode==4 ? 2.6f : 4.2f;
+                        if ((x-ax)*(x-ax)+(y-ay)*(y-ay)<=r*r) {
+                            xy=mode==4 ? 0.009f : 0.017f;
+                            ang=mode==4 ? 0.014f : 0.026f;
+                        }
+                    } else if (mode==6) {
+                        if (std::abs(stripY ? y-ay : x-ax)<=1.6f) {
+                            (stripY ? x : y)+=shift;
+                            xy=0.0045f; ang=0.007f;
+                        }
+                    } else if (std::max(std::abs(x),std::abs(y))>=std::max(1.f,0.5f*std::sqrt(float(n))-2.2f)) {
+                        xy=0.0075f; ang=0.013f;
+                    }
+                }
+                x += nx * xy;
+                y += ny * xy;
+                a += na * ang;
                 if (flip_x) { x = -x; a = -a; }
                 if (rot90) { float xo = x; x = -y; y = xo; a += 1.5707963267948966f; }
             }
@@ -267,16 +308,23 @@ Stage1CudaOutput relax_stage1_cpu_ref(
             float bc2 = 1.0f - std::pow(0.99f, static_cast<float>(t));
             float inv_bc2 = 1.0f / bc2;
             float cos_mult = 0.06f + 0.47f * (1.0f + std::cos(3.14159265358979323846f * (t - 1) / denom_steps));
+            float aniso=0;
+            if (cuda) {
+                const float prog=(t-1)/denom_steps;
+                if (prog<0.35f && (b&2)) aniso=((b&1) ? -0.004f : 0.004f)*(1.f-prog/0.35f);
+                if (prog>0.85f) cos_mult*=1.f-0.75f*(prog-0.85f)/0.15f;
+            }
             float step_xy = (cos_mult / bc1) * 0.048f;
             float step_ang = (cos_mult / bc1) * 0.065f;
+            if (cuda && (b&1)) { step_xy*=0.72f; step_ang*=0.72f; }
 
             for (int i = 0; i < n; ++i) {
                 float xi = p[3 * i + 0], yi = p[3 * i + 1], ci = cs[i], si = sn[i];
                 float sc = std::sqrt(ci * ci + 1e-14f), ss = std::sqrt(si * si + 1e-14f);
                 float h = 0.5f * (sc + ss);
                 float dh_da = 0.5f * ci * si * (1.0f / ss - 1.0f / sc);
-                float wx = std::max(std::abs(xi) + h - half_L, 0.0f);
-                float wy = std::max(std::abs(yi) + h - half_L, 0.0f);
+                float wx = std::max(std::abs(xi) + h - half_L*(1.f+aniso), 0.0f);
+                float wy = std::max(std::abs(yi) + h - half_L*(1.f-aniso), 0.0f);
                 float gx = ((xi > 0.0f) ? 1.0f : ((xi < 0.0f) ? -1.0f : 0.0f)) * wx;
                 float gy = ((yi > 0.0f) ? 1.0f : ((yi < 0.0f) ? -1.0f : 0.0f)) * wy;
                 float ga = (wx + wy) * dh_da;
@@ -484,7 +532,8 @@ Stage2CudaOutput relax_stage2_cpu_ref_f64(
         auto& z = all_z[b];
         auto& nbr = all_nbr[b];
         std::vector<double> lwx(n, 0.0), lwy(n, 0.0), lpr(static_cast<size_t>(std::max(1, K)) * n, 0.0);
-        double rho = 350.0;
+        const bool cuda = profile.backend == "cuda";
+        double rho = cuda ? 250.0 : 350.0;
         std::vector<double> cs(n), sn(n);
 
         auto eval_fg = [&](const std::vector<double>& zv, std::vector<double>& gv) -> double {
@@ -566,13 +615,14 @@ Stage2CudaOutput relax_stage2_cpu_ref_f64(
                 std::fill(Y.begin(), Y.end(), 0.0);
                 std::fill(R.begin(), R.end(), 0.0);
                 double f = eval_fg(z, g);
-                int head = 0;
+                int head = 0, history = 0;
+                double scale = 1.0;
                 double alphas[8] = {};
                 for (int it = 0; it < inner_iters; ++it) {
                     double g2s = 0.0;
                     for (int j = 0; j < D; ++j) { q[j] = g[j]; g2s += g[j] * g[j]; }
                     double gnorm = std::sqrt(g2s);
-                    int m_cur = std::min(it, LBFGS_HIST);
+                    int m_cur = std::min(history, LBFGS_HIST);
                     for (int k = 0; k < m_cur; ++k) {
                         int slot = (head - 1 - k + LBFGS_HIST * 4) % LBFGS_HIST;
                         double dot = 0.0;
@@ -580,14 +630,16 @@ Stage2CudaOutput relax_stage2_cpu_ref_f64(
                         alphas[k] = R[slot] * dot;
                         for (int j = 0; j < D; ++j) q[j] -= alphas[k] * Y[slot * D + j];
                     }
-                    double gamma = 1.0;
+                    const double sd = std::min(0.02 / std::max(1.0, gnorm), 0.5 / std::max(1.0, rho));
+                    double gamma = cuda ? sd : 1.0;
                     if (m_cur > 0) {
                         int last = (head - 1 + LBFGS_HIST * 4) % LBFGS_HIST;
                         double sy = 0.0, yy = 0.0;
                         for (int j = 0; j < D; ++j) { sy += S[last * D + j] * Y[last * D + j]; yy += Y[last * D + j] * Y[last * D + j]; }
-                        if (yy > 1e-30) gamma = std::clamp(sy / std::max(1e-30, yy), 1e-6, 1e3);
+                        if (cuda && yy > 1e-30 && sy > 1e-30) gamma = std::clamp(sy / yy, 1e-8, 10.0);
+                        else if (!cuda && yy > 1e-30) gamma = std::clamp(sy / std::max(1e-30, yy), 1e-6, 1e3);
                     } else {
-                        gamma = 0.05 / std::max(1.0, gnorm);
+                        gamma = cuda ? sd : 0.05 / std::max(1.0, gnorm);
                     }
                     for (int j = 0; j < D; ++j) q[j] *= gamma;
                     for (int k = m_cur - 1; k >= 0; --k) {
@@ -599,38 +651,58 @@ Stage2CudaOutput relax_stage2_cpu_ref_f64(
                     }
                     double dg = 0.0;
                     for (int j = 0; j < D; ++j) { q[j] = -q[j]; dg += q[j] * g[j]; }
-                    if (dg >= -1e-20) {
-                        double inv_gn = -1.0 / std::max(1.0, gnorm);
+                    if (dg >= (cuda ? -1e-24 : -1e-20)) {
+                        double inv_gn = cuda ? -sd : -1.0 / std::max(1.0, gnorm);
                         dg = 0.0;
                         for (int j = 0; j < D; ++j) { q[j] = g[j] * inv_gn; dg += q[j] * g[j]; }
                     }
                     double max_comp = 0.0;
                     for (int j = 0; j < D - 1; ++j) max_comp = std::max(max_comp, std::abs(q[j]));
-                    double cap = (max_comp > 0.20) ? (0.20 / std::max(1e-12, max_comp)) : 1.0;
+                    const double limit = cuda ? 0.15 : 0.20;
+                    double cap = scale * (max_comp > limit ? limit / max_comp : 1.0);
                     dg *= cap;
                     for (int j = 0; j < D; ++j) {
                         double dj = q[j] * cap;
                         z1[j] = z[j] + dj;
-                        z2[j] = z[j] + 0.25 * dj;
+                        z2[j] = z[j] + (cuda ? 0.20 : 0.25) * dj;
+                        if (cuda && j == D-1) {
+                            double lb = std::sqrt(double(n))*0.99;
+                            z1[j]=std::max(lb,z1[j]);
+                            z2[j]=std::max(lb,z2[j]);
+                        }
                     }
                     double f1 = eval_fg(z1, g1);
                     double f2 = eval_fg(z2, g2);
                     bool ok1 = std::isfinite(f1) && (f1 <= f + 1e-4 * dg);
-                    bool ok2 = (!ok1) && std::isfinite(f2) && (f2 <= f + 2.5e-5 * dg);
+                    bool ok2 = (!ok1) && std::isfinite(f2) && (f2 <= f + (cuda ? 2e-5 : 2.5e-5) * dg);
                     bool accepted = ok1 || ok2;
                     const auto& zn = ok1 ? z1 : (ok2 ? z2 : z);
                     const auto& gn = ok1 ? g1 : (ok2 ? g2 : g);
                     double sy = 0.0;
                     if (accepted) for (int j = 0; j < D; ++j) sy += (zn[j] - z[j]) * (gn[j] - g[j]);
-                    bool vc = accepted && (sy > 1e-18);
+                    bool vc = accepted && (sy > (cuda ? 1e-22 : 1e-18));
                     for (int j = 0; j < D; ++j) {
-                        S[head * D + j] = vc ? (zn[j] - z[j]) : 0.0;
-                        Y[head * D + j] = vc ? (gn[j] - g[j]) : 0.0;
+                        if (!cuda || vc) S[head * D + j] = vc ? (zn[j] - z[j]) : 0.0;
+                        if (!cuda || vc) Y[head * D + j] = vc ? (gn[j] - g[j]) : 0.0;
                         if (accepted) { z[j] = zn[j]; g[j] = gn[j]; }
                     }
-                    R[head] = vc ? (1.0 / std::max(1e-30, sy)) : 0.0;
+                    if (!cuda || vc) R[head] = vc ? (1.0 / std::max(1e-30, sy)) : 0.0;
                     if (ok1) f = f1; else if (ok2) f = f2;
-                    head = (head + 1) % LBFGS_HIST;
+                    if (!cuda || vc) {
+                        head = (head + 1) % LBFGS_HIST;
+                        ++history;
+                    }
+                    if (cuda) {
+                        if (ok1) scale = std::min(1.0, scale*1.5);
+                        else if (ok2) scale = std::max(1e-6, scale*0.5);
+                        else {
+                            scale = std::max(1e-7, scale*0.15);
+                            if (scale < 1e-2 && history) {
+                                history = head = 0;
+                                scale = 1.0;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -688,7 +760,7 @@ Stage2CudaOutput relax_stage2_cpu_ref_f64(
                     nbr.swap(new_nbr);
                     lpr.swap(new_lpr);
                 }
-                rho = std::min(5e6, rho * 3.5);
+                rho = std::min(5e6, rho * (cuda ? 3.2 : 3.5));
             }
         }
 
@@ -806,6 +878,19 @@ int main(int argc, char** argv) {
     }
 
     // -----------------------------------------------------------------------
+    // Adaptive CUDA line searches diverge after repeated Armijo branches.
+    // Check tight parity early, then check feasibility and best quality at
+    // the full horizon. Metal uses the original fixed-step reference.
+    auto check_cuda_full = [&](const std::vector<Layout>& cands, double ref,
+                               CudaGPUProfile profile, double tolerance) {
+        if (profile.backend != "cuda") return;
+        profile.stage2_alm_outer = 6;
+        auto gpu = relax_stage2_only_cuda(cands, ref, profile);
+        auto cpu = relax_stage2_cpu_ref_f64(cands, ref, profile, hw_threads);
+        FF_CHECK(gpu.p_top.size() == cands.size());
+        for (const auto& layout : gpu.p_top) FF_CHECK(sat_max_overlap(layout) <= 0.0);
+        FF_CHECK(gpu.L_top[0] < cpu.L_top[0] + tolerance);
+    };
     // Test 3: Stage-2 Pure L-BFGS FP64 parity (max_ov < 0.025, n=39 & n=147)
     // -----------------------------------------------------------------------
     for (int n_test : {39, 147}) {
@@ -819,7 +904,7 @@ int main(int argc, char** argv) {
         double L_ref = L_in_best;
 
         auto prof = detect_cuda_profile_native(n_test, 0);
-        prof.stage2_alm_outer = 6;
+        prof.stage2_alm_outer = prof.backend == "cuda" ? 3 : 6;
         prof.stage2_lbfgs_iters = 24;
 
         auto gpu = relax_stage2_only_cuda(cands, L_ref, prof);
@@ -842,6 +927,7 @@ int main(int argc, char** argv) {
         FF_CHECK(gpu.L_top[0] < L_in_best - 1e-3);
         FF_CHECK(diff_best < 1e-3);
         FF_CHECK(max_rel < 2e-3);
+        check_cuda_full(cands, L_ref, prof, 1e-3);
     }
 
     // -----------------------------------------------------------------------
@@ -854,7 +940,7 @@ int main(int argc, char** argv) {
         double L_ref = std::ceil(std::sqrt(39.0));
 
         auto prof = detect_cuda_profile_native(39, 0);
-        prof.stage2_alm_outer = 6;
+        prof.stage2_alm_outer = prof.backend == "cuda" ? 3 : 6;
         prof.stage2_lbfgs_iters = 24;
 
         auto gpu = relax_stage2_only_cuda(cands, L_ref, prof);
@@ -868,6 +954,7 @@ int main(int argc, char** argv) {
                     L_in_best, gpu.L_top[0], cpu.L_top[0], diff_best);
         FF_CHECK(gpu.L_top[0] < L_in_best - 1e-2);
         FF_CHECK(diff_best < 2e-3);
+        check_cuda_full(cands, L_ref, prof, 2e-3);
     }
 
     // -----------------------------------------------------------------------

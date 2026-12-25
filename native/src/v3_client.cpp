@@ -441,7 +441,7 @@ JsonValue FamilyForgeV3Client::lease_job(
     JsonValue req = JsonValue::object();
     req["worker_id"] = worker_id_;
     req["device_type"] = device_type_;
-    req["version"] = "v3-native";
+    req["version"] = "v3-native-blob2";
     req["capabilities"] = capabilities.is_null() ? capabilities_ : capabilities;
     req["families"] = std::move(fams);
     req["lease_ttl_sec"] = lease_ttl_sec;
@@ -509,7 +509,8 @@ std::string FamilyForgeV3Client::upload_blob(
     const auto gz = detail::upload_wrapper(raw, compress);
     const auto& wire = gz.empty() ? raw : gz;
 
-    std::string path = "/api/v3/blobs?n=" + std::to_string(n) + "&dtype=" + dtype;
+    std::string path = "/api/v3/blobs?n=" + std::to_string(n) + "&dtype=" + dtype +
+        "&format=2&encoding=" + (gz.empty() ? "raw" : "gzip") + "&sha256=" + blob_hash;
     WorkerReply resp;
     std::string last_err;
     bool ok = false;

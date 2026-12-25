@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -321,6 +322,10 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 	var req V3LeaseRequest
 	if err := readJSON(w, r, &req); err != nil {
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.Version == "v3-native" || req.Version == "v3" {
+		http.Error(w, updateWorker, http.StatusUpgradeRequired)
 		return
 	}
 	workerID := strings.TrimSpace(req.WorkerID)
@@ -984,6 +989,8 @@ func (s *State) handleV3Report(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+const updateWorker = "Update required: install the latest FamilyForge worker from https://github.com/koboshchan/familyforge/releases/latest (blob format 2)"
+
 func (s *State) handleV3BlobUpload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
@@ -993,6 +1000,12 @@ func (s *State) handleV3BlobUpload(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	q := r.URL.Query()
+	enc := q.Get("encoding")
+	if len(q["format"]) != 1 || q.Get("format") != "2" || len(q["encoding"]) != 1 || (enc != "raw" && enc != "gzip") || len(q["sha256"]) != 1 || !isValidHexHash(q.Get("sha256")) {
+		http.Error(w, updateWorker, http.StatusUpgradeRequired)
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, MaxBlobBytes)
 	defer r.Body.Close()
 	body, err := io.ReadAll(r.Body)
@@ -1000,9 +1013,25 @@ func (s *State) handleV3BlobUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "read failed: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	raw, err := MaybeGunzip(body)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	magic := len(body) >= 2 && body[0] == 0x1f && body[1] == 0x8b
+	if magic != (enc == "gzip") || (r.Header.Get("Content-Encoding") != "" && r.Header.Get("Content-Encoding") != enc) {
+		http.Error(w, "Conflicting upload encoding. "+updateWorker, http.StatusBadRequest)
+		return
+	}
+	raw := body
+	if enc == "gzip" {
+		raw, err = MaybeGunzip(body)
+		if err != nil {
+			http.Error(w, "Invalid gzip data. "+updateWorker, http.StatusBadRequest)
+			return
+		}
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(raw)) != q.Get("sha256") {
+		http.Error(w, "Upload checksum mismatch. "+updateWorker, http.StatusBadRequest)
+		return
+	}
+	if q.Get("n") == "" || (q.Get("dtype") != "f32" && q.Get("dtype") != "f64") {
+		http.Error(w, "n and dtype=f32 or f64 required", http.StatusBadRequest)
 		return
 	}
 	if nStr := r.URL.Query().Get("n"); nStr != "" {

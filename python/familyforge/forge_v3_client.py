@@ -365,7 +365,7 @@ class FamilyForgeV3Client:
         resp = self._request_json("POST", "/api/v3/lease", {
             "worker_id": self.worker_id,
             "device_type": self.device_type,
-            "version": "v3",
+            "version": "v3-python-blob2",
             "capabilities": capabilities or self.capabilities,
             "families": families or [],
             "lease_ttl_sec": lease_ttl_sec,
@@ -410,8 +410,10 @@ class FamilyForgeV3Client:
             if blob_hash in self._uploaded_hashes:
                 return blob_hash
 
-        qs = urlparse.urlencode({"n": n, "dtype": dtype})
-        payload = gzip.compress(raw, compresslevel=1) if (compress and len(raw) >= 512) else raw
+        use_gzip = raw.startswith(b"\x1f\x8b") or (compress and len(raw) >= 512)
+        payload = gzip.compress(raw, compresslevel=1) if use_gzip else raw
+        qs = urlparse.urlencode({"n": n, "dtype": dtype, "format": 2,
+                                 "encoding": "gzip" if use_gzip else "raw", "sha256": blob_hash})
         extra = {"Content-Encoding": "gzip"} if payload is not raw else {}
         resp_raw, _ = self._request_raw(
             "POST",
@@ -422,6 +424,8 @@ class FamilyForgeV3Client:
         )
         out = json.loads(resp_raw.decode("utf-8"))
         srv_hash = str(out["blob_hash"])
+        if srv_hash != blob_hash:
+            raise ValueError("Upload SHA-256 mismatch")
         with self._upload_lock:
             self._uploaded_hashes.add(srv_hash)
         return srv_hash
@@ -436,7 +440,7 @@ class FamilyForgeV3Client:
             content_type=None,
             extra_headers={"Accept-Encoding": "gzip"},
         )
-        if hdrs.get("content-encoding") == "gzip" or (len(raw) >= 2 and raw[0] == 0x1F and raw[1] == 0x8B):
+        if hdrs.get("content-encoding") == "gzip":
             raw = gzip.decompress(raw)
         got_hash = self.blobs.put(raw)
         if got_hash != blob_hash.lower():

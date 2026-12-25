@@ -1723,6 +1723,45 @@ std::string resolve_stable_worker_id(const std::filesystem::path& ckpt_dir, cons
     return generated;
 }
 
+#ifdef _WIN32
+#ifndef FF_RELEASE_BUILD
+#define FF_RELEASE_BUILD 0
+#endif
+static bool check_gui_update(bool autostart) {
+    const auto pid = std::to_wstring(GetCurrentProcessId());
+    const auto event_name = L"Local\\FamilyForgeUpdate" + pid;
+    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, event_name.c_str());
+    if (!ready) return false;
+    wchar_t system[MAX_PATH]{};
+    GetSystemDirectoryW(system, MAX_PATH);
+    const std::wstring exe = std::wstring(system) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
+    const wchar_t* script =
+#include "ff_update_script.hpp"
+    ;
+    std::wstring cmd = L"\"" + exe + L"\" -NoLogo -NoProfile -STA -NonInteractive -Command \"& {\n" +
+        script + L"\n} " + pid + L" " + std::to_wstring(FF_RELEASE_BUILD) + (autostart ? L" 1\"" : L" 0\"");
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    bool current = false;
+    if (CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                       nullptr, system, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        HANDLE handles[] = {ready, pi.hProcess};
+        if (WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
+            DWORD code = 1;
+            current = GetExitCodeProcess(pi.hProcess, &code) && code == 0;
+        }
+        CloseHandle(pi.hProcess);
+    } else {
+        MessageBoxW(nullptr, L"Cannot check for updates. Install the latest FamilyForge release.",
+                    L"FamilyForge", MB_ICONERROR);
+    }
+    CloseHandle(ready);
+    return current;
+}
+#endif
+
 int entry_main(int argc, char** argv) {
 #ifdef _WIN32
     for (int i = 1; i < argc; ++i) {
@@ -1816,6 +1855,7 @@ int entry_main(int argc, char** argv) {
         }
 
         if (args.ui_mode) {
+            if (!check_gui_update(args.autostart)) return 2;
             // Load persisted GUI settings first; explicit command-line args always override saved values.
             SavedUiSettings saved = load_ui_settings();
             if (!args.server_url_explicit) {
