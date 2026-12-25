@@ -98,11 +98,16 @@ int main() {
 
     // 6. Content-addressed LocalBlobCache
     auto tmp_cache = std::filesystem::temp_directory_path() / "ff_public_test_cache";
-    LocalBlobCache cache(tmp_cache);
     auto raw26 = encode_f64_layout(p26);
-    std::string h26 = cache.put(raw26);
-    auto got26 = cache.get(h26);
-    FF_CHECK(got26.has_value() && got26->size() == raw26.size());
+    std::string h26;
+    {
+        LocalBlobCache cache(tmp_cache);
+        LocalBlobCache peer(tmp_cache);
+        h26 = cache.put(raw26);
+        FF_CHECK(peer.get(h26) == raw26);
+    }
+    FF_CHECK(std::filesystem::exists(tmp_cache / "cache.sqlite3"));
+    FF_CHECK(LocalBlobCache(tmp_cache).get(h26) == raw26);
 
     // 7. 2D sweep-line lazy segment-tree compact_k_subset & Hopcroft-Karp König MIS
     Layout core3x3;
@@ -156,10 +161,14 @@ int main() {
     FF_CHECK(tel.target_cpu_threads() == 24 && tel.is_cpu_slot_active(23) && !tel.is_cpu_slot_active(24));
     tel.set_target_cpu_threads(4);
     FF_CHECK(tel.target_cpu_threads() == 4 && tel.is_cpu_slot_active(3) && !tel.is_cpu_slot_active(4));
-    tel.on_job_started(266, "close_certify", 16.82302875, 16.82302923);
+    tel.on_job_started(266, "close_certify", 16.82302875, 16.82302800);
+    FF_CHECK(tel.snapshot().active_worker_L == 0.0);
     tel.on_job_finished(266, "close_certify", 16.82302923, 16.82302875, 4, 1.0, 0);
     auto snap = tel.snapshot();
     FF_CHECK(snap.jobs_done == 1 && !snap.recent.empty() && snap.recent[0].n == 266 && !snap.recent[0].running);
+    FF_CHECK(snap.active_worker_L == 16.82302923 && snap.active_server_L == 16.82302800);
+    FF_CHECK(snap.recent[0].worker_best_L == 16.82302923 && snap.recent[0].server_best_L == 16.82302800);
+    FF_CHECK(snap.recent[0].main_best_L == 16.82302875);
     tel.set_paused(true);
     FF_CHECK(tel.is_paused());
     tel.set_paused(false);

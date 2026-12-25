@@ -148,17 +148,9 @@ void WorkerTelemetry::on_job_started(int n, const std::string& stage, double mai
         active_main_L_ = (it != main_L_by_n_.end()) ? it->second : 0.0;
     }
 
-    double best_v = 0.0;
-    if (known_best_L > 0.0 && known_best_L < 1e50) {
-        best_v = known_best_L;
-    }
-    auto bit = best_L_by_n_.find(n);
-    if (bit != best_L_by_n_.end() && bit->second > 0.0) {
-        best_v = (best_v > 0.0) ? std::min(best_v, bit->second) : bit->second;
-    }
-    if (best_v > 0.0) {
-        best_L_by_n_[n] = best_v;
-    }
+    // A server result is a comparison point, never a local achievement.
+    if (known_best_L > 0.0 && known_best_L < 1e50) server_L_by_n_[n] = known_best_L;
+    const double best_v = best_L_by_n_[n];
     active_worker_L_ = best_v;
 
     // Update or prepend running entry in recent_
@@ -188,7 +180,7 @@ void WorkerTelemetry::on_candidate_progress(int n, const std::string& stage, dou
     if (main_L > 0.0) main_L_by_n_[n] = main_L;
 
     auto bit = best_L_by_n_.find(n);
-    if (bit == best_L_by_n_.end() || best_L < bit->second) {
+    if (bit == best_L_by_n_.end() || bit->second <= 0 || best_L < bit->second) {
         best_L_by_n_[n] = best_L;
     }
     double eff = best_L_by_n_[n];
@@ -240,14 +232,11 @@ void WorkerTelemetry::on_job_finished(
     double disp_L = (best_L > 0.0 && best_L < 1e50) ? best_L : 0.0;
     if (disp_L > 0.0) {
         auto bit = best_L_by_n_.find(n);
-        if (bit == best_L_by_n_.end() || disp_L < bit->second) {
+        if (bit == best_L_by_n_.end() || bit->second <= 0 || disp_L < bit->second) {
             best_L_by_n_[n] = disp_L;
         }
-    } else {
-        auto bit = best_L_by_n_.find(n);
-        if (bit != best_L_by_n_.end()) disp_L = bit->second;
     }
-
+    disp_L = best_L_by_n_[n];
     if (active_n_ == n && active_stage_ == stage) {
         if (disp_L > 0.0) active_worker_L_ = disp_L;
         if (main_L > 0.0) active_main_L_ = main_L;
@@ -328,32 +317,14 @@ void WorkerTelemetry::apply_server_stats(const JsonValue& st) {
 
     if (st.contains("closest_to_main") && st["closest_to_main"].is_array()) {
         const auto& arr = st["closest_to_main"].arr_val;
-        bool seed_empty_table = recent_.empty();
+
         for (const auto& item : arr) {
             int n = static_cast<int>(item["n"].as_int(0));
             double bL = item["best_L"].as_double(0.0);
             double mL = item["main_L"].as_double(0.0);
             if (n <= 0 || bL <= 0.0) continue;
             if (mL > 0.0) main_L_by_n_[n] = mL;
-            auto bit = best_L_by_n_.find(n);
-            if (bit == best_L_by_n_.end() || bL < bit->second) {
-                best_L_by_n_[n] = bL;
-            }
-            if (seed_empty_table && recent_.size() < 10) {
-                RecentTargetEntry r;
-                r.n = n;
-                r.stage = item["closed"].as_bool(false) ? "close_certify" : "squeeze_refine";
-                r.running = false;
-                r.worker_best_L = bL;
-                r.main_best_L = mL;
-                recent_.push_back(std::move(r));
-            }
-        }
-        if (active_n_ == 0 && !recent_.empty()) {
-            active_n_ = recent_[0].n;
-            active_stage_ = "waiting";
-            active_worker_L_ = recent_[0].worker_best_L;
-            active_main_L_ = recent_[0].main_best_L;
+            server_L_by_n_[n] = bL;
         }
     }
 }
@@ -403,6 +374,12 @@ TelemetrySnapshot WorkerTelemetry::snapshot() const {
     out.gpu_util_pct = gpu_util_pct_;
     out.gpu_vram_gb = gpu_vram_gb_;
     out.recent = recent_;
+    auto server = [&](int n) {
+        auto it = server_L_by_n_.find(n);
+        return it == server_L_by_n_.end() ? 0.0 : it->second;
+    };
+    out.active_server_L = server(active_n_);
+    for (auto& row : out.recent) row.server_best_L = server(row.n);
     return out;
 }
 
@@ -826,7 +803,7 @@ struct MainWindowCtx {
     HWND hActiveTarget = nullptr;
     HWND hWorkerBestL = nullptr;
     HWND hMainBestL = nullptr;
-    HWND hGapText = nullptr;
+    HWND hGapText = nullptr, hServerGap = nullptr;
 
     HWND hThroughput = nullptr;
     HWND hGpuUsage = nullptr;
@@ -842,7 +819,7 @@ struct MainWindowCtx {
 
     // Cached strings to guarantee zero-flicker SetWindowTextW updates
     std::wstring cScoreVal, cMainRef, cProgText;
-    std::wstring cActiveTarget, cWorkerBestL, cMainBestL, cGapText;
+    std::wstring cActiveTarget, cWorkerBestL, cMainBestL, cGapText, cServerGap;
     std::wstring cThroughput, cGpuUsage, cJobsDone, cCpuRole, cCpuSliderVal;
     std::wstring cStatusText, cBtnToggle;
     int cProgPermille = -1;
@@ -941,7 +918,9 @@ void refresh_main_window(MainWindowCtx& ctx) {
         set_text_if_changed(ctx.hMainBestL, ctx.cMainBestL, L"—");
     }
 
-    set_text_if_changed(ctx.hGapText, ctx.cGapText, format_gap_mm(snap.active_worker_L, snap.active_main_L, false));
+    set_text_if_changed(ctx.hGapText, ctx.cGapText, L"Gap vs Main   " + format_gap_mm(snap.active_worker_L, snap.active_main_L, true));
+    set_text_if_changed(ctx.hServerGap, ctx.cServerGap, L"Gap vs Server Best   " +
+                        format_gap_mm(snap.active_worker_L, snap.active_server_L, true));
 
     // 3. Worker Statistics
     if (snap.paused) {
@@ -985,7 +964,7 @@ void refresh_main_window(MainWindowCtx& ctx) {
     nextRows.reserve(maxR);
     for (size_t i = 0; i < maxR; ++i) {
         const auto& r = snap.recent[i];
-        std::vector<std::wstring> cols(5);
+        std::vector<std::wstring> cols(6);
         swprintf_s(buf, L"n = %d", r.n);
         cols[0] = buf;
 
@@ -1013,6 +992,7 @@ void refresh_main_window(MainWindowCtx& ctx) {
         cols[4] = (r.worker_best_L > 0.0 && r.main_best_L > 0.0)
             ? format_gap_mm(r.worker_best_L, r.main_best_L, true)
             : L"...";
+        cols[5] = format_gap_mm(r.worker_best_L, r.server_best_L, true);
         nextRows.push_back(std::move(cols));
     }
 
@@ -1031,12 +1011,12 @@ void refresh_main_window(MainWindowCtx& ctx) {
                 it.iItem = r;
                 it.pszText = const_cast<wchar_t*>(nextRows[static_cast<size_t>(r)][0].c_str());
                 ListView_InsertItem(ctx.hListView, &it);
-                for (int c = 1; c < 5; ++c) {
+                for (int c = 1; c < 6; ++c) {
                     ListView_SetItemText(ctx.hListView, r, c,
                         const_cast<wchar_t*>(nextRows[static_cast<size_t>(r)][static_cast<size_t>(c)].c_str()));
                 }
             } else {
-                for (int c = 0; c < 5; ++c) {
+                for (int c = 0; c < 6; ++c) {
                     if (r >= static_cast<int>(ctx.cRows.size()) ||
                         ctx.cRows[static_cast<size_t>(r)][static_cast<size_t>(c)] != nextRows[static_cast<size_t>(r)][static_cast<size_t>(c)]) {
                         ListView_SetItemText(ctx.hListView, r, c,
@@ -1170,11 +1150,11 @@ bool run_main_worker_window(
     ctx.fonts = &F;
     ctx.telemetry = telemetry.get();
 
-    HWND w = create_centered_dialog_window(hInst, L"FFWorkerMainWnd", L"FamilyForge Worker", F, 560, 582, &ctx);
+    HWND w = create_centered_dialog_window(hInst, L"FFWorkerMainWnd", L"FamilyForge Worker", F, 780, 582, &ctx);
     ctx.hwnd = w;
 
     // Group 1: Overall Score & Progress
-    add_child_ctrl(w, F, WC_BUTTONW, L"Overall Score && Progress", BS_GROUPBOX, 12, 10, 536, 106, F.normal);
+    add_child_ctrl(w, F, WC_BUTTONW, L"Overall Score && Progress", BS_GROUPBOX, 12, 10, 756, 106, F.normal);
     add_child_ctrl(w, F, WC_STATICW, L"Current Score:", 0, 26, 33, 94, 20, F.normal);
     ctx.hScoreVal = add_child_ctrl(w, F, WC_STATICW, L"22.06121074", 0, 122, 29, 148, 24, F.title);
     ctx.hMainRef  = add_child_ctrl(w, F, WC_STATICW, L"Main: 22.06121074 (0 wins, 0 ties)", SS_RIGHT, 272, 34, 260, 18, F.normal);
@@ -1185,19 +1165,20 @@ bool run_main_worker_window(
     SendMessageW(ctx.hProgBar, PBM_SETRANGE32, 0, 1000);
 
     // Group 2: Current Target
-    add_child_ctrl(w, F, WC_BUTTONW, L"Current Target", BS_GROUPBOX, 12, 124, 536, 104, F.normal);
+    add_child_ctrl(w, F, WC_BUTTONW, L"Current Target", BS_GROUPBOX, 12, 124, 756, 104, F.normal);
     add_child_ctrl(w, F, WC_STATICW, L"Active Packing:", 0, 26, 146, 100, 18, F.normal);
     ctx.hActiveTarget = add_child_ctrl(w, F, WC_STATICW, L"Connecting to server...", 0, 130, 146, 402, 18, F.bold);
 
     add_child_ctrl(w, F, WC_STATICW, L"Worker Best L:", 0, 26, 172, 100, 18, F.normal);
     ctx.hWorkerBestL = add_child_ctrl(w, F, WC_STATICW, L"—", 0, 130, 172, 150, 18, F.mono);
-    ctx.hGapText     = add_child_ctrl(w, F, WC_STATICW, L"Gap: —", SS_RIGHT, 300, 172, 232, 18, F.bold);
+    ctx.hGapText     = add_child_ctrl(w, F, WC_STATICW, L"", SS_RIGHT, 370, 172, 382, 18, F.bold);
+    ctx.hServerGap   = add_child_ctrl(w, F, WC_STATICW, L"", SS_RIGHT, 370, 196, 382, 18, F.bold);
 
     add_child_ctrl(w, F, WC_STATICW, L"Main Best L:", 0, 26, 196, 100, 18, F.normal);
     ctx.hMainBestL   = add_child_ctrl(w, F, WC_STATICW, L"—", 0, 130, 196, 150, 18, F.mono);
 
     // Group 3: Worker Statistics + Live CPU Threads Trackbar
-    add_child_ctrl(w, F, WC_BUTTONW, L"Worker Statistics", BS_GROUPBOX, 12, 236, 536, 106, F.normal);
+    add_child_ctrl(w, F, WC_BUTTONW, L"Worker Statistics", BS_GROUPBOX, 12, 236, 756, 106, F.normal);
     add_child_ctrl(w, F, WC_STATICW, L"Throughput:", 0, 26, 258, 82, 18, F.normal);
     ctx.hThroughput = add_child_ctrl(w, F, WC_STATICW, L"0 layouts/s", 0, 110, 258, 165, 18, F.bold);
     add_child_ctrl(w, F, WC_STATICW, L"GPU Usage:", 0, 290, 258, 78, 18, F.normal);
@@ -1226,11 +1207,11 @@ bool run_main_worker_window(
     ctx.hCpuSliderVal = add_child_ctrl(w, F, WC_STATICW, L"1 / 1", SS_RIGHT, 442, 310, 90, 18, F.bold);
 
     // Group 4: Recent Targets (Layout 3 SysListView32 table underneath stacked GroupBoxes)
-    add_child_ctrl(w, F, WC_BUTTONW, L"Recent Targets", BS_GROUPBOX, 12, 350, 536, 184, F.normal);
+    add_child_ctrl(w, F, WC_BUTTONW, L"Recent Targets", BS_GROUPBOX, 12, 350, 756, 184, F.normal);
     ctx.hListView = add_child_ctrl(
         w, F, WC_LISTVIEWW, L"",
         LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER,
-        24, 372, 512, 150, F.normal, 0, WS_EX_CLIENTEDGE);
+        24, 372, 732, 150, F.normal, 0, WS_EX_CLIENTEDGE);
     ListView_SetExtendedListViewStyle(
         ctx.hListView,
         LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
@@ -1238,12 +1219,13 @@ bool run_main_worker_window(
     struct ColSpec { const wchar_t* title; int width; int fmt; };
     ColSpec cols[] = {
         { L"Target",        62,  LVCFMT_LEFT  },
-        { L"Stage / State", 146, LVCFMT_LEFT  },
-        { L"Worker Best L", 92,  LVCFMT_RIGHT },
-        { L"Main Best L",   92,  LVCFMT_RIGHT },
-        { L"Gap vs Main",   94,  LVCFMT_RIGHT }
+        { L"Stage / State", 178, LVCFMT_LEFT  },
+        { L"Worker Best L", 104,  LVCFMT_RIGHT },
+        { L"Main Best L",   104,  LVCFMT_RIGHT },
+        { L"Gap vs Main",   116, LVCFMT_RIGHT },
+        { L"Gap vs Server Best", 136, LVCFMT_RIGHT }
     };
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 6; ++i) {
         LVCOLUMNW col = {};
         col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM;
         col.pszText = const_cast<wchar_t*>(cols[i].title);
@@ -1255,8 +1237,8 @@ bool run_main_worker_window(
 
     // Bottom status + Log Out + Stop/Start buttons
     ctx.hStatusText = add_child_ctrl(w, F, WC_STATICW, L"Status: Running  (Uptime 00:00:00)", 0, 14, 548, 314, 20, F.normal);
-    ctx.hBtnLogout  = add_child_ctrl(w, F, WC_BUTTONW, L"Log Out", WS_TABSTOP | BS_PUSHBUTTON, 336, 542, 92, 28, F.normal, IDC_BTN_LOGOUT);
-    ctx.hBtnToggle  = add_child_ctrl(w, F, WC_BUTTONW, L"Stop Worker", WS_TABSTOP | BS_DEFPUSHBUTTON, 436, 542, 112, 28, F.normal, IDC_BTN_TOGGLE);
+    ctx.hBtnLogout  = add_child_ctrl(w, F, WC_BUTTONW, L"Log Out", WS_TABSTOP | BS_PUSHBUTTON, 556, 542, 92, 28, F.normal, IDC_BTN_LOGOUT);
+    ctx.hBtnToggle  = add_child_ctrl(w, F, WC_BUTTONW, L"Stop Worker", WS_TABSTOP | BS_DEFPUSHBUTTON, 656, 542, 112, 28, F.normal, IDC_BTN_TOGGLE);
 
     refresh_main_window(ctx);
     ShowWindow(w, SW_SHOW);

@@ -23,6 +23,7 @@ struct RecentTargetEntry {
     bool running = false;
     double worker_best_L = 0.0;
     double main_best_L = 0.0;
+    double server_best_L = 0.0;
 };
 
 struct TelemetrySnapshot {
@@ -41,6 +42,7 @@ struct TelemetrySnapshot {
     std::string active_stage;
     double active_worker_L = 0.0;
     double active_main_L = 0.0;
+    double active_server_L = 0.0;
 
     double throughput_per_sec = 0.0;
     int jobs_done = 0;
@@ -126,7 +128,7 @@ private:
     int gpu_util_pct_ = -1;
     double gpu_vram_gb_ = 0.0;
 
-    std::unordered_map<int, double> best_L_by_n_;
+    std::unordered_map<int, double> best_L_by_n_, server_L_by_n_;
     std::unordered_map<int, double> main_L_by_n_;
     std::vector<RecentTargetEntry> recent_;
 };

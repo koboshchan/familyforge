@@ -845,7 +845,7 @@ private:
                 double L_main = get_main_L(n, job, bank);
                 double L_ref = client_.mirror().get_best_L(n, L_main);
                 if (telemetry_) {
-                    double known_L = client_.mirror().get_best_L(n, 0.0);
+                    double known_L = resp["best_L"].as_double(0.0);
                     telemetry_->on_job_started(n, stage, L_main, known_L);
                 }
 
@@ -1211,7 +1211,7 @@ private:
             double L_main = get_main_L(n, job, bank);
             auto t0 = std::chrono::steady_clock::now();
             if (telemetry_) {
-                telemetry_->on_job_started(n, stage, L_main, client_.mirror().get_best_L(n, 0.0));
+                telemetry_->on_job_started(n, stage, L_main, resp["best_L"].as_double(0.0));
             }
 
             try {
