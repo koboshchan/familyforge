@@ -10,6 +10,7 @@ import (
 func TestSplitPool(t *testing.T) {
 	dir := t.TempDir()
 	s := NewStateWithDir(nil, "test", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, true)
+	t.Cleanup(s.Blobs.Close)
 	s.Targets[700] = &TargetMeta{N: 700, MainL: 27}
 	cpu := WorkerCapabilities{SplitPool: true, Backend: "cpu", CPUCores: 14, Roles: []string{StageCloseCertify, StageFamilySearch}, MinN: 1, MaxN: 1000}
 	gpu := WorkerCapabilities{SplitPool: true, Backend: "cuda", Roles: []string{StageSqueezeBroad}, MinN: 1, MaxN: 1000}
@@ -60,6 +61,7 @@ func TestSplitPool(t *testing.T) {
 func TestSplitPoolBacklogGap(t *testing.T) {
 	dir := t.TempDir()
 	s := NewStateWithDir(nil, "test", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, true)
+	t.Cleanup(s.Blobs.Close)
 	s.Targets[700] = &TargetMeta{N: 700, MainL: 27}
 	cpu := WorkerCapabilities{SplitPool: true, Backend: "cpu", CPUCores: 14, Roles: []string{StageFamilySearch}, MinN: 1, MaxN: 1000}
 	gpu := WorkerCapabilities{SplitPool: true, Backend: "cuda", Roles: []string{StageSqueezeBroad}, MinN: 1, MaxN: 1000}
@@ -85,5 +87,21 @@ func TestSplitPoolBacklogGap(t *testing.T) {
 	}
 	if j := take(cpu); j == nil || j.Stage != StageFamilySearch {
 		t.Fatal("CPU did not resume below threshold")
+	}
+}
+
+func TestSplitPoolPartialBatch(t *testing.T) {
+	s := NewState(nil, "", "", "", 120)
+	for _, n := range []int{100, 101} {
+		s.Targets[n] = &TargetMeta{N: n, MainL: 10}
+	}
+	s.Targets[100].BasePriority = 1
+	caps := WorkerCapabilities{SplitPool: true, Backend: "cuda", MinN: 1, MaxN: 1000}
+	for _, test := range []struct{ items, want int }{{18, 101}, {DefaultRefineMinBatch, 100}} {
+		s.RefineBuffer[101] = make([]CandidateItem, test.items)
+		tm, _, _ := s.pickAutoTargetAndFamilyLocked(StageSqueezeBroad, caps, nil)
+		if tm == nil || tm.N != test.want {
+			t.Fatalf("items=%d got %+v", test.items, tm)
+		}
 	}
 }

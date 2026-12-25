@@ -1144,6 +1144,13 @@ func (s *State) pickAutoTargetAndFamilyLocked(stage string, caps WorkerCapabilit
 			continue
 		}
 		nScore := tm.BasePriority - 2.6*math.Log1p(float64(tm.CompletedJobs)) - 1.0*float64(tm.WaveCursor)
+		// Prefer completing partial same-n GPU batches before spreading six
+		// more layouts over another target. Keep the fairness penalty intact.
+		if stage == StageSqueezeBroad && caps.SplitPool {
+			if count := len(s.RefineBuffer[tm.N]); count > 0 && count < DefaultRefineMinBatch {
+				nScore += 8 * float64(count) / float64(DefaultRefineMinBatch)
+			}
+		}
 		// Intensify near-miss targets & neighbors of recent wins; cool off exact-tie dead targets!
 		if bl, ok := s.BestL[tm.N]; ok && tm.MainL > 0 {
 			gap := bl - tm.MainL
