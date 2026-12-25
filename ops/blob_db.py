@@ -2,7 +2,10 @@
 import argparse
 import hashlib
 from pathlib import Path
+import os
+import shutil
 import sqlite3
+import tempfile
 from contextlib import closing
 
 
@@ -47,6 +50,10 @@ def run(action, source, dest):
             migrate(source, db, worker)
         else:
             with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as src:
+                # Keep one WAL snapshot across backup steps. With no read
+                # transaction each concurrent upload can restart the copy.
+                src.execute("BEGIN")
+                src.execute("SELECT hash FROM blobs LIMIT 1").fetchone()
                 src.backup(db, pages=1024)
             db.execute("SELECT hash,data,touched FROM blobs LIMIT 1")
         if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
@@ -59,10 +66,42 @@ def run(action, source, dest):
     print(f"{action} verified {count} blobs in {dest}")
 
 
+def export(source, dest):
+    """Finish the SQLite snapshot on Linux before streaming to a Windows bind."""
+    if dest.exists():
+        raise FileExistsError(dest)
+    with tempfile.TemporaryDirectory() as scratch:
+        if shutil.disk_usage(scratch).free < source.stat().st_size + 2**30:
+            raise OSError("Insufficient Docker space for snapshot")
+        local = Path(scratch) / "snapshot.sqlite3"
+        run("backup", source, local)
+        partial = dest.with_name(dest.name + ".backup.partial")
+        expected = hashlib.sha256()
+        with local.open("rb") as src, partial.open("xb") as dst:
+            while chunk := src.read(4 * 1024 * 1024):
+                expected.update(chunk)
+                dst.write(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+        actual = hashlib.sha256()
+        with partial.open("rb") as check:
+            while chunk := check.read(4 * 1024 * 1024):
+                actual.update(chunk)
+        if expected.digest() != actual.digest():
+            raise ValueError("Export checksum mismatch")
+        if dest.exists():
+            raise FileExistsError(dest)
+        partial.rename(dest)
+        print(f"published {dest} SHA256 {actual.hexdigest()}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("server", "worker", "backup", "restore"))
+    parser.add_argument("action", choices=("server", "worker", "backup", "restore", "export"))
     parser.add_argument("source", type=Path)
     parser.add_argument("dest", type=Path)
     args = parser.parse_args()
-    run(args.action, args.source, args.dest)
+    if args.action == "export":
+        export(args.source, args.dest)
+    else:
+        run(args.action, args.source, args.dest)

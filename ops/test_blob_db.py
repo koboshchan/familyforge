@@ -4,11 +4,42 @@ import sqlite3
 from contextlib import closing
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from blob_db import run
+from blob_db import export, run
 
 
 class BlobMigration(unittest.TestCase):
+    def test_export_keeps_one_snapshot_across_steps(self):
+        connect = sqlite3.connect
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "blobs.sqlite3"
+            dest = Path(tmp) / "export.sqlite3"
+            with closing(connect(source)) as writer:
+                writer.executescript("""
+                    PRAGMA journal_mode=WAL;
+                    CREATE TABLE blobs(hash TEXT PRIMARY KEY, data BLOB, touched INTEGER);
+                    INSERT INTO blobs VALUES('before', zeroblob(65536), 1);
+                """)
+
+                class SteppedReader(sqlite3.Connection):
+                    def backup(self, target, *, pages):
+                        def commit_once(status, remaining, total):
+                            if remaining and writer.total_changes == 1:
+                                with writer:
+                                    writer.execute("INSERT INTO blobs VALUES('after', X'01', 2)")
+                        super().backup(target, pages=1, progress=commit_once)
+
+                def stepped_connect(*args, **kwargs):
+                    return connect(*args, factory=SteppedReader, **kwargs)
+
+                with patch("blob_db.sqlite3.connect", stepped_connect):
+                    export(source, dest)
+                self.assertEqual(writer.execute("SELECT count(*) FROM blobs").fetchone()[0], 2)
+            with closing(connect(dest)) as reader:
+                self.assertEqual(reader.execute("SELECT hash FROM blobs").fetchall(), [("before",)])
+                self.assertEqual(reader.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
     def test_online_export_includes_committed_wal_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

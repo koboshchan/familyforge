@@ -48,7 +48,11 @@ Register-ScheduledTask -TaskName FamilyForgeBlobBackup -Action $action -Trigger 
 ```
 
 Monitor LastTaskResult and available space. Each backup is full. The script
-reserves 10 GiB by default and fails before exporting if space is low.
+budgets for the Docker scratch file and Windows export plus 10 GiB of
+headroom by default. It pins a single committed WAL snapshot while copying
+inside Docker, releases the read transaction, verifies SQLite integrity and
+compares SHA-256 after streaming the file to Windows. The temporary copy
+exists only during export.
 Pass the full path with `-Docker` if Docker Desktop is absent from PATH. Move verified
 copies off E: and rotate before the disk fills. No automatic deletion. A blob
 export alone is insufficient for whole-server recovery. Take coordinated
