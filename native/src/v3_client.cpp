@@ -2,6 +2,7 @@
 #include "ff_gzip.hpp"
 #include "ff_sha256.hpp"
 #include "upload_survivors.hpp"
+#include "report_recovery.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -487,6 +488,11 @@ bool FamilyForgeV3Client::release_lease(const std::string& lease_id) {
     }
 }
 
+void FamilyForgeV3Client::reset_upload_cache() {
+    std::lock_guard<std::mutex> lk(upload_mu_);
+    uploaded_hashes_.clear();
+}
+
 std::string FamilyForgeV3Client::upload_blob(
     const std::vector<uint8_t>& raw,
     int n,
@@ -500,16 +506,8 @@ std::string FamilyForgeV3Client::upload_blob(
         }
     }
 
-    std::vector<uint8_t> gz;
-    const uint8_t* send_ptr = raw.data();
-    size_t send_len = raw.size();
-    if (compress && raw.size() >= 512) {
-        gz = gzip_compress(raw.data(), raw.size());
-        if (gz.size() < raw.size()) {
-            send_ptr = gz.data();
-            send_len = gz.size();
-        }
-    }
+    const auto gz = detail::upload_wrapper(raw, compress);
+    const auto& wire = gz.empty() ? raw : gz;
 
     std::string path = "/api/v3/blobs?n=" + std::to_string(n) + "&dtype=" + dtype;
     WorkerReply resp;
@@ -517,7 +515,7 @@ std::string FamilyForgeV3Client::upload_blob(
     bool ok = false;
     for (int attempt = 0; attempt < 4; ++attempt) {
         try {
-            resp = socket_.request("POST", path, send_ptr, send_len, timeout_ms_);
+            resp = socket_.request("POST", path, wire.data(), wire.size(), timeout_ms_);
             if (resp.status >= 200 && resp.status < 300) {
                 ok = true;
                 break;
@@ -540,6 +538,7 @@ std::string FamilyForgeV3Client::upload_blob(
     }
     auto out = JsonValue::parse(resp.body_text());
     std::string srv_hash = out["blob_hash"].as_string();
+    if (srv_hash != blob_hash) throw std::runtime_error("Uploaded blob SHA-256 mismatch");
     {
         std::lock_guard<std::mutex> lk(upload_mu_);
         uploaded_hashes_.insert(srv_hash);
@@ -581,8 +580,7 @@ std::vector<uint8_t> FamilyForgeV3Client::get_blob(const std::string& blob_hash)
     }
 
     std::vector<uint8_t> raw;
-    bool is_gz = resp.gzip || is_gzip_bytes(resp.body.data(), resp.body.size());
-    if (is_gz) {
+    if (resp.gzip) {
         raw = gzip_decompress(resp.body.data(), resp.body.size());
     } else {
         raw = std::move(resp.body);

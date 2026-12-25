@@ -7,6 +7,7 @@
 #include "ff_v3_client.hpp"
 #include "ff_win32_ui.hpp"
 #include "upload_survivors.hpp"
+#include "report_recovery.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1074,14 +1075,16 @@ private:
                         double uploaded = dispatch;
                         bool success = false;
                         try {
-                            JsonValue cands = JsonValue::array();
-                            detail::upload_survivors(surv.size(), [&](size_t i) {
-                                auto& pr = surv[i];
-                                pr.second["blob_hash"] = gpu_client_.upload_blob(encode_f64_layout(pr.first), n, "f64", true);
-                            });
-                            for (auto& pr : surv) cands.push_back(std::move(pr.second));
-                            uploaded = tick();
-                            auto rep = gpu_client_.report_job(lease_id, n, fam, stage, cands, st, true);
+                            auto rep = detail::submit_gpu_batch([&] {
+                                JsonValue cands = JsonValue::array();
+                                detail::upload_survivors(surv.size(), [&](size_t i) {
+                                    auto& pr = surv[i];
+                                    pr.second["blob_hash"] = gpu_client_.upload_blob(encode_f64_layout(pr.first), n, "f64", true);
+                                });
+                                for (auto& pr : surv) cands.push_back(pr.second);
+                                uploaded = tick();
+                                return gpu_client_.report_job(lease_id, n, fam, stage, cands, st, true);
+                            }, [&] { gpu_client_.reset_upload_cache(); });
                             success = true;
                             std::printf("[gpu:%s] n=%d fam=%s B=%lld (%s) best_L=%.6f (vs %.6f) | %.0f/s in %.2fs sync_dedup=%d -> downstream=%lld\n",
                                         stage.c_str(), n, fam.c_str(),
@@ -1105,6 +1108,16 @@ private:
                                    << ',' << done-launch << ',' << submit-done << ',' << dispatch-submit
                                    << ',' << dispatch-start << ',' << uploaded-dispatch << ',' << tick()-uploaded
                                    << ',' << success << std::endl;
+                        }
+                        const int delay = report_watchdog_.observe(success);
+                        if (!success) {
+                            refund_job_slot();
+                            if (delay) {
+                                gpu_client_.reset_upload_cache();
+                                std::fprintf(stderr, "[gpu] report watchdog: retrying after %ds\n", delay);
+                                sleep_interruptible(delay);
+                            }
+                            return;
                         }
                         record_done(true, 0);
                         if (telemetry_) {
@@ -1495,6 +1508,7 @@ private:
 
     FamilyForgeV3Client& client_;
     FamilyForgeV3Client& gpu_client_;
+    detail::ReportWatchdog report_watchdog_;
     LocalCheckpointManager& ckpt_;
     WorkerPlan plan_;
     SharedMainBank& shared_bank_;

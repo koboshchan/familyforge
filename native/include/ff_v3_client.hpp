@@ -108,6 +108,7 @@ public:
     JsonValue heartbeat(const std::string& lease_id, int extend_sec = 600);
     bool release_lease(const std::string& lease_id);
 
+    void reset_upload_cache();
     std::string upload_blob(const std::vector<uint8_t>& raw, int n, const std::string& dtype = "f64", bool compress = true);
     std::vector<uint8_t> get_blob(const std::string& blob_hash);
     std::vector<std::vector<uint8_t>> get_blobs_parallel(const std::vector<std::string>& hashes, size_t max_concurrency = 8);
