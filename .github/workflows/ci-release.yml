@@ -121,7 +121,7 @@ jobs:
 
   build-macos-arm64-metal:
     name: macOS arm64 Worker (Apple Metal + Static Deps)
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
