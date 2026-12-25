@@ -13,13 +13,16 @@ try {
     $parent = Get-Process -Id $GuiPid
     $dir = Split-Path -LiteralPath $parent.Path
     $release = Invoke-RestMethod -Uri $base -Headers $headers -TimeoutSec 25
+    if ($null -eq $release.assets) { throw 'Missing release asset list. Retry shortly.' }
+    $asset = @($release.assets | Where-Object name -eq $zip)
+    # Another platform may ship first. Only a Windows asset can gate Windows.
+    if ($asset.Count -eq 0) { exit 0 }
     if ($release.body -notmatch '(?m)^FamilyForge-Build: ([0-9]+)\s*$') {
         throw 'Release metadata is incomplete. Retry shortly.'
     }
     $latest = [long]$Matches[1]
     if ($latest -eq $Build) { exit 0 }
     if ($latest -lt $Build) { throw 'Older metadata returned. Retry shortly.' }
-    $asset = @($release.assets | Where-Object name -eq $zip)
     if ($asset.Count -ne 1 -or $asset[0].digest -notmatch '^sha256:[a-f0-9]{64}$') {
         throw 'Missing release checksum.'
     }
