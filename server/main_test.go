@@ -57,6 +57,7 @@ func TestV2LeaseExpiryRequeueAndSharedElites(t *testing.T) {
 		filepath.Join(dir, "v2.json"),
 		30,
 	)
+	t.Cleanup(s.Blobs.Close)
 	s.Now = func() time.Time { return now }
 	mux := s.buildMux()
 
@@ -191,6 +192,7 @@ func TestV2LeaseExpiryRequeueAndSharedElites(t *testing.T) {
 
 	// 11. Restart persistence check: reload from disk
 	s2 := NewState(map[string]string{"tokA": "a100-1"}, "", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), 30)
+	t.Cleanup(s2.Blobs.Close)
 	if len(s2.V2.Elites[11]) != 1 || len(s2.V2.CertifiedWins) != 1 {
 		t.Fatalf("reloaded state lost elites or certified wins")
 	}

@@ -32,6 +32,7 @@ func uploadPath(query string, raw []byte, gz bool) string {
 func TestBlobFormat2(t *testing.T) {
 	dir := t.TempDir()
 	s := NewStateWithDir(nil, "test", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, false)
+	t.Cleanup(s.Blobs.Close)
 	mux := s.buildMux()
 	check := func(path string, body []byte, status int) {
 		t.Helper()
@@ -83,6 +84,7 @@ func TestV3StagedPipelineFP64RoutingBasinDedupAndSync(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 16, 20, 0, 0, 0, time.UTC)
 	s := NewStateWithDir(map[string]string{}, "sharedTok", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, false)
+	t.Cleanup(s.Blobs.Close)
 	s.Now = func() time.Time { return now }
 	mux := s.buildMux()
 
@@ -427,6 +429,7 @@ func TestV3StagedPipelineFP64RoutingBasinDedupAndSync(t *testing.T) {
 		t.Fatalf("FlushSnapshot failed: %v", err)
 	}
 	sReload := NewStateWithDir(map[string]string{}, "sharedTok", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, false)
+	t.Cleanup(sReload.Blobs.Close)
 	if len(sReload.V2.CertifiedWins) != 1 || sReload.V2.CertifiedWins[101].CSVText == "" {
 		t.Fatalf("reloaded v3 state missing certified win or CSVText")
 	}
@@ -465,6 +468,7 @@ func TestLiveProductionV2StateCopyMigration(t *testing.T) {
 	}
 
 	s := NewStateWithDir(map[string]string{}, "shared", filepath.Join(dir, "hall.json"), v2Copy, dir, 900, true)
+	t.Cleanup(s.Blobs.Close)
 	if len(s.V2.Jobs) < 3000 {
 		t.Fatalf("expected >=3000 migrated v2 jobs, got %d", len(s.V2.Jobs))
 	}
@@ -499,6 +503,7 @@ func TestLiveProductionV2StateCopyMigration(t *testing.T) {
 func TestV3HeartbeatCancelAndConcurrentMixedFleetStress(t *testing.T) {
 	dir := t.TempDir()
 	s := NewStateWithDir(map[string]string{}, "sharedTok", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, true)
+	t.Cleanup(s.Blobs.Close)
 	s.StartFlusher(50 * time.Millisecond)
 	defer s.Close()
 	mux := s.buildMux()
@@ -677,6 +682,7 @@ func TestPublicStatsOnlyNoResultsLeakAndWorkerAuthEnforced(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 18, 15, 0, 0, 0, time.UTC)
 	s := NewStateWithDir(map[string]string{}, "secretWorkerTok", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, true)
+	t.Cleanup(s.Blobs.Close)
 	s.StartedAt = now.Add(-3665 * time.Second)
 	s.Now = func() time.Time { return now }
 	defer s.Close()
@@ -805,6 +811,7 @@ func TestCloseCertifyQueuePruningPriorityEvictionAndPublicLayout(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 18, 22, 0, 0, 0, time.UTC)
 	s := NewStateWithDir(map[string]string{}, "tok", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, true)
+	t.Cleanup(s.Blobs.Close)
 	s.Now = func() time.Time { return now }
 	defer s.Close()
 	mux := s.buildMux()
@@ -906,6 +913,7 @@ func TestAutoBaselineRefreshThroughputWindowInterleaveAndWalCompaction(t *testin
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
 	s := NewStateWithDir(map[string]string{}, "tok", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, true)
+	t.Cleanup(s.Blobs.Close)
 	s.Now = func() time.Time { return now }
 	defer s.Close()
 	mux := s.buildMux()
@@ -1076,6 +1084,7 @@ func TestLLMsTxtAndRevocableWorkerOnlyTokensWithWSRevocation(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
 	s := NewStateWithDir(map[string]string{}, "adminSecretToken999", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, false)
+	t.Cleanup(s.Blobs.Close)
 	s.Now = func() time.Time { return now }
 	defer s.Close()
 	mux := s.buildMux()
@@ -1399,6 +1408,7 @@ func TestLLMsTxtAndRevocableWorkerOnlyTokensWithWSRevocation(t *testing.T) {
 		t.Fatalf("FlushSnapshot failed: %v", err)
 	}
 	s2 := NewStateWithDir(map[string]string{}, "adminSecretToken999", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, false)
+	t.Cleanup(s2.Blobs.Close)
 	defer s2.Close()
 	recReload := s2.WorkerTokens[aliceID]
 	if recReload == nil || recReload.RevokedAt == "" || recReload.JobsCompleted != 1 || recReload.TotalLayouts != 512 {
@@ -1410,6 +1420,7 @@ func TestV3StreamWinAttributionBanditTieDiscountAndCloseMargin(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	s := NewStateWithDir(map[string]string{}, "adminTok", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, true)
+	t.Cleanup(s.Blobs.Close)
 	defer s.Close()
 	s.Now = func() time.Time { return now }
 	mux := s.buildMux()

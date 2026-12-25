@@ -195,21 +195,12 @@ GC retains hashes from every current snapshot field, temporary worker blob
 grants, and the persisted snapshot, both recovery WALs and legacy v2 state.
 Corrupt recovery metadata aborts marking before anything is deleted. Newly
 uploaded, deduplicated or reused blobs receive a fresh grace period. Marking
-is synchronized with validation-to-commit transactions; touching and unlinking
-are serialized. Unknown filenames and nonregular files are left alone.
+is synchronized with validation-to-commit transactions; touches and deletes
+are serialized. Deleted pages are reused, so freed bytes measure logical payload.
 Successful per-worker upload counts since startup appear in authenticated
 v3 stats as `blob_uploads_since_start`.
 
-Metadata and certified CSVs remain in `-data-dir`. To place only binary blobs
-on another volume, set `-blob-dir /blobs` and bind-mount that directory, for
-example `F:/familyforge/blobs:/blobs`. The default remains `data-dir/blobs`.
-
-For a volume migration, stop only the server and leave workers running to
-reconnect. Back up metadata and WALs, run the offline maintenance command
-`familyforge-server -blob-gc-once -data-dir DATA -v2-state DATA/forge_v2_state.json`,
-then copy the surviving blob files. With the server still stopped, independently
-verify source and destination counts and SHA-256 content hashes against every
-filename before removing any original. Reconfigure the mount and `-blob-dir`,
-restart the server, and check authenticated worker upload counters. Keep the
-metadata backup until recovery and uploads are verified. Offline GC must never
-run against a store being served by another process.
+Metadata, recovery logs and certified CSVs remain in `-data-dir`. The Docker
+deployment requires the named `familyforge-blobs` volume for SQLite and its
+WAL. See [migration, scheduled export and recovery](ops/README.md) before
+upgrading. Never run offline GC against a running server.

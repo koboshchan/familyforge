@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -28,10 +29,12 @@ public:
     std::string put(const std::vector<uint8_t>& raw) { return put(raw.data(), raw.size()); }
 
 private:
-    std::filesystem::path path_for(const std::string& h) const;
+    friend class FamilyForgeV3Client;
+    void put_verified(const std::string& h, const uint8_t* raw, size_t len);
+    struct Database;
+    std::shared_ptr<Database> db_;
     void put_mem(const std::string& h, std::vector<uint8_t> raw);
 
-    std::filesystem::path root_;
     size_t max_mem_;
     std::mutex mu_;
     std::unordered_map<std::string, std::vector<uint8_t>> mem_;

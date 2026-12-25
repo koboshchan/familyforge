@@ -16,6 +16,7 @@ import (
 func TestWorkerSocket(t *testing.T) {
 	dir := t.TempDir()
 	s := NewStateWithDir(map[string]string{"deviceSecret": "worker"}, "sharedTok", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, false)
+	t.Cleanup(s.Blobs.Close)
 	defer s.Close()
 	server := httptest.NewServer(s.buildMux())
 	defer server.Close()

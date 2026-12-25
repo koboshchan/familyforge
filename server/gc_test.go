@@ -14,7 +14,9 @@ import (
 func gcTestState(t *testing.T) *State {
 	t.Helper()
 	d := t.TempDir()
-	return NewStateWithDir(map[string]string{"secret": "admin"}, "", "", filepath.Join(d, "v2.json"), d, 900, false)
+	s := NewStateWithDir(map[string]string{"secret": "admin"}, "", "", filepath.Join(d, "v2.json"), d, 900, false)
+	t.Cleanup(s.Blobs.Close)
+	return s
 }
 func gcBlob(t *testing.T, s *State, label string, old bool) string {
 	t.Helper()
@@ -24,13 +26,16 @@ func gcBlob(t *testing.T, s *State, label string, old bool) string {
 	}
 	if old {
 		then := time.Now().Add(-48 * time.Hour)
-		if err := os.Chtimes(s.Blobs.blobPath(h), then, then); err != nil {
+		if _, err := s.Blobs.db.Exec("UPDATE blobs SET touched=? WHERE hash=?", then.UnixNano(), h); err != nil {
 			t.Fatal(err)
 		}
 	}
 	return h
 }
-func gcExists(s *State, h string) bool { _, err := os.Stat(s.Blobs.blobPath(h)); return err == nil }
+func gcExists(s *State, h string) bool {
+	var one int
+	return s.Blobs.db.QueryRow("SELECT 1 FROM blobs WHERE hash=?", h).Scan(&one) == nil
+}
 
 func TestBlobGCAllRootsAndGrace(t *testing.T) {
 	s := gcTestState(t)
@@ -112,7 +117,9 @@ func TestBlobGCConcurrentTouches(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	removed, _, err := s.Blobs.removeUnusedBlob(h, cutoff)
+	var result BlobGCResult
+	err := s.Blobs.sweep(nil, cutoff, &result)
+	removed := !gcExists(s, h)
 	if err != nil || removed {
 		t.Fatalf("reused blob removed %v %v", removed, err)
 	}
@@ -165,7 +172,13 @@ func TestSeparateBlobDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if filepath.Dir(filepath.Dir(bs.blobPath(h))) != b {
+	if _, err := os.Stat(filepath.Join(b, "blobs.sqlite3")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(d, "blobs.sqlite3")); !os.IsNotExist(err) {
+		t.Fatal("unexpected SQLite database on the metadata mount")
+	}
+	if bs.blobDir != b {
 		t.Fatal("wrong volume")
 	}
 	if err := bs.PutCertifiedCSV(1, "csv"); err != nil {
@@ -174,7 +187,9 @@ func TestSeparateBlobDirectory(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(d, "certified", "n0001.csv")); err != nil {
 		t.Fatal(err)
 	}
+	bs.Close()
 	restarted := NewBlobStoreAt(d, b)
+	defer restarted.Close()
 	if raw, err := restarted.Get(h); err != nil || string(raw) != "separate volume" {
 		t.Fatalf("restart %v", err)
 	}

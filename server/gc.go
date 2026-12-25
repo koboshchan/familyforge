@@ -7,9 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
 	"reflect"
-	"strings"
 	"time"
 )
 
@@ -138,88 +136,9 @@ func (s *State) CollectBlobGarbage(grace time.Duration) (BlobGCResult, error) {
 	}
 	result.Referenced = len(refs)
 	bs := s.Blobs
-	// ReadDir in small batches: the store may contain millions of entries.
-	for i := 0; i < 256; i++ {
-		shard := fmt.Sprintf("%02x", i)
-		dir, err := os.Open(filepath.Join(bs.blobDir, shard))
-		if os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
-			return result, err
-		}
-		err = func() error {
-			defer dir.Close()
-			for {
-				entries, err := dir.ReadDir(512)
-				if err != nil && err != io.EOF {
-					return err
-				}
-				for _, entry := range entries {
-					name := entry.Name()
-					if !strings.HasSuffix(name, ".bin") {
-						continue
-					}
-					hash := strings.TrimSuffix(name, ".bin")
-					if !isValidHexHash(hash) || hash[:2] != shard || !entry.Type().IsRegular() {
-						continue
-					}
-					result.Scanned++
-					if refs[hash] {
-						result.Retained++
-						continue
-					}
-					deleted, size, err := bs.removeUnusedBlob(hash, cutoff)
-					if err != nil {
-						return err
-					}
-					if deleted {
-						result.Deleted++
-						result.BytesFreed += size
-					} else {
-						result.Retained++
-					}
-				}
-				if err == io.EOF {
-					return nil
-				}
-			}
-		}()
-		if err != nil {
-			return result, err
-		}
-	}
+	err = bs.sweep(refs, cutoff, &result)
 	result.FinishedAt = time.Now().UTC()
-	return result, nil
-}
-
-func (bs *BlobStore) removeUnusedBlob(hash string, cutoff time.Time) (bool, int64, error) {
-	bs.ioMu.Lock()
-	defer bs.ioMu.Unlock()
-	path := bs.blobPath(hash)
-	st, err := os.Lstat(path)
-	if os.IsNotExist(err) {
-		return false, 0, nil
-	}
-	if err != nil {
-		return false, 0, err
-	}
-	if !st.Mode().IsRegular() || !st.ModTime().Before(cutoff) {
-		return false, 0, nil
-	}
-	if err := os.Remove(path); err != nil {
-		return false, 0, err
-	}
-	bs.mu.Lock()
-	delete(bs.mem, hash)
-	for i, h := range bs.memKeys {
-		if h == hash {
-			bs.memKeys = append(bs.memKeys[:i], bs.memKeys[i+1:]...)
-			break
-		}
-	}
-	bs.mu.Unlock()
-	return true, st.Size(), nil
+	return result, err
 }
 
 func (s *State) handleBlobGC(w http.ResponseWriter, r *http.Request) {
