@@ -1282,6 +1282,23 @@ func (s *State) leaseV3JobLocked(
 	var recs []walRecord
 	hasHighFP64, activeGPUs, _ := s.fleetCapabilitiesLocked(now)
 
+	// Compare runnable batches, not layouts. Keep close work eligible even
+	// when seed production is throttled. Never block both consumers.
+	split := caps.SplitPool && s.PoolGap > 0
+	gap := 0
+	if split {
+		gap = s.pendingV3StageCountLocked(StageSqueezeBroad, false) + s.pendingRefineBatchesLocked() -
+			s.pendingV3StageCountLocked(StageCloseCertify, false) - s.pendingV3StageCountLocked(StageFamilySearch, false)
+		if caps.Backend == "cpu" {
+			if caps.CPUCores < 1 || s.leasedV3StageCountLocked(StageFamilySearch, workerID)+
+				s.leasedV3StageCountLocked(StageCloseCertify, workerID) >= caps.CPUCores {
+				return nil, nil
+			}
+		} else if gap <= -s.PoolGap && s.pendingV3StageCountLocked(StageCloseCertify, false) > 0 {
+			return nil, nil
+		}
+	}
+
 	inNRange := func(n int) bool {
 		return n >= caps.MinN && n <= caps.MaxN
 	}
@@ -1610,9 +1627,12 @@ func (s *State) leaseV3JobLocked(
 		}
 		needSeedPacks := (pendingSeedPacks + leasedFSAll) < seedTarget
 		allowHybridFS := needSeedPacks && leasedFSWorker == 0 && pendingClose < 12
-		if (pendingClose == 0 || dedicatedFS || allowHybridFS) &&
-			(hasexplicitFS || ((pendingSeedPacks+leasedFSAll) < maxSeedQueue && leasedFSWorker < maxWorkerFS)) &&
-			s.totalRefineItemsLocked() < BackpressureMaxRefine {
+		allowFS := (pendingClose == 0 || dedicatedFS || allowHybridFS) &&
+			(hasexplicitFS || ((pendingSeedPacks+leasedFSAll) < maxSeedQueue && leasedFSWorker < maxWorkerFS))
+		if split {
+			allowFS = gap < s.PoolGap
+		}
+		if allowFS && s.totalRefineItemsLocked() < BackpressureMaxRefine {
 			var picked *V3Job
 			for _, id := range s.V3JobOrder {
 				j := s.V3Jobs[id]

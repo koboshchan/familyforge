@@ -858,7 +858,11 @@ func main() {
 	gcGrace := flag.Duration("blob-gc-grace", time.Hour, "minimum unused blob age before GC (must be positive)")
 	ttl := flag.Int("lease-ttl", DefaultLeaseTTL, "default job lease TTL in seconds")
 	autoWave := flag.Bool("auto-wave", true, "enable adaptive UCB auto-wave replenishment for v3 workers")
+	poolGap := flag.Int("pool-gap", DefaultPoolGap, "pending batch imbalance that pauses the faster split pool")
 	flag.Parse()
+	if *poolGap < 1 {
+		log.Fatal("-pool-gap must be positive")
+	}
 	if *gcGrace <= 0 || *gcInterval < 0 {
 		log.Fatal("blob GC grace must be positive and interval nonnegative")
 	}
@@ -882,6 +886,7 @@ func main() {
 
 	s := newStateWithBlobDir(tokens, shared, *path, *v2Path, resolvedDir, *blobDir, *ttl, *autoWave)
 	s.gcGrace = *gcGrace
+	s.PoolGap = *poolGap
 	if *gcOnce {
 		result, err := s.CollectBlobGarbage(*gcGrace)
 		if err != nil {

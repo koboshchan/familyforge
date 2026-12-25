@@ -328,6 +328,10 @@ WorkerPlan resolve_worker_plan_native(const WorkerArgs& args) {
         plan.cpu_caps["preferred_batch"] = std::move(pref);
     }
 
+    if (plan.has_gpu && !plan.gpu_roles.empty() && !plan.cpu_roles.empty()) {
+        plan.cpu_caps["split_pool"] = true;
+        plan.gpu_caps["split_pool"] = true;
+    }
     return plan;
 }
 
@@ -762,8 +766,21 @@ private:
             if (*trace) *trace << "epoch,stage,n,batch,emitted,fetch,setup,relax,post,wait,loop,upload,report,ok\n";
         }
         std::future<void> pending_upload;
-        std::future<std::optional<PrefetchedGpuJob>> next_future;
-        bool has_next = false;
+        // Two concurrent preparations hide host seed generation and blob I/O.
+        std::vector<std::future<std::optional<PrefetchedGpuJob>>> queue;
+        auto drain = [&] {
+            for (auto& f : queue) {
+                try {
+                    if (auto pref = f.get()) {
+                        const auto lid = pref->resp["lease_id"].as_string();
+                        gpu_client_.release_lease(lid);
+                        untrack_lease(lid, true);
+                        refund_job_slot();
+                    }
+                } catch (...) {}
+            }
+            queue.clear();
+        };
 
         try {
             while (!should_stop()) {
@@ -771,18 +788,7 @@ private:
                     if (pending_upload.valid()) {
                         pending_upload.get();
                     }
-                    if (has_next && next_future.valid()) {
-                        has_next = false;
-                        try {
-                            auto pref = next_future.get();
-                            if (pref.has_value()) {
-                                std::string lid = pref->resp["lease_id"].as_string();
-                                gpu_client_.release_lease(lid);
-                                untrack_lease(lid, true);
-                                refund_job_slot();
-                            }
-                        } catch (...) {}
-                    }
+                    drain();
                     if (!telemetry_->wait_if_paused(stop_)) break;
                     continue;
                 }
@@ -790,25 +796,37 @@ private:
                 const auto start = tick();
                 std::optional<PrefetchedGpuJob> fetched;
                 try {
-                    if (has_next) {
-                        has_next = false;
-                        fetched = next_future.get();
-                    } else {
+                    if (queue.empty()) {
                         fetched = prefetch_gpu_lease();
+                    } else {
+                        // A slow host-generated pack must not block a later
+                        // server-provided pack that finishes downloading first.
+                        auto it = queue.begin();
+                        while (queue.size() > 1) {
+                            if (queue.front().wait_for(std::chrono::milliseconds(1)) == std::future_status::ready) break;
+                            if (queue.back().wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+                                it = queue.end() - 1;
+                                break;
+                            }
+                        }
+                        auto next = std::move(*it);
+                        queue.erase(it);
+                        fetched = next.get();
                     }
                 } catch (const std::exception& exc) {
                     std::fprintf(stderr, "[gpu] lease/prefetch warning: %s\n", exc.what());
-                    sleep_interruptible(2.0);
+                    if (queue.empty()) sleep_interruptible(2.0);
                     continue;
                 }
 
                 if (!fetched.has_value()) {
+                    if (!queue.empty()) continue;
                     {
                         std::lock_guard<std::mutex> lk(mu_);
                         if (args_.max_jobs > 0 && claimed_jobs_ >= args_.max_jobs) break;
                     }
                     if (!args_.allow_auto_wave && args_.max_jobs > 0) break;
-                    sleep_interruptible(2.0);
+                    sleep_interruptible(0.25);
                     continue;
                 }
 
@@ -837,8 +855,9 @@ private:
                     can_prefetch = (args_.max_jobs == 0 || claimed_jobs_ < args_.max_jobs);
                 }
                 if (can_prefetch && !should_stop() && !(telemetry_ && telemetry_->is_paused())) {
-                    next_future = std::async(std::launch::async, [this]() { return prefetch_gpu_lease(); });
-                    has_next = true;
+                    while (queue.size() < 2) {
+                        queue.emplace_back(std::async(std::launch::async, [this]() { return prefetch_gpu_lease(); }));
+                    }
                 }
 
                 auto t0 = std::chrono::steady_clock::now();
@@ -1139,16 +1158,7 @@ private:
             std::fprintf(stderr, "[gpu] fatal loop exception: %s\n", exc.what());
         }
 
-        if (has_next && next_future.valid()) {
-            try {
-                auto pref = next_future.get();
-                if (pref.has_value()) {
-                    std::string lid = pref->resp["lease_id"].as_string();
-                    gpu_client_.release_lease(lid);
-                    untrack_lease(lid, true);
-                }
-            } catch (...) {}
-        }
+        drain();
     }
 
     void run_cpu_slot(int slot_id) {
@@ -1182,7 +1192,7 @@ private:
             if (!resp.contains("job") || resp["job"].is_null() || !resp["job"].is_object()) {
                 refund_job_slot();
                 if (!args_.allow_auto_wave && args_.max_jobs > 0) break;
-                sleep_interruptible(1.5);
+                sleep_interruptible(0.5);
                 continue;
             }
 

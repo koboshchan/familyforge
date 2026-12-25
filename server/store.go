@@ -99,6 +99,7 @@ func newStateWithBlobDir(tokens map[string]string, sharedToken, v1Path, v2Path, 
 		V2Path:        v2Path,
 		DataDir:       dataDir,
 		DefaultTTLSec: defaultTTL,
+		PoolGap:       DefaultPoolGap,
 		V2: V2Store{
 			Jobs:          map[string]*Job{},
 			JobOrder:      []string{},

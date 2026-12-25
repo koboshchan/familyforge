@@ -16,6 +16,7 @@ const (
 	DefaultRefineMaxWaitS  = 8.0
 	BackpressureMaxRefine  = 2048
 	BackpressureMaxClose   = 192
+	DefaultPoolGap         = 96
 	MaxPendingClosePerN    = 12
 	MaxBasinsPerN          = 1024
 	ThroughputWindowSec    = 30.0
@@ -110,6 +111,7 @@ type OperatorStats struct {
 }
 
 type WorkerCapabilities struct {
+	SplitPool      bool           `json:"split_pool,omitempty"`
 	Roles          []string       `json:"roles,omitempty"`
 	Backend        string         `json:"backend,omitempty"` // cuda | mps | cpu
 	DeviceName     string         `json:"device_name,omitempty"`
@@ -282,6 +284,7 @@ type State struct {
 	V2Path        string
 	DataDir       string
 	DefaultTTLSec int
+	PoolGap       int
 	V2            V2Store
 
 	// v3 Unified Extensions
