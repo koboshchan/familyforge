@@ -3,6 +3,7 @@
 #include <dispatch/dispatch.h>
 
 #include "ff_cuda.hpp"
+#include "ff_macos_ui.hpp"
 #include "relax_metal_shaders.hpp"
 
 #include <algorithm>
@@ -10,6 +11,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
+#include <deque>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
@@ -21,6 +24,39 @@
 
 namespace ff {
 namespace {
+
+constexpr double usage_window_seconds = 3.0;
+std::mutex usage_mutex;
+std::deque<std::pair<double, double>> completed_gpu_intervals;
+std::vector<id<MTLCommandBuffer>> submitted_buffers;
+id<MTLDevice> usage_device;
+
+double gpu_clock_seconds() {
+    return static_cast<double>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e9;
+}
+
+void prune_gpu_intervals(double cutoff) {
+    for (auto it = completed_gpu_intervals.begin(); it != completed_gpu_intervals.end();) {
+        if (it->second <= cutoff) it = completed_gpu_intervals.erase(it);
+        else ++it;
+    }
+}
+
+void run_command_buffer(id<MTLCommandBuffer> buffer) {
+    {
+        std::lock_guard<std::mutex> lock(usage_mutex);
+        usage_device = buffer.device;
+        submitted_buffers.push_back(buffer);
+    }
+    [buffer commit];
+    [buffer waitUntilCompleted];
+    std::lock_guard<std::mutex> lock(usage_mutex);
+    submitted_buffers.erase(std::find(submitted_buffers.begin(), submitted_buffers.end(), buffer));
+    prune_gpu_intervals(gpu_clock_seconds() - usage_window_seconds);
+    if (buffer.GPUStartTime > 0 && buffer.GPUEndTime > buffer.GPUStartTime) {
+        completed_gpu_intervals.emplace_back(buffer.GPUStartTime, buffer.GPUEndTime);
+    }
+}
 
 constexpr int BLOCK_THREADS = 256;
 constexpr int MAX_N_SHARED = 1024;
@@ -548,6 +584,30 @@ void parallel_for_batch(int B, int n, Fn&& fn) {
 
 }  // namespace
 
+MetalUsage sample_metal_usage() {
+    std::lock_guard<std::mutex> lock(usage_mutex);
+    const double now = gpu_clock_seconds();
+    const double cutoff = now - usage_window_seconds;
+    prune_gpu_intervals(cutoff);
+    std::vector<std::pair<double, double>> intervals(completed_gpu_intervals.begin(),
+                                                     completed_gpu_intervals.end());
+    for (id<MTLCommandBuffer> buffer : submitted_buffers) {
+        if (buffer.GPUStartTime > 0) {
+            const double end = buffer.GPUEndTime;
+            intervals.emplace_back(buffer.GPUStartTime, end > 0 ? end : now);
+        }
+    }
+    std::sort(intervals.begin(), intervals.end());
+    double busy = 0.0;
+    double covered_until = cutoff;
+    for (const auto& [start, end] : intervals) {
+        busy += std::max(0.0, std::min(end, now) - std::max(start, covered_until));
+        covered_until = std::max(covered_until, end);
+    }
+    return {static_cast<int>(std::lround(100 * busy / usage_window_seconds)),
+            !submitted_buffers.empty(), usage_device.currentAllocatedSize};
+}
+
 // ---------------------------------------------------------------------------
 // Public Host API (matching native/include/ff_cuda.hpp)
 // ---------------------------------------------------------------------------
@@ -813,8 +873,7 @@ Stage1CudaOutput relax_stage1_only_cuda(
 
             [enc endEncoding];
         }
-        [cb commit];
-        [cb waitUntilCompleted];
+        run_command_buffer(cb);
         check_command_buffer(cb, "stage1");
 
         s1_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -1070,8 +1129,7 @@ Stage2CudaOutput relax_stage2_only_cuda(
                                  d_best_vL, d_best_vp, d_need_adm, d_lay_adm);
                 [enc endEncoding];
             }
-            [cb1 commit];
-            [cb1 waitUntilCompleted];
+            run_command_buffer(cb1);
             check_command_buffer(cb1, "stage2-init");
         }
 
@@ -1221,8 +1279,7 @@ Stage2CudaOutput relax_stage2_only_cuda(
                 }
             }
             close_compute_enc();
-            [cb2 commit];
-            [cb2 waitUntilCompleted];
+            run_command_buffer(cb2);
             check_command_buffer(cb2, "stage2-alm");
         }
 

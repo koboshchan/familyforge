@@ -59,6 +59,12 @@ WorkerTelemetry::WorkerTelemetry()
     : started_tp_(std::chrono::steady_clock::now()),
       last_rate_tp_(started_tp_) {}
 
+WorkerTelemetry::~WorkerTelemetry() {
+    std::lock_guard<std::mutex> lk(g_rate_mu);
+    g_rate_windows.erase(this);
+    g_local_eval_ns.erase(this);
+}
+
 void WorkerTelemetry::configure_hardware(
     int cpu_threads,
     int max_cpu_threads,

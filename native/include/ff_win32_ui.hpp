@@ -60,6 +60,7 @@ struct TelemetrySnapshot {
 class WorkerTelemetry {
 public:
     WorkerTelemetry();
+    ~WorkerTelemetry();
 
     void configure_hardware(
         int cpu_threads,
