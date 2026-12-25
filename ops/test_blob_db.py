@@ -9,6 +9,24 @@ from blob_db import run
 
 
 class BlobMigration(unittest.TestCase):
+    def test_online_export_includes_committed_wal_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "blobs.sqlite3"
+            backup = root / "export.sqlite3"
+            with closing(sqlite3.connect(source)) as writer:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.execute("PRAGMA wal_autocheckpoint=0")
+                writer.execute("CREATE TABLE blobs(hash TEXT PRIMARY KEY,data BLOB,touched INTEGER)")
+                writer.execute("INSERT INTO blobs VALUES('a',X'01',1)")
+                writer.commit()
+                writer.execute("INSERT INTO blobs VALUES('b',X'02',2)")
+                run("backup", source, backup)
+                writer.rollback()
+            with closing(sqlite3.connect(backup)) as reader:
+                self.assertEqual(reader.execute("SELECT hash FROM blobs").fetchall(), [("a",)])
+                self.assertEqual(reader.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+
     def test_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
