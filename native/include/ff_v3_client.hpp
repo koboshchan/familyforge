@@ -20,27 +20,6 @@
 
 namespace ff {
 
-class LocalBlobCache {
-public:
-    explicit LocalBlobCache(const std::filesystem::path& cache_dir, size_t max_mem_items = 128);
-
-    std::optional<std::vector<uint8_t>> get(const std::string& blob_hash);
-    std::string put(const uint8_t* raw, size_t len);
-    std::string put(const std::vector<uint8_t>& raw) { return put(raw.data(), raw.size()); }
-
-private:
-    friend class FamilyForgeV3Client;
-    void put_verified(const std::string& h, const uint8_t* raw, size_t len);
-    struct Database;
-    std::shared_ptr<Database> db_;
-    void put_mem(const std::string& h, std::vector<uint8_t> raw);
-
-    size_t max_mem_;
-    std::mutex mu_;
-    std::unordered_map<std::string, std::vector<uint8_t>> mem_;
-    std::vector<std::string> order_;
-};
-
 class LiveStateMirror {
 public:
     void apply_lease_context(
@@ -59,11 +38,15 @@ public:
     std::unordered_set<std::string> get_closed_basins(int n) const;
     void mark_basin_closed(int n, const std::string& graph_hash);
     std::vector<JsonValue> get_elite_metas(int n, int radius = 2, size_t limit = 10) const;
+    std::optional<Layout> elite_parent(int n, const std::string& hash) const;
+    void remember_parent(int n, const std::string& hash, const Layout& layout);
     int64_t current_seq() const;
     std::string baseline_sha() const;
     void set_baseline_sha(const std::string& sha);
 
 private:
+    void prune_parents_locked(int n);
+    std::unordered_map<int, std::unordered_map<std::string, Layout>> parents_;
     mutable std::mutex mu_;
     int64_t seq_ = 0;
     std::string baseline_sha_;
@@ -78,7 +61,6 @@ public:
     FamilyForgeV3Client(
         std::string server_url,
         std::string auth_token,
-        const std::filesystem::path& cache_dir,
         std::string worker_id,
         std::string device_type = "cpu",
         JsonValue capabilities = JsonValue::object(),
@@ -87,7 +69,6 @@ public:
     ~FamilyForgeV3Client();
 
     const std::string& worker_id() const { return worker_id_; }
-    LocalBlobCache& blobs() { return blobs_; }
     LiveStateMirror& mirror() { return mirror_; }
 
     bool health();
@@ -111,7 +92,6 @@ public:
     JsonValue heartbeat(const std::string& lease_id, int extend_sec = 600);
     bool release_lease(const std::string& lease_id);
 
-    void reset_upload_cache();
     std::string upload_blob(const std::vector<uint8_t>& raw, int n, const std::string& dtype = "f64", bool compress = true);
     std::vector<uint8_t> get_blob(const std::string& blob_hash);
     std::vector<std::vector<uint8_t>> get_blobs_parallel(const std::vector<std::string>& hashes, size_t max_concurrency = 8);
@@ -150,11 +130,8 @@ private:
     JsonValue capabilities_;
     int timeout_ms_;
 
-    LocalBlobCache blobs_;
     LiveStateMirror mirror_;
 
-    std::mutex upload_mu_;
-    std::unordered_set<std::string> uploaded_hashes_;
     std::atomic<bool> is_admin_{false};
 
     std::atomic<bool> sync_stop_{false};

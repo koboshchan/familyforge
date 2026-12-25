@@ -47,7 +47,9 @@ $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfil
 Register-ScheduledTask -TaskName FamilyForgeBlobBackup -Action $action -Trigger (New-ScheduledTaskTrigger -Daily -At 3am) -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable)
 ```
 
-Monitor LastTaskResult and available space. Each backup is full. Move verified
+Monitor LastTaskResult and available space. Each backup is full. The script
+reserves 10 GiB by default and fails before exporting if space is low.
+Pass the full path with `-Docker` if Docker Desktop is absent from PATH. Move verified
 copies off E: and rotate before the disk fills. No automatic deletion. A blob
 export alone is insufficient for whole-server recovery. Take coordinated
 snapshots regularly by stopping the service, exporting and saving metadata,
@@ -66,26 +68,18 @@ restore matching metadata and repeat startup checks above.
 
 ## Worker
 
-The native and Python caches use cache.sqlite3 in the checkpoint directory,
-WAL, NORMAL synchronization and batches of 64 entries or 4 MiB. A crash may
-lose the pending cache batch. The server remains authoritative. A cold cache
-is safe and preferable with limited disk space. To import instead, stop the
-worker before its first upgraded run and use
-
-```powershell
-$d = 'E:\familyforge\desktop_ckpt_gui'
-python ops/blob_db.py worker "$d\blobs" "$d\cache.sqlite3"
-```
-
-The cache retains up to 32,768 recently inserted row IDs after a flush.
-This is an entry limit, not a byte quota. SQLite reuses allocated pages.
-Neither migration removes old files.
+Native and Python workers keep reusable elite parents in memory only while
+their hashes appear in the live elite list. Lease inputs and pending reports
+own their working data. Uploads, seed packs and one-off downloads never enter
+a disk cache. A restart starts cold. Checkpoints and the baseline CSV remain
+separate. Old blobs directories and experimental cache.sqlite3 files are
+ignored. Do not import them when upgrading.
 
 ## Reproduce the storage checks
 
 Run `python -m unittest discover -s ops` for corrupt-source rejection, resume,
 both schemas, snapshot, restore and overwrite protection. Run
-`python ops/bench_storage.py build` for a synthetic worker disk comparison
+`python ops/bench_storage.py build` for a historical worker disk comparison
 on the drive containing build. The Python harness writes the same 1,024
 distinct 12,000-byte buffers in each mode, including final database close.
 

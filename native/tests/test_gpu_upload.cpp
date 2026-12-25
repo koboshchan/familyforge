@@ -29,22 +29,22 @@ int main() {
     if (ff::gzip_decompress(small.data(), small.size()) != raw) return 1;
 
     const char* missing = "HTTP 400 POST /api/v3/report: referenced blob_hash abc not found on server";
-    int attempts = 0, resets = 0;
+    int attempts = 0;
     int result = ff::detail::submit_gpu_batch([&] {
         if (++attempts == 1) throw std::runtime_error(missing);
         return 42;
-    }, [&] { ++resets; });
-    if (result != 42 || attempts != 2 || resets != 1) return 1;
+    });
+    if (result != 42 || attempts != 2) return 1;
     for (const char* error : {missing, "timeout"}) {
-        attempts = resets = 0;
+        attempts = 0;
         try {
             ff::detail::submit_gpu_batch([&]() -> int {
                 ++attempts;
                 throw std::runtime_error(error);
-            }, [&] { ++resets; });
+            });
             return 1;
         } catch (const std::runtime_error&) {
-            if (attempts != (error == missing ? 2 : 1) || resets != attempts - 1) return 1;
+            if (attempts != (error == missing ? 2 : 1)) return 1;
         }
     }
     ff::detail::ReportWatchdog watchdog;

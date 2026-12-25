@@ -1,4 +1,4 @@
-"""FamilyForge v3 client: staged leasing, content-addressed blob cache, and live state sync.
+"""FamilyForge v3 client: staged leasing, verified blob transfers, and live state sync.
 
 Zero non-stdlib HTTP dependencies (`urllib`, `gzip`, `hashlib`). Works cleanly behind
 Cloudflare and HTTP/1.1 or HTTP/2 reverse proxies (normal browser-compatible User-Agent,
@@ -12,7 +12,6 @@ import json
 import os
 from pathlib import Path
 import socket
-import sqlite3
 import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Set
@@ -52,71 +51,6 @@ def decode_f32_pack(raw: bytes, n: int) -> np.ndarray:
     return arr.reshape(k, n, 3).copy()
 
 
-class LocalBlobCache:
-    """Thread-safe disk + bounded-RAM content-addressed blob cache."""
-
-    def __init__(self, cache_dir: Path, max_mem_items: int = 128) -> None:
-        self.root = Path(cache_dir)
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.max_mem = max_mem_items
-        self._lock = threading.Lock()
-        self._mem: Dict[str, bytes] = {}
-        self._order: List[str] = []
-
-        self._db = sqlite3.connect(self.root / "cache.sqlite3", check_same_thread=False)
-        self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.execute("PRAGMA synchronous=NORMAL")
-        self._db.execute("CREATE TABLE IF NOT EXISTS blobs(hash TEXT PRIMARY KEY, data BLOB NOT NULL)")
-        self._pending: Dict[str, bytes] = {}
-        self._pending_bytes = 0
-
-    def _flush(self) -> None:
-        with self._db:
-            self._db.executemany("INSERT OR REPLACE INTO blobs VALUES(?,?)", self._pending.items())
-            self._db.execute("DELETE FROM blobs WHERE rowid <= (SELECT max(rowid)-32768 FROM blobs)")
-        self._pending.clear()
-        self._pending_bytes = 0
-
-    def close(self) -> None:
-        with self._lock:
-            if self._pending:
-                self._flush()
-            self._db.close()
-
-    def get(self, blob_hash: str) -> Optional[bytes]:
-        h = blob_hash.lower().strip()
-        with self._lock:
-            if h in self._mem:
-                return self._mem[h]
-            if h in self._pending:
-                return self._pending[h]
-            row = self._db.execute("SELECT data FROM blobs WHERE hash=?", (h,)).fetchone()
-        if not row or hashlib.sha256(row[0]).hexdigest() != h:
-            return None
-        self._put_mem(h, row[0])
-        return row[0]
-
-    def put(self, raw: bytes) -> str:
-        h = hashlib.sha256(raw).hexdigest()
-        with self._lock:
-            if h not in self._pending:
-                self._pending[h] = raw
-                self._pending_bytes += len(raw)
-            if len(self._pending) >= 64 or self._pending_bytes >= 4 * 1024 * 1024:
-                self._flush()
-        self._put_mem(h, raw)
-        return h
-
-    def _put_mem(self, h: str, raw: bytes) -> None:
-        with self._lock:
-            if h not in self._mem:
-                if len(self._order) >= self.max_mem:
-                    evict = self._order.pop(0)
-                    self._mem.pop(evict, None)
-                self._order.append(h)
-            self._mem[h] = raw
-
-
 class LiveStateMirror:
     """Thread-safe local mirror of global best_L, shared elite metadata, and closed basin hashes."""
 
@@ -127,6 +61,24 @@ class LiveStateMirror:
         self.elites_meta: Dict[int, List[Dict[str, Any]]] = {}
         self.closed_basins: Dict[int, Set[str]] = {}
         self.wins_count: int = 0
+        self._parents: Dict[int, Dict[str, bytes]] = {}
+
+    def _replace_elites(self, n: int, elites: List[Dict[str, Any]]) -> None:
+        self.elites_meta[n] = elites
+        if n in self._parents:
+            live = {e.get("blob_hash") for e in elites}
+            self._parents[n] = {h: b for h, b in self._parents[n].items() if h in live}
+            if not self._parents[n]:
+                del self._parents[n]
+
+    def elite_parent(self, n: int, h: str) -> Optional[bytes]:
+        with self._lock:
+            return self._parents.get(n, {}).get(h)
+
+    def remember_parent(self, n: int, h: str, raw: bytes) -> None:
+        with self._lock:
+            if any(e.get("blob_hash") == h for e in self.elites_meta.get(n, [])):
+                self._parents.setdefault(n, {})[h] = raw
 
     def apply_lease_context(
         self,
@@ -142,8 +94,8 @@ class LiveStateMirror:
                 cur = self.best_L.get(n)
                 if cur is None or best_L < cur:
                     self.best_L[n] = float(best_L)
-            if elites:
-                self.elites_meta[n] = list(elites)
+            if elites is not None:
+                self._replace_elites(n, list(elites))
             for item in neighbor_elites or []:
                 en = int(item.get("n") or 0)
                 if en > 0 and en not in self.elites_meta:
@@ -162,6 +114,8 @@ class LiveStateMirror:
                     fv = float(v)
                     if fv > 0:
                         self.best_L[n] = min(fv, self.best_L.get(n, fv))
+                self._parents.clear()
+                self.elites_meta.clear()
                 for k, pool in (payload.get("top_elites") or {}).items():
                     if pool:
                         self.elites_meta[int(k)] = list(pool)
@@ -193,13 +147,16 @@ class LiveStateMirror:
                             "closed": bool(data.get("closed", False)),
                         })
                         cur_list.sort(key=lambda x: float(x.get("L") or 1e9))
-                        self.elites_meta[n] = cur_list[:12]
+                        self._replace_elites(n, cur_list[:12])
                     if data.get("closed") and data.get("graph_hash"):
                         self.closed_basins.setdefault(n, set()).add(str(data["graph_hash"]))
                 elif kind == "basin_closed" and n > 0:
                     gh = data.get("graph_hash")
                     if gh:
                         self.closed_basins.setdefault(n, set()).add(str(gh))
+                elif kind == "baseline_updated":
+                    self._parents.clear()
+                    self.elites_meta.clear()
                 elif kind == "win_certified":
                     self.wins_count += 1
                     gh = data.get("graph_hash")
@@ -272,11 +229,8 @@ class FamilyForgeV3Client:
         self.max_retries = max_retries
         self.user_agent = user_agent
 
-        self.blobs = LocalBlobCache(cache_dir)
+        # Keep cache_dir for existing callers. Transfers never create files.
         self.mirror = LiveStateMirror()
-        self._uploaded_hashes: Set[str] = set()
-        self._upload_lock = threading.Lock()
-
         self._sync_stop = threading.Event()
         self._sync_thread: Optional[threading.Thread] = None
 
@@ -407,11 +361,7 @@ class FamilyForgeV3Client:
             return False
 
     def upload_blob(self, raw: bytes, n: int, dtype: str = "f64", compress: bool = True) -> str:
-        blob_hash = self.blobs.put(raw)
-        with self._upload_lock:
-            if blob_hash in self._uploaded_hashes:
-                return blob_hash
-
+        blob_hash = hashlib.sha256(raw).hexdigest()
         use_gzip = raw.startswith(b"\x1f\x8b") or (compress and len(raw) >= 512)
         payload = gzip.compress(raw, compresslevel=1) if use_gzip else raw
         qs = urlparse.urlencode({"n": n, "dtype": dtype, "format": 2,
@@ -428,14 +378,9 @@ class FamilyForgeV3Client:
         srv_hash = str(out["blob_hash"])
         if srv_hash != blob_hash:
             raise ValueError("Upload SHA-256 mismatch")
-        with self._upload_lock:
-            self._uploaded_hashes.add(srv_hash)
         return srv_hash
 
     def get_blob(self, blob_hash: str) -> bytes:
-        cached = self.blobs.get(blob_hash)
-        if cached is not None:
-            return cached
         raw, hdrs = self._request_raw(
             "GET",
             f"/api/v3/blobs/{blob_hash}",
@@ -444,11 +389,9 @@ class FamilyForgeV3Client:
         )
         if hdrs.get("content-encoding") == "gzip":
             raw = gzip.decompress(raw)
-        got_hash = self.blobs.put(raw)
+        got_hash = hashlib.sha256(raw).hexdigest()
         if got_hash != blob_hash.lower():
             raise ValueError(f"Blob SHA-256 mismatch: expected {blob_hash}, got {got_hash}")
-        with self._upload_lock:
-            self._uploaded_hashes.add(got_hash)
         return raw
 
     def fetch_parent_arrays(self, n: int, lease_resp: Optional[Dict[str, Any]] = None, max_parents: int = 10) -> List[np.ndarray]:
@@ -472,8 +415,14 @@ class FamilyForgeV3Client:
             if not bh or en <= 0:
                 continue
             try:
-                raw = self.get_blob(bh)
-                arrays.append(decode_f64_layout(raw, en))
+                raw = self.mirror.elite_parent(en, bh)
+                if raw is None:
+                    raw = self.get_blob(bh)
+                    parent = decode_f64_layout(raw, en)
+                    self.mirror.remember_parent(en, bh, raw)
+                else:
+                    parent = decode_f64_layout(raw, en)
+                arrays.append(parent)
             except Exception:
                 continue
         return arrays

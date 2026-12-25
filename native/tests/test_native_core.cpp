@@ -96,18 +96,21 @@ int main() {
                     rep26.L_literal.substr(0, 20).c_str());
     }
 
-    // 6. Content-addressed LocalBlobCache
-    auto tmp_cache = std::filesystem::temp_directory_path() / "ff_public_test_cache";
-    auto raw26 = encode_f64_layout(p26);
-    std::string h26;
-    {
-        LocalBlobCache cache(tmp_cache);
-        LocalBlobCache peer(tmp_cache);
-        h26 = cache.put(raw26);
-        FF_CHECK(peer.get(h26) == raw26);
-    }
-    FF_CHECK(std::filesystem::exists(tmp_cache / "cache.sqlite3"));
-    FF_CHECK(LocalBlobCache(tmp_cache).get(h26) == raw26);
+    // 6. Only live elite parents survive a lease, including late GETs.
+    LiveStateMirror mirror;
+    auto hash = sha256_hex(encode_f64_layout(p26));
+    auto elites = JsonValue::array();
+    auto elite = JsonValue::object();
+    elite["blob_hash"] = hash;
+    elites.push_back(elite);
+    mirror.apply_lease_context(26, 0, elites, {}, {}, 1);
+    mirror.remember_parent(26, hash, p26);
+    auto cached = mirror.elite_parent(26, hash);
+    FF_CHECK(cached && cached->size() == p26.size());
+    mirror.apply_lease_context(26, 0, JsonValue::array(), {}, {}, 2);
+    FF_CHECK(!mirror.elite_parent(26, hash));
+    mirror.remember_parent(26, hash, p26);
+    FF_CHECK(!mirror.elite_parent(26, hash));
 
     // 7. 2D sweep-line lazy segment-tree compact_k_subset & Hopcroft-Karp König MIS
     Layout core3x3;

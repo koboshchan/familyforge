@@ -9,7 +9,7 @@ Matches every machine's hardware to its highest-leverage solver stages with zero
 
 Features:
   - Continuous background `/api/v3/sync` mirror (live `best_L[n]`, shared elites, global closed basins)
-  - Content-addressed local blob cache + gzip transfers (zero redundant base64 re-downloads)
+  - Verified gzip transfers and in-memory reuse of current elite parents
   - Double-buffered GPU prefetch & async upload so GPUs stay ~95-100% utilized
   - GIL-free `spawn` ProcessPoolExecutor (`OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`) for CPU cores
   - Graceful `SIGINT`/`SIGTERM` lease release (`/api/v3/release`) for instant <100ms requeue on stop

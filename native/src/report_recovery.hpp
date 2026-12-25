@@ -17,15 +17,15 @@ inline std::vector<uint8_t> upload_wrapper(const std::vector<uint8_t>& raw, bool
 }
 
 // Retry only a definitive pre-ingestion rejection, never a lost reply.
-template<class Submit, class Reset>
-auto submit_gpu_batch(Submit submit, Reset reset) {
+template<class Submit>
+auto submit_gpu_batch(Submit submit) {
     try {
         return submit();
     } catch (const std::exception& e) {
         std::string_view msg(e.what());
         if (msg.find("HTTP 400 POST /api/v3/report: referenced blob_hash ") == std::string_view::npos ||
             msg.find("not found on server") == std::string_view::npos) throw;
-        reset();
+        // The pending batch still owns its layouts and will upload them again.
     }
     return submit();
 }

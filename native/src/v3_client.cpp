@@ -1,6 +1,5 @@
 #include "ff_v3_client.hpp"
 #include "ff_gzip.hpp"
-#include <sqlite3.h>
 #include "ff_sha256.hpp"
 #include "upload_survivors.hpp"
 #include "report_recovery.hpp"
@@ -29,138 +28,6 @@ std::string lower_trim(std::string s) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// LocalBlobCache
-// ---------------------------------------------------------------------------
-
-// Both hybrid clients share pending rows. The server remains authoritative:
-// losing the last unflushed cache batch only causes a fresh download.
-struct LocalBlobCache::Database {
-    sqlite3* db = nullptr;
-    std::mutex mu;
-    std::unordered_map<std::string, std::vector<uint8_t>> pending;
-    size_t bytes = 0;
-    explicit Database(const std::filesystem::path& dir) {
-        std::filesystem::create_directories(dir);
-        auto file = (dir / "cache.sqlite3").u8string();
-        if (sqlite3_open(reinterpret_cast<const char*>(file.c_str()), &db) != SQLITE_OK ||
-            sqlite3_busy_timeout(db, 5000) != SQLITE_OK ||
-            !exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
-                  "CREATE TABLE IF NOT EXISTS blobs(hash TEXT PRIMARY KEY, data BLOB NOT NULL)")) {
-            sqlite3_close(db);
-            throw std::runtime_error("Cannot initialize SQLite worker cache");
-        }
-    }
-    bool exec(const char* sql) { return sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK; }
-    void flush() {
-        if (pending.empty())
-            return;
-        sqlite3_stmt* st = nullptr;
-        bool ok =
-            exec("BEGIN IMMEDIATE") &&
-            sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO blobs VALUES(?,?)", -1, &st, nullptr) == SQLITE_OK;
-        for (const auto& [hash, data] : pending) {
-            if (!ok)
-                break;
-            ok = sqlite3_bind_text(st, 1, hash.c_str(), -1, SQLITE_STATIC) == SQLITE_OK &&
-                 sqlite3_bind_blob(st, 2, data.data(), static_cast<int>(data.size()), SQLITE_STATIC) ==
-                     SQLITE_OK &&
-                 sqlite3_step(st) == SQLITE_DONE;
-            sqlite3_reset(st);
-        }
-        sqlite3_finalize(st);
-        // Bound the disposable disk cache by insertion order. SQLite reuses free pages.
-        if (ok)
-            ok = exec("DELETE FROM blobs WHERE rowid <= (SELECT max(rowid)-32768 FROM blobs)");
-        if (!ok || !exec("COMMIT")) {
-            exec("ROLLBACK");
-            std::fprintf(stderr, "[cache] SQLite batch failed, dropping expendable local copies\n");
-        }
-        pending.clear();
-        bytes = 0;
-    }
-    ~Database() {
-        flush();
-        sqlite3_close(db);
-    }
-    std::optional<std::vector<uint8_t>> find(const std::string& hash) {
-        std::lock_guard<std::mutex> lock(mu);
-        auto it = pending.find(hash);
-        if (it != pending.end())
-            return it->second;
-        sqlite3_stmt* st = nullptr;
-        std::optional<std::vector<uint8_t>> result;
-        if (sqlite3_prepare_v2(db, "SELECT data FROM blobs WHERE hash=?", -1, &st, nullptr) == SQLITE_OK) {
-            sqlite3_bind_text(st, 1, hash.c_str(), -1, SQLITE_STATIC);
-            if (sqlite3_step(st) == SQLITE_ROW) {
-                auto data = static_cast<const uint8_t*>(sqlite3_column_blob(st, 0));
-                int len = sqlite3_column_bytes(st, 0);
-                if (data && len > 0)
-                    result.emplace(data, data + len);
-            }
-        }
-        sqlite3_finalize(st);
-        return result;
-    }
-};
-
-LocalBlobCache::LocalBlobCache(const std::filesystem::path& cache_dir, size_t max_mem_items)
-    : max_mem_(max_mem_items) {
-    static std::mutex registry_mu;
-    static std::unordered_map<std::filesystem::path, std::weak_ptr<Database>> registry;
-    std::lock_guard<std::mutex> lock(registry_mu);
-    auto& weak = registry[std::filesystem::absolute(cache_dir).lexically_normal()];
-    db_ = weak.lock();
-    if (!db_)
-        weak = db_ = std::make_shared<Database>(cache_dir);
-}
-
-std::optional<std::vector<uint8_t>> LocalBlobCache::get(const std::string& blob_hash) {
-    std::string h = lower_trim(blob_hash);
-    if (h.size() != 64 || h.find_first_not_of("0123456789abcdef") != std::string::npos)
-        return std::nullopt;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = mem_.find(h);
-        if (it != mem_.end())
-            return it->second;
-    }
-    auto raw = db_->find(h);
-    if (!raw || sha256_hex(*raw) != h)
-        return std::nullopt;
-    put_mem(h, *raw);
-    return raw;
-}
-
-std::string LocalBlobCache::put(const uint8_t* raw, size_t len) {
-    std::string h = sha256_hex(raw, len);
-    put_verified(h, raw, len);
-    return h;
-}
-
-void LocalBlobCache::put_verified(const std::string& h, const uint8_t* raw, size_t len) {
-    {
-        std::lock_guard<std::mutex> lock(db_->mu);
-        if (db_->pending.try_emplace(h, raw, raw + len).second)
-            db_->bytes += len;
-        if (db_->pending.size() >= 64 || db_->bytes >= 4 * 1024 * 1024)
-            db_->flush();
-    }
-    put_mem(h, std::vector<uint8_t>(raw, raw + len));
-}
-
-void LocalBlobCache::put_mem(const std::string& h, std::vector<uint8_t> raw) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (mem_.find(h) == mem_.end()) {
-        if (order_.size() >= max_mem_ && !order_.empty()) {
-            mem_.erase(order_.front());
-            order_.erase(order_.begin());
-        }
-        order_.push_back(h);
-    }
-    mem_[h] = std::move(raw);
-}
-
-// ---------------------------------------------------------------------------
 // LiveStateMirror
 // ---------------------------------------------------------------------------
 
@@ -182,8 +49,9 @@ void LiveStateMirror::apply_lease_context(
             best_L_[n] = best_L;
         }
     }
-    if (elites.is_array() && !elites.arr_val.empty()) {
+    if (elites.is_array()) {
         elites_meta_[n] = elites.arr_val;
+        prune_parents_locked(n);
     }
     if (neighbor_elites.is_array()) {
         for (const auto& item : neighbor_elites.arr_val) {
@@ -224,6 +92,9 @@ int LiveStateMirror::apply_sync_payload(const JsonValue& payload) {
             }
         }
         const auto& te = payload["top_elites"];
+        // A worker resync may omit the admin-only elite list.
+        elites_meta_.clear();
+        parents_.clear();
         if (te.is_object()) {
             for (const auto& kv : te.obj_val) {
                 int n = std::atoi(kv.first.c_str());
@@ -286,6 +157,7 @@ int LiveStateMirror::apply_sync_payload(const JsonValue& payload) {
                         return a["L"].as_double(1e9) < b["L"].as_double(1e9);
                     });
                     if (vec.size() > 12) vec.resize(12);
+                    prune_parents_locked(n);
                 }
                 if (data["closed"].as_bool(false) && !gh.empty()) {
                     closed_basins_[n].insert(gh);
@@ -302,6 +174,7 @@ int LiveStateMirror::apply_sync_payload(const JsonValue& payload) {
                 if (!bsha.empty()) baseline_sha_ = bsha;
                 best_L_.clear();
                 elites_meta_.clear();
+                parents_.clear();
             }
         }
     }
@@ -360,6 +233,43 @@ std::vector<JsonValue> LiveStateMirror::get_elite_metas(int n, int radius, size_
     return out;
 }
 
+// Only decoded elite parents can outlive a lease. A download can finish
+// after a sync, so recheck membership under the mirror lock on insertion.
+std::optional<Layout> LiveStateMirror::elite_parent(int n, const std::string& hash) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto pool = parents_.find(n);
+    if (pool == parents_.end()) return std::nullopt;
+    auto it = pool->second.find(hash);
+    if (it == pool->second.end()) return std::nullopt;
+    return it->second;
+}
+
+void LiveStateMirror::remember_parent(int n, const std::string& hash, const Layout& layout) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto pool = elites_meta_.find(n);
+    if (pool == elites_meta_.end()) return;
+    for (const auto& elite : pool->second) {
+        if (elite["blob_hash"].as_string() == hash) {
+            parents_[n].try_emplace(hash, layout);
+            return;
+        }
+    }
+}
+
+void LiveStateMirror::prune_parents_locked(int n) {
+    auto pool = parents_.find(n);
+    if (pool == parents_.end()) return;
+    const auto& elites = elites_meta_.at(n);
+    auto& layouts = pool->second;
+    for (auto it = layouts.begin(); it != layouts.end();) {
+        if (std::any_of(elites.begin(), elites.end(), [&](const JsonValue& e) {
+                return e["blob_hash"].as_string() == it->first;
+            })) ++it;
+        else it = layouts.erase(it);
+    }
+    if (layouts.empty()) parents_.erase(pool);
+}
+
 int64_t LiveStateMirror::current_seq() const {
     std::lock_guard<std::mutex> lk(mu_);
     return seq_;
@@ -383,7 +293,6 @@ void LiveStateMirror::set_baseline_sha(const std::string& sha) {
 FamilyForgeV3Client::FamilyForgeV3Client(
     std::string server_url,
     std::string auth_token,
-    const std::filesystem::path& cache_dir,
     std::string worker_id,
     std::string device_type,
     JsonValue capabilities,
@@ -392,8 +301,7 @@ FamilyForgeV3Client::FamilyForgeV3Client(
       worker_id_(std::move(worker_id)),
       device_type_(std::move(device_type)),
       capabilities_(std::move(capabilities)),
-      timeout_ms_(timeout_ms),
-      blobs_(cache_dir) {}
+      timeout_ms_(timeout_ms) {}
 
 FamilyForgeV3Client::~FamilyForgeV3Client() {
     stop_background_sync();
@@ -548,24 +456,12 @@ bool FamilyForgeV3Client::release_lease(const std::string& lease_id) {
     }
 }
 
-void FamilyForgeV3Client::reset_upload_cache() {
-    std::lock_guard<std::mutex> lk(upload_mu_);
-    uploaded_hashes_.clear();
-}
-
 std::string FamilyForgeV3Client::upload_blob(
     const std::vector<uint8_t>& raw,
     int n,
     const std::string& dtype,
     bool compress) {
     std::string blob_hash = sha256_hex(raw);
-    {
-        std::lock_guard<std::mutex> lk(upload_mu_);
-        if (uploaded_hashes_.find(blob_hash) != uploaded_hashes_.end()) {
-            return blob_hash;
-        }
-    }
-
     const auto gz = detail::upload_wrapper(raw, compress);
     const auto& wire = gz.empty() ? raw : gz;
 
@@ -600,20 +496,13 @@ std::string FamilyForgeV3Client::upload_blob(
     auto out = JsonValue::parse(resp.body_text());
     std::string srv_hash = out["blob_hash"].as_string();
     if (srv_hash != blob_hash) throw std::runtime_error("Uploaded blob SHA-256 mismatch");
-    blobs_.put_verified(blob_hash, raw.data(), raw.size());
-    {
-        std::lock_guard<std::mutex> lk(upload_mu_);
-        uploaded_hashes_.insert(srv_hash);
-    }
     return srv_hash;
 }
 
 std::vector<uint8_t> FamilyForgeV3Client::get_blob(const std::string& blob_hash) {
     std::string h = lower_trim(blob_hash);
-    if (auto cached = blobs_.get(h)) {
-        return *cached;
-    }
-
+    if (h.size() != 64 || h.find_first_not_of("0123456789abcdef") != std::string::npos)
+        throw std::invalid_argument("Invalid blob hash");
     WorkerReply resp;
     std::string last_err;
     bool ok = false;
@@ -648,13 +537,9 @@ std::vector<uint8_t> FamilyForgeV3Client::get_blob(const std::string& blob_hash)
         raw = std::move(resp.body);
     }
 
-    std::string got_hash = blobs_.put(raw);
+    std::string got_hash = sha256_hex(raw);
     if (got_hash != h) {
         throw std::runtime_error("Blob SHA-256 mismatch: expected " + h + ", got " + got_hash);
-    }
-    {
-        std::lock_guard<std::mutex> lk(upload_mu_);
-        uploaded_hashes_.insert(got_hash);
     }
     return raw;
 }
@@ -704,8 +589,13 @@ std::vector<Layout> FamilyForgeV3Client::fetch_parent_arrays(int n, const JsonVa
         wanted.size(),
         [&](size_t i) {
             try {
-                auto raw = get_blob(wanted[i].bh);
-                decoded[i] = decode_f64_layout(raw.data(), raw.size(), wanted[i].en);
+                const auto& parent = wanted[i];
+                decoded[i] = mirror_.elite_parent(parent.en, parent.bh);
+                if (!decoded[i]) {
+                    auto raw = get_blob(parent.bh);
+                    decoded[i] = decode_f64_layout(raw.data(), raw.size(), parent.en);
+                    mirror_.remember_parent(parent.en, parent.bh, *decoded[i]);
+                }
             } catch (...) {}
         },
         std::min<size_t>(8, wanted.size()));
