@@ -86,7 +86,7 @@ CudaScratchPool& scratch_pool() {
 std::pair<double, double> estimate_cuda_tflops(const std::string& name, int major, int minor) {
     std::string up = name;
     for (char& c : up) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-    if (up.find("H100") != std::string::npos || up.find("H200") != std::string::npos || major >= 9)
+    if (up.find("H100") != std::string::npos || up.find("H200") != std::string::npos)
         return {34.0, 67.0};
     if (up.find("A100") != std::string::npos || (major == 8 && minor == 0))
         return {9.7, 19.5};
@@ -1996,6 +1996,8 @@ CudaGPUProfile detect_cuda_profile_native(int n, int device_id, int batch_overri
     FF_CUDA_CHECK(cudaSetDevice(device_id));
 
     struct CachedDeviceInfo {
+        int fp_ratio = 0;
+        int clock_khz = 0;
         bool valid = false;
         int dev = -1;
         cudaDeviceProp props{};
@@ -2007,6 +2009,10 @@ CudaGPUProfile detect_cuda_profile_native(int n, int device_id, int batch_overri
     auto now_tp = std::chrono::steady_clock::now();
     if (!cache.valid || cache.dev != device_id) {
         FF_CUDA_CHECK(cudaGetDeviceProperties(&cache.props, device_id));
+        cache.fp_ratio = 0;
+        cache.clock_khz = 0;
+        cudaDeviceGetAttribute(&cache.fp_ratio, cudaDevAttrSingleToDoublePrecisionPerfRatio, device_id);
+        cudaDeviceGetAttribute(&cache.clock_khz, cudaDevAttrClockRate, device_id);
         cache.dev = device_id;
         cache.total_b = cache.props.totalGlobalMem;
         cache.free_b = cache.total_b;
@@ -2025,6 +2031,13 @@ CudaGPUProfile detect_cuda_profile_native(int n, int device_id, int batch_overri
     double free_gb = static_cast<double>(free_b) / (1024.0 * 1024.0 * 1024.0);
     bool use_bf16 = (props.major >= 8);
     auto [fp64_tf, fp32_tf] = estimate_cuda_tflops(props.name, props.major, props.minor);
+    // SM generation alone cannot distinguish workstation and server GPUs.
+    // Use the device's scalar throughput ratio, never tensor-core throughput.
+    if (cache.fp_ratio > 0 && cache.clock_khz > 0 && props.major >= 7) {
+        const int lanes = (props.major == 7 || (props.major == 8 && props.minor == 0)) ? 64 : 128;
+        fp32_tf = 2.0 * props.multiProcessorCount * lanes * cache.clock_khz / 1e9;
+        fp64_tf = fp32_tf / cache.fp_ratio;
+    }
 
     prof.name = props.name;
     prof.backend = "cuda";

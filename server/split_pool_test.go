@@ -12,7 +12,7 @@ func TestSplitPool(t *testing.T) {
 	s := NewStateWithDir(nil, "test", filepath.Join(dir, "hall.json"), filepath.Join(dir, "v2.json"), dir, 120, true)
 	t.Cleanup(s.Blobs.Close)
 	s.Targets[700] = &TargetMeta{N: 700, MainL: 27}
-	cpu := WorkerCapabilities{SplitPool: true, Backend: "cpu", CPUCores: 14, Roles: []string{StageCloseCertify, StageFamilySearch}, MinN: 1, MaxN: 1000}
+	cpu := WorkerCapabilities{SplitPool: true, Backend: "cpu", CPUCores: 3, Roles: []string{StageCloseCertify, StageFamilySearch}, MinN: 1, MaxN: 1000}
 	gpu := WorkerCapabilities{SplitPool: true, Backend: "cuda", Roles: []string{StageSqueezeBroad}, MinN: 1, MaxN: 1000}
 	take := func(c WorkerCapabilities, want string) *V3Job {
 		t.Helper()
@@ -23,7 +23,7 @@ func TestSplitPool(t *testing.T) {
 		return j
 	}
 	var first *V3Job
-	for i := 0; i < 14; i++ {
+	for i := 0; i < 3; i++ {
 		j := take(cpu, StageFamilySearch)
 		if i == 0 {
 			first = j
@@ -34,7 +34,7 @@ func TestSplitPool(t *testing.T) {
 	take(gpu, StageSqueezeBroad)
 	first.Status = "completed"
 	take(cpu, StageFamilySearch)
-	cpu.CPUCores = 15
+	cpu.CPUCores = 4
 	s.PoolGap = 1
 	broad := take(gpu, StageSqueezeBroad)
 	broad.Status = "pending"
@@ -47,15 +47,15 @@ func TestSplitPool(t *testing.T) {
 	take(gpu, StageSqueezeBroad)
 	s.PoolGap = 1
 	s.V3JobOrder = append(s.V3JobOrder, "close")
-	cpu.CPUCores = 16
+	cpu.CPUCores = 5
 	take(cpu, StageCloseCertify)
-	take(cpu, "") // 15 family leases plus the close fill the same CPU pool.
+	take(cpu, "") // Four family leases plus the close fill the same CPU pool.
 	take(gpu, StageSqueezeBroad)
-	cpu.CPUCores = 17
+	cpu.CPUCores = 6
 	cpu.SplitPool = false
-	take(cpu, "") // The old family cap still applies without opt-in.
+	take(cpu, "") // Family cap applies to both modes.
 	cpu.SplitPool = true
-	take(cpu, StageFamilySearch)
+	take(cpu, "")
 }
 
 func TestSplitPoolBacklogGap(t *testing.T) {

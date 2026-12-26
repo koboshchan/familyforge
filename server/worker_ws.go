@@ -89,6 +89,8 @@ func (s *State) workerSocket(mux http.Handler) http.HandlerFunc {
 			return
 		}
 		ctx, cancel := context.WithCancel(r.Context())
+		session := &workerSession{}
+		ctx = context.WithValue(ctx, sessionKey{}, session)
 		connID := s.registerWSConn(principal.TokenID, func() {
 			cancel()
 			_ = c.Close()
@@ -99,6 +101,7 @@ func (s *State) workerSocket(mux http.Handler) http.HandlerFunc {
 			cancel()
 			c.Close()
 			calls.Wait()
+			s.disconnect(session)
 		}()
 		c.SetReadLimit(MaxV2BodyBytes + wsHeaderLimit + 1)
 		refresh := func(string) error { return c.SetReadDeadline(time.Now().Add(90 * time.Second)) }

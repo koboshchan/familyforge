@@ -172,6 +172,7 @@ func (s *State) handleV3TargetsSeed(w http.ResponseWriter, r *http.Request) {
 }
 
 type V3LeaseRequest struct {
+	WaitMS        int                 `json:"wait_ms,omitempty"`
 	WorkerID      string              `json:"worker_id"`
 	DeviceType    string              `json:"device_type"`
 	Version       string              `json:"version"`
@@ -311,6 +312,7 @@ func minInt(a, b int) int {
 }
 
 func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
@@ -343,6 +345,17 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 		ttl = 7200
 	}
 	caps := normalizeCapabilities(req.Capabilities, req.DeviceType)
+	// Older VM clients renew at TTL/4. Keep their negotiated TTL, but still
+	// recover work on socket close. Updated clients opt into faster renewal.
+	short := caps.Ephemeral && caps.Backend == "cpu"
+	caps.Ephemeral = short || (caps.Backend == "cpu" && isVM(workerID))
+	if short && ttl > ephemeralTTL {
+		ttl = ephemeralTTL
+	}
+	session, _ := r.Context().Value(sessionKey{}).(*workerSession)
+	if caps.Ephemeral && req.WaitMS == 0 && session != nil {
+		req.WaitMS = 2000
+	}
 	famAllow := map[string]bool{}
 	for _, f := range req.Families {
 		if f = normalizeFamilyName(f); f != "" {
@@ -350,9 +363,13 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	deadline := started.Add(time.Duration(min(5000, max(0, req.WaitMS))) * time.Millisecond)
+	lockStart := time.Now()
 	s.Lock()
+	s.pipeline.Requests++
+	s.pipeline.LockWait.add(time.Since(lockStart))
 	now := s.now()
-	reclaimed := s.reclaimExpiredLocked(now)
+	reclaimed := 0
 
 	wi, exists := s.V2.Workers[workerID]
 	if !exists {
@@ -360,6 +377,10 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 		s.V2.Workers[workerID] = wi
 	}
 	wi.LastSeen = now
+	wi.session = nil
+	if caps.Ephemeral {
+		wi.session = session
+	}
 	if req.DeviceType != "" {
 		wi.DeviceType = req.DeviceType
 	} else if caps.DeviceName != "" {
@@ -384,20 +405,51 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 		wi.Capabilities = &capsCopy
 	}
 
-	picked, recs := s.leaseV3JobLocked(workerID, p.TokenID, caps, famAllow, ttl, req.AllowAutoWave, now)
+	var picked *V3Job
+	var recs []walRecord
+	var reservedID string
+	for {
+		if r.Context().Err() != nil {
+			s.wakeCloseLocked(s.V3Jobs[reservedID])
+			s.Unlock()
+			return
+		}
+		if p.TokenID != "" {
+			if token := s.WorkerTokens[p.TokenID]; token == nil || token.RevokedAt != "" {
+				s.wakeCloseLocked(s.V3Jobs[reservedID])
+				s.Unlock()
+				http.Error(w, "revoked", http.StatusForbidden)
+				return
+			}
+		}
+		scheduling := time.Now()
+		reclaimed += s.reclaimExpiredLocked(now)
+		picked, recs = s.leaseV3JobLocked(workerID, p.TokenID, caps, famAllow, ttl, req.AllowAutoWave, now)
+		if reservedID != "" {
+			s.wakeCloseLocked(s.V3Jobs[reservedID])
+		}
+		s.pipeline.Scheduler.add(time.Since(scheduling))
+		if picked != nil {
+			break
+		}
+		if len(recs) > 0 {
+			s.appendWalBatchLocked(recs...)
+		}
+		if reservedID != "" || !hasRole(caps.Roles, StageCloseCertify) || len(s.waiters) >= 2048 || !time.Now().Before(deadline) {
+			break
+		}
+		reservedID = s.waitCloseLocked(r.Context(), workerID, caps, deadline)
+		now = s.now()
+	}
+	s.pipeline.Lease.add(time.Since(started))
 	if picked == nil {
-		wi.ActiveStage, wi.ActiveN = s.activeWorkerStageLocked(workerID)
-		cpW := *wi
-		emptyRecs := []walRecord{{Op: "worker_set", Worker: &cpW}}
+		s.pipeline.Empty++
 		if p.TokenID != "" {
 			if tokRec := s.WorkerTokens[p.TokenID]; tokRec != nil && tokRec.RevokedAt == "" {
 				tokRec.LastSeen = now.Format(time.RFC3339)
 				tokRec.LastWorkerID = workerID
-				cpT := *tokRec
-				emptyRecs = append(emptyRecs, walRecord{Op: "worker_token_set", WorkerToken: &cpT})
 			}
 		}
-		s.appendWalBatchLocked(emptyRecs...)
 		seq := s.Events.CurrentSeq()
 		baseSHA := s.BaselineSHA
 		if p.Role == RoleWorker && len(baseSHA) > 8 {
@@ -414,6 +466,29 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if caps.Ephemeral {
+		picked.session = session
+		picked.ShortLease = short
+		for i := range recs {
+			if j := recs[i].V3Job; j != nil && j.ID == picked.ID {
+				j.ShortLease = short
+			}
+		}
+	}
+	s.pipeline.Granted++
+	if short {
+		s.pipeline.ShortGrants++
+	}
+	switch picked.Stage {
+	case StageCloseCertify:
+		s.pipeline.CloseGrants++
+	case StageFamilySearch:
+		s.pipeline.FamilyGrants++
+	case StageSqueezeBroad:
+		s.pipeline.BroadGrants++
+	case StageSqueezeRefine:
+		s.pipeline.RefineGrants++
+	}
 	wi.JobsLeased++
 	wi.ActiveStage, wi.ActiveN = s.activeWorkerStageLocked(workerID)
 	if wi.ActiveStage == "" {
@@ -427,7 +502,10 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 	if radius <= 0 {
 		radius = 2
 	}
-	exact, nbrs := s.collectElitesMetaLocked(picked.N, radius, req.EliteLimit)
+	var exact, nbrs []EliteCandidate
+	if picked.Stage != StageCloseCertify || !short {
+		exact, nbrs = s.collectElitesMetaLocked(picked.N, radius, req.EliteLimit)
+	}
 	if p.TokenID != "" {
 		if tokRec := s.WorkerTokens[p.TokenID]; tokRec != nil && tokRec.RevokedAt == "" {
 			tokRec.LastSeen = now.Format(time.RFC3339)
@@ -486,6 +564,7 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"job":             jobOut,
+		"lease_ttl_sec":   ttl,
 		"lease_id":        jobOut.LeaseID,
 		"expires_at":      jobOut.ExpiresAt.Format(time.RFC3339),
 		"elites":          exact,
@@ -543,6 +622,9 @@ func (s *State) handleV3Heartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if j3.ShortLease && ext > ephemeralTTL {
+		ext = ephemeralTTL
+	}
 	exp := now.Add(time.Duration(ext) * time.Second)
 	j3.ExpiresAt = exp
 	var recs []walRecord
@@ -827,7 +909,14 @@ func (s *State) handleV3Report(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if req.Complete {
+			if j3.Stage == StageCloseCertify {
+				s.pipeline.Close.add(now.Sub(j3.LeasedAt))
+				s.pipeline.record(req.Stats)
+			} else if j3.Stage == StageFamilySearch {
+				s.pipeline.Family.record(req.Stats)
+			}
 			j3.Status = "completed"
+			j3.session = nil
 			j3.CompletedAt = now
 			j3.LeaseID = ""
 			j3.TokenID = ""
@@ -1397,14 +1486,13 @@ func (s *State) handleV3Stats(w http.ResponseWriter, r *http.Request) {
 	stages[StageSqueezeRefine].Pending += s.pendingRefineBatchesLocked()
 
 	hasFP64, activeGPUs, activeCPUs := s.fleetCapabilitiesLocked(now)
-	onlineCutoff := now.Add(-OnlineWindowSec * time.Second)
 	onlineCount := 0
 	workersList := make([]map[string]any, 0, len(s.V2.Workers))
 	for _, wi := range s.V2.Workers {
 		if wi == nil {
 			continue
 		}
-		online := !wi.LastSeen.Before(onlineCutoff)
+		online := workerOnline(wi, now)
 		if online {
 			onlineCount++
 		}
@@ -1568,9 +1656,12 @@ func (s *State) handleV3Stats(w http.ResponseWriter, r *http.Request) {
 	baseSHA := s.BaselineSHA
 	baseScore := s.BaselineScore
 	baseUpd := s.BaselineUpdatedAt
+	pipeline := s.pipeline
+	waiting := len(s.waiters)
 	s.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
+		"pipeline": pipeline, "waiting_cpu": waiting,
 		"server_seq": seq,
 		"baseline": map[string]any{
 			"sha":        baseSHA,

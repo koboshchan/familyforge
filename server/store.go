@@ -642,6 +642,11 @@ func (s *State) appendWalLocked(rec walRecord) {
 }
 
 func (s *State) appendWalBatchLocked(recs ...walRecord) {
+	if len(s.waiters) > 0 {
+		for _, rec := range recs {
+			s.wakeCloseLocked(rec.V3Job)
+		}
+	}
 	if s.DataDir == "" || len(recs) == 0 {
 		return
 	}

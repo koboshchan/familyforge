@@ -152,7 +152,6 @@ func (s *State) handlePublicStats(w http.ResponseWriter, r *http.Request) {
 	const publicRecentWindowSec = 600 // Hide stale workers not seen for >10 minutes
 
 	_, activeGPUs, activeCPUs := s.fleetCapabilitiesLocked(now)
-	onlineCutoff := now.Add(-OnlineWindowSec * time.Second)
 	onlineCount := 0
 	liveThroughput := 0.0
 	var workerLayoutsSum int64
@@ -167,7 +166,7 @@ func (s *State) handlePublicStats(w http.ResponseWriter, r *http.Request) {
 		if wi == nil {
 			continue
 		}
-		online := !wi.LastSeen.Before(onlineCutoff)
+		online := workerOnline(wi, now)
 		rate := 0.0
 		stage := ""
 		if online {

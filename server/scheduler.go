@@ -378,9 +378,8 @@ func workerEffectiveThroughputLocked(wi *WorkerInfo, now time.Time) float64 {
 }
 
 func (s *State) fleetCapabilitiesLocked(now time.Time) (hasHighFP64 bool, activeGPUs int, activeCPUs int) {
-	cutoff := now.Add(-OnlineWindowSec * time.Second)
 	for _, wi := range s.V2.Workers {
-		if wi == nil || wi.LastSeen.Before(cutoff) {
+		if wi == nil || !workerOnline(wi, now) {
 			continue
 		}
 		if wi.Capabilities != nil {
@@ -388,10 +387,10 @@ func (s *State) fleetCapabilitiesLocked(now time.Time) (hasHighFP64 bool, active
 			if hasGPU {
 				activeGPUs++
 			}
+			if wi.Capabilities.SupportsFP64 && wi.Capabilities.FP64TFLOPS >= HighFP64ThresholdTFLOP && hasRole(wi.Capabilities.Roles, StageSqueezeRefine) {
+				hasHighFP64 = hasHighFP64 || normalizeCapabilities(wi.Capabilities, wi.DeviceType).FP64TFLOPS >= HighFP64ThresholdTFLOP
+			}
 			for _, r := range wi.Capabilities.Roles {
-				if r == StageSqueezeRefine && wi.Capabilities.SupportsFP64 && wi.Capabilities.FP64TFLOPS >= HighFP64ThresholdTFLOP {
-					hasHighFP64 = true
-				}
 				if r == StageCloseCertify || r == StageFamilySearch {
 					activeCPUs++
 					break
@@ -443,6 +442,10 @@ func normalizeCapabilities(caps *WorkerCapabilities, deviceType string) WorkerCa
 			out.Backend = "cpu"
 			out.SupportsFP64 = true
 		}
+	}
+	// Old CUDA clients mapped every SM 9+ card (including GeForce) to H100.
+	if out.Backend == "cuda" && out.FP64TFLOPS == 34 && strings.Contains(strings.ToUpper(out.DeviceName+" "+deviceType), "RTX") {
+		out.FP64TFLOPS = out.FP32TFLOPS / 64
 	}
 	if out.Backend == "mps" {
 		out.SupportsFP64 = false
@@ -525,6 +528,8 @@ func (s *State) reclaimExpiredLocked(now time.Time) int {
 			j.LeaseID = ""
 			j.WorkerID = ""
 			j.TokenID = ""
+			j.session = nil
+			j.ShortLease = false
 			j.ExpiresAt = time.Time{}
 			j.RequeueCount++
 			cp := *j
@@ -583,6 +588,8 @@ func (s *State) releaseLeaseLocked(leaseID, workerID string, now time.Time) bool
 				}
 			}
 			j3.Status = "pending"
+			j3.session = nil
+			j3.ShortLease = false
 			j3.LeaseID = ""
 			j3.WorkerID = ""
 			j3.TokenID = ""
@@ -1293,6 +1300,7 @@ func (s *State) leaseV3JobLocked(
 	// when seed production is throttled. Never block both consumers.
 	split := caps.SplitPool && s.PoolGap > 0
 	gap := 0
+	pauseBroad := false
 	if split {
 		gap = s.pendingV3StageCountLocked(StageSqueezeBroad, false) + s.pendingRefineBatchesLocked() -
 			s.pendingV3StageCountLocked(StageCloseCertify, false) - s.pendingV3StageCountLocked(StageFamilySearch, false)
@@ -1302,7 +1310,7 @@ func (s *State) leaseV3JobLocked(
 				return nil, nil
 			}
 		} else if gap <= -s.PoolGap && s.pendingV3StageCountLocked(StageCloseCertify, false) > 0 {
-			return nil, nil
+			pauseBroad = true
 		}
 	}
 
@@ -1311,6 +1319,8 @@ func (s *State) leaseV3JobLocked(
 	}
 
 	leaseExistingV3 := func(j *V3Job) *V3Job {
+		j.session = nil
+		j.ShortLease = false
 		j.Status = "leased"
 		j.LeaseID = "ls3_" + randHex(8)
 		j.WorkerID = workerID
@@ -1324,14 +1334,13 @@ func (s *State) leaseV3JobLocked(
 
 	// 1. StageCloseCertify (highest priority: turn refined basins into certified wins, with gentle aging so valid jobs never starve)
 	if hasRole(caps.Roles, StageCloseCertify) {
-		if pruneRecs := s.pruneStaleCloseQueueLocked(); len(pruneRecs) > 0 {
-			recs = append(recs, pruneRecs...)
-		}
+		// The lease handler already pruned stale work in reclaimExpiredLocked
+		// under this same lock, including after a long poll wakes up.
 		var picked *V3Job
 		pickedScore := math.Inf(-1)
 		for _, id := range s.V3JobOrder {
 			j := s.V3Jobs[id]
-			if j == nil || j.Status != "pending" || j.Stage != StageCloseCertify || !inNRange(j.N) {
+			if j == nil || j.Status != "pending" || j.Stage != StageCloseCertify || !inNRange(j.N) || s.reserved[id] != nil {
 				continue
 			}
 			ageBoost := 0.0
@@ -1363,7 +1372,7 @@ func (s *State) leaseV3JobLocked(
 		interleaveAllow := isHighFP64 || !alsoDoesBroad || totalRef >= 512 || broadStreak >= 2 ||
 			(s.pendingV3StageCountLocked(StageSqueezeBroad, false) == 0 && !allowAutoWave && !s.AutoWave)
 		canRouteFP64 := isHighFP64 || !hasHighFP64 || totalRef > 1024 || !alsoDoesBroad
-		if canRouteFP64 && interleaveAllow && totalRef > 0 {
+		if totalRef > 0 {
 			maxB := DefaultRefineMaxBatch
 			if b, ok := caps.PreferredBatch[StageSqueezeRefine]; ok && b > 0 {
 				maxB = b
@@ -1379,6 +1388,7 @@ func (s *State) leaseV3JobLocked(
 
 			bestN := 0
 			bestRefineScore := math.Inf(-1)
+			var oldestOverdue float64
 			for n, items := range s.RefineBuffer {
 				if len(items) == 0 || !inNRange(n) {
 					continue
@@ -1393,12 +1403,15 @@ func (s *State) leaseV3JobLocked(
 				if oldest > 0 {
 					ageSec = float64(now.Unix() - oldest)
 				}
-				// Wait briefly to accumulate a decent batch unless items have waited >= waitThresh or worker is dedicated refine
-				waitThresh := DefaultRefineMaxWaitS
-				if !isHighFP64 && alsoDoesBroad && (allowAutoWave || s.AutoWave) {
-					waitThresh = 25.0
+				// An overdue group can use any compatible device, even when a
+				// dedicated accelerator is online or the broad streak is short.
+				limit := DefaultRefineMaxWaitS
+				// Give a dedicated FP64 accelerator first refusal.
+				if !canRouteFP64 {
+					limit += 4
 				}
-				if len(items) < minB && ageSec < waitThresh && alsoDoesBroad {
+				overdue := ageSec >= limit
+				if !overdue && (pauseBroad || !canRouteFP64 || !interleaveAllow || (len(items) < minB && alsoDoesBroad)) {
 					continue
 				}
 				mainL := s.mainLForLocked(n)
@@ -1406,7 +1419,11 @@ func (s *State) leaseV3JobLocked(
 				if mainL > 0 {
 					score += (mainL - items[0].L) * 200.0
 				}
-				if score > bestRefineScore {
+				if overdue && ageSec > oldestOverdue {
+					oldestOverdue = ageSec
+					bestRefineScore = math.Inf(-1)
+				}
+				if ageSec >= oldestOverdue && score > bestRefineScore {
 					bestRefineScore = score
 					bestN = n
 				}
@@ -1421,8 +1438,23 @@ func (s *State) leaseV3JobLocked(
 				if take > len(buf) {
 					take = len(buf)
 				}
+				// The buffer is ranked by quality. Serve overdue layouts by
+				// arrival time even when the group exceeds one device batch.
+				if oldestOverdue > 0 && len(buf) > take {
+					sort.SliceStable(buf, func(i, j int) bool {
+						return buf[i].Enqueued > 0 && (buf[j].Enqueued == 0 || buf[i].Enqueued < buf[j].Enqueued)
+					})
+				}
 				batchItems := append([]CandidateItem(nil), buf[:take]...)
+				for _, it := range batchItems {
+					if it.Enqueued > 0 {
+						s.pipeline.RefineWait.add(now.Sub(time.Unix(it.Enqueued, 0)))
+					}
+				}
 				rem := append([]CandidateItem(nil), buf[take:]...)
+				if oldestOverdue > 0 && len(rem) > 0 {
+					sort.SliceStable(rem, func(i, j int) bool { return rem[i].L < rem[j].L })
+				}
 				if len(rem) == 0 {
 					delete(s.RefineBuffer, bestN)
 				} else {
@@ -1459,7 +1491,7 @@ func (s *State) leaseV3JobLocked(
 	}
 
 	// 3. StageSqueezeBroad (CPU seed-pack batches first, then shared v2/v3 exploration backlog, then UCB auto-wave)
-	if hasRole(caps.Roles, StageSqueezeBroad) && s.totalRefineItemsLocked() < BackpressureMaxRefine {
+	if !pauseBroad && hasRole(caps.Roles, StageSqueezeBroad) && s.totalRefineItemsLocked() < BackpressureMaxRefine {
 		wi := s.V2.Workers[workerID]
 		vramAffinity := func(n int) float64 {
 			if caps.Backend != "cuda" && caps.Backend != "metal" {
@@ -1635,9 +1667,9 @@ func (s *State) leaseV3JobLocked(
 		needSeedPacks := (pendingSeedPacks + leasedFSAll) < seedTarget
 		allowHybridFS := needSeedPacks && leasedFSWorker == 0 && pendingClose < 12
 		allowFS := (pendingClose == 0 || dedicatedFS || allowHybridFS) &&
-			(hasexplicitFS || ((pendingSeedPacks+leasedFSAll) < maxSeedQueue && leasedFSWorker < maxWorkerFS))
+			leasedFSWorker < maxWorkerFS && (hasexplicitFS || (pendingSeedPacks+leasedFSAll) < maxSeedQueue)
 		if split {
-			allowFS = gap < s.PoolGap
+			allowFS = allowFS && gap < s.PoolGap
 		}
 		if allowFS && s.totalRefineItemsLocked() < BackpressureMaxRefine {
 			var picked *V3Job
@@ -1657,7 +1689,7 @@ func (s *State) leaseV3JobLocked(
 				return leaseExistingV3(picked), recs
 			}
 
-			if allowAutoWave || s.AutoWave {
+			if (allowAutoWave || s.AutoWave) && pendingSeedPacks+leasedFSAll < maxSeedQueue {
 				if tm, fam, seed := s.pickAutoTargetAndFamilyLocked(StageFamilySearch, caps, famAllow); tm != nil {
 					j := &V3Job{
 						ID:        fmt.Sprintf("v3_auto_fs_n%04d_%s_s%d", tm.N, fam, seed),

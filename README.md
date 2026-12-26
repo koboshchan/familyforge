@@ -144,6 +144,14 @@ Pass `--merged-csv /path/to/baseline.csv` if you have a local baseline table (`i
 
 ---
 
+## Short-lived CPU workers and queue timings
+
+Use `--role cpu --ephemeral` on short-lived machines. CPU-only workers with IDs starting with `vm-` or containing `-vm-` enable this automatically. The server grants up to 45 seconds and the client renews every quarter of the granted interval. Disconnecting the socket returns its outstanding jobs to the queue. Older VM clients keep their requested lease duration and also return work on disconnect.
+
+CPU slots wait up to three seconds for work. When close jobs arrive, the server wakes eligible waiting workers in rotation. The authenticated admin endpoint `GET /api/v3/stats` exposes `waiting_cpu` (slots), `pipeline` grant counts by stage, and timing totals in milliseconds since server start. Divide `total_ms` by `samples` for the mean. The lease duration metric includes deliberate waiting. The scheduler metric includes expiration checks. Refine queue age is sampled per layout at grant.
+
+Top-level client timings cover close jobs. `pipeline.family_search` covers seed production, with parent gathering counted as download time. Transfers can overlap solving. Idle time covers previous empty polls and retries, while the successful lease is timed separately. Report latency arrives with the next successful job on the same CPU slot.
+
 ## GPU upload timing
 
 The worker prefetches one job and reports the previous job in the background. Up to four survivor blobs from a single job upload concurrently. The report preserves ranking and waits for every upload to succeed. This leaves the CPU solver thread setting and CUDA batches unchanged.

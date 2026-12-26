@@ -470,14 +470,15 @@ func (s *State) handleV2Heartbeat(w http.ResponseWriter, r *http.Request) {
 }
 
 type ReportStats struct {
-	Attempts      int64   `json:"attempts"`
-	Stage2Count   int64   `json:"stage2_count"`
-	CPUClosed     int64   `json:"cpu_closed"`
-	FeasibleCount int64   `json:"feasible_count"`
-	WallSec       float64 `json:"wall_sec"`
-	Throughput    float64 `json:"throughput"`
-	BestL         float64 `json:"best_L"`
-	BestDeltaL    float64 `json:"best_delta_L"`
+	Pipeline      *clientTiming `json:"pipeline,omitempty"`
+	Attempts      int64         `json:"attempts"`
+	Stage2Count   int64         `json:"stage2_count"`
+	CPUClosed     int64         `json:"cpu_closed"`
+	FeasibleCount int64         `json:"feasible_count"`
+	WallSec       float64       `json:"wall_sec"`
+	Throughput    float64       `json:"throughput"`
+	BestL         float64       `json:"best_L"`
+	BestDeltaL    float64       `json:"best_delta_L"`
 }
 
 type ReportRequest struct {

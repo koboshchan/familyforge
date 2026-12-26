@@ -111,6 +111,7 @@ type OperatorStats struct {
 }
 
 type WorkerCapabilities struct {
+	Ephemeral      bool           `json:"ephemeral,omitempty"`
 	SplitPool      bool           `json:"split_pool,omitempty"`
 	Roles          []string       `json:"roles,omitempty"`
 	Backend        string         `json:"backend,omitempty"` // cuda | mps | cpu
@@ -131,6 +132,7 @@ type LayoutSample struct {
 }
 
 type WorkerInfo struct {
+	session        *workerSession
 	WorkerID       string              `json:"worker_id"`
 	DeviceType     string              `json:"device_type"`
 	LastSeen       time.Time           `json:"last_seen"`
@@ -172,6 +174,8 @@ type CandidateItem struct {
 }
 
 type V3Job struct {
+	session           *workerSession
+	ShortLease        bool            `json:"short_lease,omitempty"`
 	ID                string          `json:"id"`
 	Stage             string          `json:"stage"`
 	N                 int             `json:"n"`
@@ -285,6 +289,9 @@ type State struct {
 	DataDir       string
 	DefaultTTLSec int
 	PoolGap       int
+	waiters       []*closeWaiter
+	reserved      map[string]*closeWaiter
+	pipeline      pipelineStats
 	V2            V2Store
 
 	// v3 Unified Extensions

@@ -541,6 +541,9 @@ JsonValue FamilyForgeV3Client::lease_job(
     req["capabilities"] = capabilities.is_null() ? capabilities_ : capabilities;
     req["families"] = std::move(fams);
     req["lease_ttl_sec"] = lease_ttl_sec;
+    if (req["capabilities"]["backend"].as_string() == "cpu") {
+        req["wait_ms"] = 3000;
+    }
     req["elite_radius"] = 2;
     req["elite_limit"] = 8;
     req["allow_auto_wave"] = allow_auto_wave;

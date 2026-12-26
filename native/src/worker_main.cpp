@@ -150,6 +150,7 @@ struct WorkerArgs {
     int batch_size = 0;
     bool batch_size_explicit = false;
     int lease_ttl_sec = 600;
+    bool ephemeral = false;
     bool lease_ttl_explicit = false;
     double cpu_close_budget_sec = 32.0;
     bool cpu_close_budget_explicit = false;
@@ -1171,6 +1172,11 @@ private:
         } guard{this};
 
         auto fast_closer = make_fast_konig_sqp_closer();
+        using Clock = std::chrono::steady_clock;
+        const auto ms_since = [](Clock::time_point t) {
+            return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+        };
+        double idle_ms = 0.0, previous_report_ms = -1.0;
 
         try {
         while (!should_stop()) {
@@ -1182,6 +1188,7 @@ private:
                 cpu_caps_req["cpu_cores"] = telemetry_->target_cpu_threads();
             }
 
+            auto lease_start = Clock::now();
             JsonValue resp;
             try {
                 resp = client_.lease_job(cpu_caps_req, args_.families, args_.lease_ttl_sec, args_.allow_auto_wave);
@@ -1189,16 +1196,33 @@ private:
                 refund_job_slot();
                 std::fprintf(stderr, "[cpu-%d] lease retry (%s)\n", slot_id, exc.what());
                 sleep_interruptible(2.5);
+                idle_ms += ms_since(lease_start);
                 continue;
             }
 
+            const double lease_ms = ms_since(lease_start);
             if (!resp.contains("job") || resp["job"].is_null() || !resp["job"].is_object()) {
                 refund_job_slot();
                 if (!args_.allow_auto_wave && args_.max_jobs > 0) break;
-                sleep_interruptible(0.5);
+                // Only back off locally for older servers that return immediately.
+                if (lease_ms < 500.0) sleep_interruptible(0.5);
+                idle_ms += ms_since(lease_start);
                 continue;
             }
 
+            const int ttl = static_cast<int>(resp["lease_ttl_sec"].as_int(args_.lease_ttl_sec));
+            const double idle_before = idle_ms;
+            idle_ms = 0.0;
+            auto cpu_timing = [&](double download, double solver, double upload) {
+                JsonValue timing = JsonValue::object();
+                timing["lease_ms"] = lease_ms;
+                timing["idle_ms"] = idle_before;
+                timing["download_ms"] = download;
+                timing["solver_ms"] = solver;
+                timing["upload_ms"] = upload;
+                timing["previous_report_ms"] = previous_report_ms;
+                return timing;
+            };
             std::string lease_id = resp["lease_id"].as_string();
             track_lease(lease_id);
 
@@ -1220,10 +1244,10 @@ private:
             try {
                 V3LeaseHeartbeater hb(
                     &client_, lease_id, n,
-                    std::max(25.0, args_.lease_ttl_sec / 4.0),
-                    args_.lease_ttl_sec);
+                    std::max(1.0, ttl / 4.0), ttl);
 
                 if (stage == STAGE_CLOSE_CERTIFY) {
+                    double download_ms = 0, solver_ms = 0, upload_ms = 0;
                     JsonValue cands_out = JsonValue::array();
                     int job_wins = 0;
                     double best_L = 1e300;
@@ -1236,14 +1260,19 @@ private:
 
                         // Prefetch next blob asynchronously for multi-item jobs & overlap blob uploads
                         struct PendingUpload {
-                            std::future<std::string> bh_fut;
+                            std::future<std::pair<std::string, double>> bh_fut;
                             JsonValue entry;
                             bool beats = false;
                         };
                         std::vector<PendingUpload> pending_uploads;
                         pending_uploads.reserve(items.size());
 
-                        std::future<std::vector<uint8_t>> prefetch_fut;
+                        auto download = [this, ms_since](const std::string& hash) {
+                            auto start = Clock::now();
+                            auto raw = client_.get_blob(hash);
+                            return std::make_pair(std::move(raw), ms_since(start));
+                        };
+                        std::future<std::pair<std::vector<uint8_t>, double>> prefetch_fut;
                         size_t prefetch_idx = items.size();
                         auto start_prefetch = [&](size_t idx) {
                             while (idx < items.size()) {
@@ -1251,9 +1280,7 @@ private:
                                 std::string bh = items[idx]["blob_hash"].as_string();
                                 if (!bh.empty() && (ih.empty() || closed_set.find(ih) == closed_set.end())) {
                                     prefetch_idx = idx;
-                                    prefetch_fut = std::async(std::launch::async, [this, bh]() {
-                                        return client_.get_blob(bh);
-                                    });
+                                    prefetch_fut = std::async(std::launch::async, download, bh);
                                     return;
                                 }
                                 ++idx;
@@ -1272,12 +1299,10 @@ private:
                                 continue;
                             }
 
-                            std::vector<uint8_t> raw_b;
-                            if (prefetch_idx == item_i && prefetch_fut.valid()) {
-                                raw_b = prefetch_fut.get();
-                            } else {
-                                raw_b = client_.get_blob(it["blob_hash"].as_string());
-                            }
+                            auto fetched = prefetch_idx == item_i && prefetch_fut.valid()
+                                ? prefetch_fut.get() : download(it["blob_hash"].as_string());
+                            download_ms += fetched.second;
+                            const auto& raw_b = fetched.first;
                             if (item_i + 1 < items.size() && prefetch_idx <= item_i) {
                                 start_prefetch(item_i + 1);
                             }
@@ -1285,15 +1310,19 @@ private:
                             Layout p_cand = decode_f64_layout(raw_b.data(), raw_b.size(), n);
                             double L_ref = client_.mirror().get_best_L(n, L_main);
 
+                            auto solve_start = Clock::now();
                             CloseResult cl = hybrid_close_candidate_cpp(
                                 p_cand, L_ref, 0.020, 20, 8, 105, args_.cpu_close_budget_sec);
+                            solver_ms += ms_since(solve_start);
 
                             best_L = std::min(best_L, cl.L_best);
                             if (telemetry_) telemetry_->on_candidate_progress(n, stage, best_L, L_main);
                             std::string gh_out = layout_basin_hash(cl.p_best);
                             auto encoded_out = encode_f64_layout(cl.p_best);
-                            auto up_fut = std::async(std::launch::async, [this, enc = std::move(encoded_out), n]() {
-                                return client_.upload_blob(enc, n, "f64", true);
+                            auto up_fut = std::async(std::launch::async, [this, enc = std::move(encoded_out), n, ms_since]() {
+                                auto start = Clock::now();
+                                auto hash = client_.upload_blob(enc, n, "f64", true);
+                                return std::make_pair(std::move(hash), ms_since(start));
                             });
 
                             NativeCertReport cr;
@@ -1343,7 +1372,9 @@ private:
                             try { (void)prefetch_fut.get(); } catch (...) {}
                         }
                         for (auto& pu : pending_uploads) {
-                            pu.entry["blob_hash"] = pu.bh_fut.get();
+                            auto sent = pu.bh_fut.get();
+                            pu.entry["blob_hash"] = sent.first;
+                            upload_ms += sent.second;
                             if (pu.beats) {
                                 JsonValue single_arr = JsonValue::array();
                                 single_arr.push_back(pu.entry);
@@ -1381,7 +1412,12 @@ private:
                     stats["best_L"] = (best_L < 1e100) ? best_L : 0.0;
                     stats["best_delta_L"] = (best_L < 1e100) ? (L_main - best_L) : -999.0;
 
+                    // Transfers overlap compute. Measure each operation, not just
+                    // residual time blocked waiting on the future.
+                    stats["pipeline"] = cpu_timing(download_ms, solver_ms, upload_ms);
+                    auto report_start = Clock::now();
                     client_.report_job(lease_id, n, fam, STAGE_CLOSE_CERTIFY, cands_out, stats, true);
+                    previous_report_ms = ms_since(report_start);
                     std::printf("[cpu-%d:close] n=%d closed=%d best_L=%.6f (dL=%+.6f) in %.2fs\n",
                                 slot_id, n, closed_cnt,
                                 (best_L < 1e100 ? best_L : 0.0),
@@ -1403,14 +1439,18 @@ private:
                 } else if (stage == STAGE_FAMILY_SEARCH) {
                     int pack_sz = static_cast<int>(job["batch_size"].as_int(64));
                     if (pack_sz <= 0 || pack_sz > 256) pack_sz = 64;
+                    auto parent_start = Clock::now();
                     auto parents = gather_parents(n, resp, client_, bank);
+                    const double parent_ms = ms_since(parent_start);
                     auto known = client_.mirror().get_closed_basins(n);
                     double best_L_live = client_.mirror().get_best_L(n, L_main);
 
+                    auto solve_start = Clock::now();
                     auto res_fs = run_cpu_family_search_cpp(
                         n, fam, L_main, best_L_live, seed, pack_sz, parents, known,
                         bank.layouts.empty() ? nullptr : &bank,
                         2, 20, fast_closer);
+                    const double solver_ms = ms_since(solve_start);
 
                     if (hb.is_expired() || hb.is_canceled() || should_stop() ||
                         (telemetry_ && (telemetry_->is_paused() || !telemetry_->is_cpu_slot_active(slot_id)))) {
@@ -1422,12 +1462,16 @@ private:
                     }
 
                     auto pack_bytes = encode_f32_pack(res_fs.pack, n);
+                    auto send_start = Clock::now();
                     std::string pack_hash = client_.upload_blob(pack_bytes, n, "f32", true);
+                    double upload_ms = ms_since(send_start);
 
                     JsonValue fs_cands = JsonValue::array();
                     int fs_wins = 0;
                     for (const auto& dc : res_fs.direct_closed) {
+                        send_start = Clock::now();
                         std::string bh_dc = client_.upload_blob(encode_f64_layout(dc.p_best), n, "f64", true);
+                        upload_ms += ms_since(send_start);
                         NativeCertReport cr_dc;
                         bool beats_dc = false;
                         if (dc.L_best < L_main - 1e-10) {
@@ -1476,10 +1520,13 @@ private:
                     stats["throughput"] = static_cast<double>(res_fs.attempts) / std::max(1e-6, wall_sec);
                     stats["best_L"] = res_fs.seed_best_L;
                     stats["best_delta_L"] = L_main - res_fs.seed_best_L;
+                    stats["pipeline"] = cpu_timing(parent_ms, solver_ms, upload_ms);
 
+                    auto report_start = Clock::now();
                     client_.report_job(
                         lease_id, n, fam, STAGE_FAMILY_SEARCH, fs_cands, stats,
                         true, pack_hash, seed_count, res_fs.seed_best_L);
+                    previous_report_ms = ms_since(report_start);
 
                     std::printf("[cpu-%d:family] n=%d fam=%s seeds=%d direct_sqp=%zu (dedup_skip=%d) est_L=%.4f in %.2fs -> queued GPU pack\n",
                                 slot_id, n, fam.c_str(), seed_count,
@@ -1672,6 +1719,7 @@ void print_usage(const char* prog) {
         "  --batch-size <B>           Stage-1 GPU batch size override\n"
         "  --lease-ttl <sec>          Lease TTL in seconds (default: 600)\n"
         "  --cpu-close-budget <sec>   Per-candidate CPU close budget in seconds (default: 32.0)\n"
+        "  --ephemeral                Short renewable CPU leases (automatic for vm- host IDs)\n"
         "  --max-jobs <N>             Stop after N completed jobs (0 = run continuously)\n"
         "  --no-auto-wave             Disable server UCB auto-wave synthesis when queue is empty\n"
         "  --no-seed-targets          Skip initial target seeding check\n"
@@ -1822,6 +1870,8 @@ int entry_main(int argc, char** argv) {
         } else if (a == "--batch-size") {
             args.batch_size = std::stoi(next_val());
             args.batch_size_explicit = true;
+        } else if (a == "--ephemeral") {
+            args.ephemeral = true;
         } else if (a == "--lease-ttl") {
             args.lease_ttl_sec = std::stoi(next_val());
             args.lease_ttl_explicit = true;
@@ -1914,6 +1964,10 @@ int entry_main(int argc, char** argv) {
         WorkerPlan plan = resolve_worker_plan_native(args);
         if (args.worker_id.empty()) {
             args.worker_id = resolve_stable_worker_id(args.checkpoint_dir, plan.device_label);
+        }
+        if (plan.gpu_roles.empty() && (args.ephemeral || args.worker_id.rfind("vm-", 0) == 0 ||
+                                       args.worker_id.find("-vm-") != std::string::npos)) {
+            plan.cpu_caps["ephemeral"] = true;
         }
 
 #ifdef _WIN32
