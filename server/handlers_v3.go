@@ -172,6 +172,7 @@ func (s *State) handleV3TargetsSeed(w http.ResponseWriter, r *http.Request) {
 }
 
 type V3LeaseRequest struct {
+	Build         int                 `json:"build"`
 	WaitMS        int                 `json:"wait_ms,omitempty"`
 	WorkerID      string              `json:"worker_id"`
 	DeviceType    string              `json:"device_type"`
@@ -311,6 +312,16 @@ func minInt(a, b int) int {
 	return b
 }
 
+func (s *State) emptyUpdateLease(w http.ResponseWriter) {
+	s.Lock()
+	s.pipeline.UpdateRequired++
+	s.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"job": nil, "queue_empty": true, "update_required": true, "minimum_build": minimumWorkerBuild,
+		"message": updateWorker,
+	})
+}
+
 func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	if r.Method != http.MethodPost {
@@ -326,8 +337,8 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if req.Version == "v3-native" || req.Version == "v3" {
-		http.Error(w, updateWorker, http.StatusUpgradeRequired)
+	if needsUpdate(r.Context(), req.Build) || req.Version == "v3-native" || req.Version == "v3" {
+		s.emptyUpdateLease(w)
 		return
 	}
 	workerID := strings.TrimSpace(req.WorkerID)
@@ -377,6 +388,7 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 		s.V2.Workers[workerID] = wi
 	}
 	wi.LastSeen = now
+	wi.Build = req.Build
 	wi.session = nil
 	if caps.Ephemeral {
 		wi.session = session
@@ -1514,6 +1526,7 @@ func (s *State) handleV3Stats(w http.ResponseWriter, r *http.Request) {
 			"active_n":                 actN,
 			"last_throughput":          workerEffectiveThroughputLocked(wi, now),
 			"version":                  wi.Version,
+			"build":                    wi.Build,
 			"capabilities":             wi.Capabilities,
 		})
 	}

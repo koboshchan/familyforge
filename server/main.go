@@ -240,6 +240,7 @@ func (s *State) handleV2Seed(w http.ResponseWriter, r *http.Request) {
 }
 
 type LeaseRequest struct {
+	Build       int      `json:"build"`
 	WorkerID    string   `json:"worker_id"`
 	DeviceType  string   `json:"device_type"`
 	Families    []string `json:"families"`
@@ -301,6 +302,10 @@ func (s *State) handleV2Lease(w http.ResponseWriter, r *http.Request) {
 	var req LeaseRequest
 	if err := readJSON(w, r, &req); err != nil {
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if needsUpdate(r.Context(), req.Build) {
+		s.emptyUpdateLease(w)
 		return
 	}
 	workerID := strings.TrimSpace(req.WorkerID)

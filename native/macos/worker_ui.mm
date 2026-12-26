@@ -573,6 +573,12 @@ NSStackView *metric(NSString *title, NSView *value) {
 - (void)refresh:(NSTimer *)timer {
     (void)timer;
     if (!_telemetry || _endingSession) return;
+    if (_telemetry->update_requested()) {
+        _endingSession = YES;
+        _startStop.enabled = NO;
+        [self drainSession];
+        return;
+    }
     auto s = _telemetry->snapshot();
     _score.stringValue = length(s.current_score);
     _mainScore.stringValue = [NSString stringWithFormat:@"Main %@   ·   %d wins, %d ties",
@@ -674,10 +680,13 @@ NSStackView *metric(NSString *title, NSView *value) {
             self->_stopSession = {};
         }
         dispatch_async(dispatch_get_main_queue(), ^{
+            bool update = self->_telemetry && self->_telemetry->update_requested();
             self->_telemetry.reset();
             self->_endingSession = NO;
             if (self->_terminating) {
                 [NSApp replyToApplicationShouldTerminate:YES];
+            } else if (update) {
+                [self checkForUpdate:nil];
             } else {
                 [self showLogin:self->_server message:@""];
             }

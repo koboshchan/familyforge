@@ -538,6 +538,7 @@ JsonValue FamilyForgeV3Client::lease_job(
     req["worker_id"] = worker_id_;
     req["device_type"] = device_type_;
     req["version"] = "v3-native-blob2";
+    req["build"] = FF_WORKER_BUILD;
     req["capabilities"] = capabilities.is_null() ? capabilities_ : capabilities;
     req["families"] = std::move(fams);
     req["lease_ttl_sec"] = lease_ttl_sec;

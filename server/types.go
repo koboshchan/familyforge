@@ -133,6 +133,7 @@ type LayoutSample struct {
 
 type WorkerInfo struct {
 	session        *workerSession
+	Build          int                 `json:"build,omitempty"`
 	WorkerID       string              `json:"worker_id"`
 	DeviceType     string              `json:"device_type"`
 	LastSeen       time.Time           `json:"last_seen"`

@@ -7,10 +7,21 @@ import (
 )
 
 const ephemeralTTL = 45
+const minimumWorkerBuild = 17
 
 // One owner per socket, never per credential: a fleet can share one token.
 type sessionKey struct{}
-type workerSession struct{ closed bool }
+type workerSession struct {
+	closed bool
+	build  int
+}
+
+// Gate only new work. Keep the socket and any previously issued leases usable
+// so an older worker can finish its uploads, renew, report, or release.
+func needsUpdate(ctx context.Context, build int) bool {
+	session, _ := ctx.Value(sessionKey{}).(*workerSession)
+	return build < minimumWorkerBuild || (session != nil && session.build < minimumWorkerBuild)
+}
 
 func isVM(id string) bool {
 	id = strings.ToLower(id)
@@ -157,6 +168,7 @@ func (t *timing) add(d time.Duration) {
 }
 
 type pipelineStats struct {
+	UpdateRequired     int        `json:"update_required"`
 	Family             cpuTimings `json:"family_search"`
 	BroadGrants        int        `json:"broad_grants"`
 	RefineGrants       int        `json:"refine_grants"`

@@ -66,7 +66,8 @@ struct WorkerSocket::Impl {
             throw std::invalid_argument("Expected http(s) or ws(s) server URL");
         while (base.back() == '/') base.pop_back();
         url = base + "/api/v3/ws";
-        for (auto& h : {"Authorization: Bearer " + token, "X-Worker-ID: " + worker_id}) {
+        for (auto& h : {"Authorization: Bearer " + token, "X-Worker-ID: " + worker_id,
+                        "X-Worker-Build: " + std::to_string(FF_WORKER_BUILD)}) {
             if (h.find_first_of("\r\n") != std::string::npos) throw std::invalid_argument("Invalid worker header");
             auto* list = curl_slist_append(headers.get(), h.c_str());
             if (!list) throw std::bad_alloc();

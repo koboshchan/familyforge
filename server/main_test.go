@@ -98,7 +98,7 @@ func TestV2LeaseExpiryRequeueAndSharedElites(t *testing.T) {
 	}
 
 	// 3. Worker A leases highest-priority job (n=11)
-	w = doReq("POST", "/api/v2/lease", "tokA", "", LeaseRequest{WorkerID: "a100-1", DeviceType: "a100_40gb", LeaseTTLSec: 30})
+	w = doReq("POST", "/api/v2/lease", "tokA", "", LeaseRequest{Build: minimumWorkerBuild, WorkerID: "a100-1", DeviceType: "a100_40gb", LeaseTTLSec: 30})
 	if w.Code != 200 {
 		t.Fatalf("lease A failed: %d", w.Code)
 	}
@@ -121,7 +121,7 @@ func TestV2LeaseExpiryRequeueAndSharedElites(t *testing.T) {
 	now = now.Add(25 * time.Second)
 
 	// 6. Worker B (using shared token!) leases and MUST reclaim expired n=11 job!
-	w = doReq("POST", "/api/v2/lease", "sharedTok", "colab-a100-b", LeaseRequest{WorkerID: "colab-a100-b", DeviceType: "a100_40gb", LeaseTTLSec: 60})
+	w = doReq("POST", "/api/v2/lease", "sharedTok", "colab-a100-b", LeaseRequest{Build: minimumWorkerBuild, WorkerID: "colab-a100-b", DeviceType: "a100_40gb", LeaseTTLSec: 60})
 	if w.Code != 200 {
 		t.Fatalf("lease B failed: %d", w.Code)
 	}
@@ -171,7 +171,7 @@ func TestV2LeaseExpiryRequeueAndSharedElites(t *testing.T) {
 	}
 
 	// 9. Worker A leases next job (n=10) and MUST receive neighbor elite from n=11!
-	w = doReq("POST", "/api/v2/lease", "tokA", "", LeaseRequest{WorkerID: "a100-1", EliteRadius: 2, EliteLimit: 5})
+	w = doReq("POST", "/api/v2/lease", "tokA", "", LeaseRequest{Build: minimumWorkerBuild, WorkerID: "a100-1", EliteRadius: 2, EliteLimit: 5})
 	var lA2 struct {
 		Job            *Job             `json:"job"`
 		NeighborElites []EliteCandidate `json:"neighbor_elites"`
@@ -219,7 +219,7 @@ func TestV2ConcurrentMultiClientLeasing(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			for {
-				lb, _ := json.Marshal(LeaseRequest{WorkerID: "w"})
+				lb, _ := json.Marshal(LeaseRequest{Build: minimumWorkerBuild, WorkerID: "w"})
 				r := httptest.NewRequest("POST", "/api/v2/lease", bytes.NewReader(lb))
 				r.Header.Set("Authorization", "Bearer shared")
 				rec := httptest.NewRecorder()

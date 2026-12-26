@@ -53,10 +53,13 @@ func TestEphemeralSocketReclaimAndRenew(t *testing.T) {
 	enqueueTestClose(s, "b")
 	srv := httptest.NewServer(s.buildMux())
 	defer srv.Close()
-	dial := func() *websocket.Conn {
+	dial := func(build string) *websocket.Conn {
 		h := http.Header{}
 		h.Set("Authorization", "Bearer shared")
 		h.Set("X-Worker-ID", "gift-vm-1")
+		if build != "" {
+			h.Set("X-Worker-Build", build)
+		}
 		c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v3/ws", h)
 		if err != nil {
 			t.Fatal(err)
@@ -86,10 +89,23 @@ func TestEphemeralSocketReclaimAndRenew(t *testing.T) {
 		}
 		return result
 	}
-	a, b := dial(), dial()
+	a, b := dial("17"), dial("18")
 	defer a.Close()
 	defer b.Close()
-	req := V3LeaseRequest{WorkerID: "gift-vm-1", LeaseTTLSec: 600, Capabilities: &WorkerCapabilities{Backend: "cpu", Roles: []string{StageCloseCertify}, Ephemeral: true}}
+	req := V3LeaseRequest{Build: minimumWorkerBuild, WorkerID: "gift-vm-1", LeaseTTLSec: 600, Capabilities: &WorkerCapabilities{Backend: "cpu", Roles: []string{StageCloseCertify}, Ephemeral: true}}
+	for _, build := range []string{"", "16", "invalid"} {
+		old := dial(build)
+		resp := call(old, "lease", req)
+		if resp["job"] != nil || resp["update_required"] != true || resp["minimum_build"] != float64(minimumWorkerBuild) {
+			t.Fatalf("obsolete handshake granted work: %+v", resp)
+		}
+		old.Close()
+	}
+	oldReq := req
+	oldReq.Build = 16
+	if resp := call(a, "lease", oldReq); resp["job"] != nil || resp["update_required"] != true {
+		t.Fatalf("obsolete request granted work: %+v", resp)
+	}
 	x := call(a, "lease", req)
 	req.Capabilities.Ephemeral = false
 	y := call(b, "lease", req)
@@ -126,7 +142,7 @@ func TestCloseWaitRotationAndIdleWAL(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	request := func(id string, wait int) *httptest.ResponseRecorder {
-		body, _ := json.Marshal(V3LeaseRequest{WorkerID: id, WaitMS: wait, Capabilities: &WorkerCapabilities{Backend: "cpu", Roles: []string{StageCloseCertify}}})
+		body, _ := json.Marshal(V3LeaseRequest{Build: minimumWorkerBuild, WorkerID: id, WaitMS: wait, Capabilities: &WorkerCapabilities{Backend: "cpu", Roles: []string{StageCloseCertify}}})
 		r := httptest.NewRequest("POST", "/api/v3/lease", bytes.NewReader(body)).WithContext(ctx)
 		r.Header.Set("Authorization", "Bearer shared")
 		r.Header.Set("X-Worker-ID", id)
@@ -260,7 +276,7 @@ func TestExpiredShortLeaseWithoutDisconnect(t *testing.T) {
 	now := time.Now()
 	s.Now = func() time.Time { return now }
 	enqueueTestClose(s, "a")
-	body, _ := json.Marshal(V3LeaseRequest{WorkerID: "custom", LeaseTTLSec: 900, Capabilities: &WorkerCapabilities{Backend: "cpu", Ephemeral: true}})
+	body, _ := json.Marshal(V3LeaseRequest{Build: minimumWorkerBuild, WorkerID: "custom", LeaseTTLSec: 900, Capabilities: &WorkerCapabilities{Backend: "cpu", Ephemeral: true}})
 	r := httptest.NewRequest("POST", "/api/v3/lease", bytes.NewReader(body))
 	r.Header.Set("Authorization", "Bearer shared")
 	w := httptest.NewRecorder()

@@ -53,7 +53,7 @@ func TestBlobFormat2(t *testing.T) {
 	const q = "n=12&dtype=f64"
 	check("/api/v3/blobs?"+q, raw, 426)
 	check("/api/v3/blobs?"+q, gz, 426)
-	check("/api/v3/lease", []byte(`{"version":"v3-native"}`), 426)
+	check("/api/v3/lease", []byte(`{"version":"v3-native"}`), 200)
 	check(uploadPath(q, raw, false), raw, 400)
 	check(uploadPath(q, raw, true), raw, 400)
 	check(uploadPath(q, gz, true), gz, 400)
@@ -146,7 +146,7 @@ func TestV3StagedPipelineFP64RoutingBasinDedupAndSync(t *testing.T) {
 	}
 
 	// 2. Mac CPU worker leases family_search, uploads gzipped f32 seed pack, and reports
-	w = doJSON("POST", "/api/v3/lease", "mac-m3", V3LeaseRequest{
+	w = doJSON("POST", "/api/v3/lease", "mac-m3", V3LeaseRequest{Build: minimumWorkerBuild,
 		WorkerID:   "mac-m3",
 		DeviceType: "Apple_M3_Max",
 		Capabilities: &WorkerCapabilities{
@@ -184,7 +184,7 @@ func TestV3StagedPipelineFP64RoutingBasinDedupAndSync(t *testing.T) {
 
 	// 3. Register an A100 (high FP64) AND an RTX 4070S (low FP64)
 	// First, 4070S leases -> MUST receive the CPU-generated squeeze_broad seed-pack job!
-	w = doJSON("POST", "/api/v3/lease", "desktop-4070s", V3LeaseRequest{
+	w = doJSON("POST", "/api/v3/lease", "desktop-4070s", V3LeaseRequest{Build: minimumWorkerBuild,
 		WorkerID:   "desktop-4070s",
 		DeviceType: "RTX_4070_SUPER",
 		Capabilities: &WorkerCapabilities{
@@ -241,7 +241,7 @@ func TestV3StagedPipelineFP64RoutingBasinDedupAndSync(t *testing.T) {
 	// 4. Advance clock 10s (>= DefaultRefineMaxWaitS) and bring Colab A100 online!
 	// A100 leases -> MUST receive aggregated squeeze_refine job with BOTH items!
 	now = now.Add(10 * time.Second)
-	w = doJSON("POST", "/api/v3/lease", "colab-a100", V3LeaseRequest{
+	w = doJSON("POST", "/api/v3/lease", "colab-a100", V3LeaseRequest{Build: minimumWorkerBuild,
 		WorkerID:   "colab-a100",
 		DeviceType: "NVIDIA_A100_40GB",
 		Capabilities: &WorkerCapabilities{
@@ -268,7 +268,7 @@ func TestV3StagedPipelineFP64RoutingBasinDedupAndSync(t *testing.T) {
 	}
 
 	// While A100 is online (high FP64 active!), 4070S asks for work -> MUST NOT steal squeeze_refine from A100; gets auto-wave squeeze_broad instead!
-	w = doJSON("POST", "/api/v3/lease", "desktop-4070s", V3LeaseRequest{
+	w = doJSON("POST", "/api/v3/lease", "desktop-4070s", V3LeaseRequest{Build: minimumWorkerBuild,
 		WorkerID:   "desktop-4070s",
 		DeviceType: "RTX_4070_SUPER",
 		Capabilities: &WorkerCapabilities{
@@ -288,7 +288,7 @@ func TestV3StagedPipelineFP64RoutingBasinDedupAndSync(t *testing.T) {
 	}
 
 	// A100 re-leases squeeze_refine and reports Stage-2 FP64 results -> auto-enqueues close_certify!
-	w = doJSON("POST", "/api/v3/lease", "colab-a100", V3LeaseRequest{
+	w = doJSON("POST", "/api/v3/lease", "colab-a100", V3LeaseRequest{Build: minimumWorkerBuild,
 		WorkerID: "colab-a100",
 		Capabilities: &WorkerCapabilities{
 			Roles:        []string{StageSqueezeRefine, StageSqueezeBroad},
@@ -340,7 +340,7 @@ func TestV3StagedPipelineFP64RoutingBasinDedupAndSync(t *testing.T) {
 	time.Sleep(40 * time.Millisecond)
 
 	// Mac CPU leases -> MUST prioritize close_certify over family_search!
-	w = doJSON("POST", "/api/v3/lease", "mac-m3", V3LeaseRequest{
+	w = doJSON("POST", "/api/v3/lease", "mac-m3", V3LeaseRequest{Build: minimumWorkerBuild,
 		WorkerID: "mac-m3",
 		Capabilities: &WorkerCapabilities{
 			Roles:        []string{StageCloseCertify, StageFamilySearch},
@@ -557,7 +557,7 @@ func TestV3HeartbeatCancelAndConcurrentMixedFleetStress(t *testing.T) {
 		},
 	})
 
-	wLease := doJSON("POST", "/api/v3/lease", "cpu-slow", V3LeaseRequest{
+	wLease := doJSON("POST", "/api/v3/lease", "cpu-slow", V3LeaseRequest{Build: minimumWorkerBuild,
 		WorkerID:     "cpu-slow",
 		Capabilities: &WorkerCapabilities{Roles: []string{StageCloseCertify}, Backend: "cpu", SupportsFP64: true},
 	})
@@ -607,7 +607,7 @@ func TestV3HeartbeatCancelAndConcurrentMixedFleetStress(t *testing.T) {
 				caps = WorkerCapabilities{Roles: []string{StageSqueezeRefine, StageSqueezeBroad}, Backend: "cuda", VRAMGB: 40, FP64TFLOPS: 9.7, SupportsFP64: true}
 			}
 			for step := 0; step < 6; step++ {
-				rec := doJSON("POST", "/api/v3/lease", wid, V3LeaseRequest{WorkerID: wid, Capabilities: &caps, AllowAutoWave: true})
+				rec := doJSON("POST", "/api/v3/lease", wid, V3LeaseRequest{Build: minimumWorkerBuild, WorkerID: wid, Capabilities: &caps, AllowAutoWave: true})
 				var lr struct {
 					Job     *V3Job `json:"job"`
 					LeaseID string `json:"lease_id"`
@@ -697,7 +697,7 @@ func TestPublicStatsOnlyNoResultsLeakAndWorkerAuthEnforced(t *testing.T) {
 	reqSeed.Header.Set("Authorization", "Bearer secretWorkerTok")
 	mux.ServeHTTP(httptest.NewRecorder(), reqSeed)
 
-	bLease, _ := json.Marshal(V3LeaseRequest{
+	bLease, _ := json.Marshal(V3LeaseRequest{Build: minimumWorkerBuild,
 		WorkerID:     "desktop-gpu-1",
 		DeviceType:   "rtx_4070_super",
 		Capabilities: &WorkerCapabilities{Roles: []string{StageCloseCertify}, Backend: "cuda", SupportsFP64: true},
@@ -1008,7 +1008,7 @@ func TestAutoBaselineRefreshThroughputWindowInterleaveAndWalCompaction(t *testin
 	}
 	stagesGot := make([]string, 0, 3)
 	for step := 0; step < 3; step++ {
-		bL, _ := json.Marshal(V3LeaseRequest{WorkerID: "hybrid-desk", Capabilities: gpuCaps, AllowAutoWave: true})
+		bL, _ := json.Marshal(V3LeaseRequest{Build: minimumWorkerBuild, WorkerID: "hybrid-desk", Capabilities: gpuCaps, AllowAutoWave: true})
 		rL := httptest.NewRequest("POST", "/api/v3/lease", bytes.NewReader(bL))
 		rL.Header.Set("Authorization", "Bearer tok")
 		wL := httptest.NewRecorder()
@@ -1231,7 +1231,7 @@ func TestLLMsTxtAndRevocableWorkerOnlyTokensWithWSRevocation(t *testing.T) {
 	}
 
 	// 6. Worker token leases job 1, downloads granted donor blobs, uploads survivor blob, downloads own blob, and reports!
-	wLeaseAlice := doCall("POST", "/api/v3/lease", aliceTok, "alice-pc", V3LeaseRequest{
+	wLeaseAlice := doCall("POST", "/api/v3/lease", aliceTok, "alice-pc", V3LeaseRequest{Build: minimumWorkerBuild,
 		WorkerID:   "alice-pc",
 		DeviceType: "RTX_4070",
 		Capabilities: &WorkerCapabilities{
@@ -1269,7 +1269,7 @@ func TestLLMsTxtAndRevocableWorkerOnlyTokensWithWSRevocation(t *testing.T) {
 	}
 
 	// Admin leases job 2 -> verify Alice CANNOT heartbeat, release, stream candidates, or report on Admin's lease!
-	wLeaseAdmin := doCall("POST", "/api/v3/lease", "adminSecretToken999", "admin-gpu", V3LeaseRequest{
+	wLeaseAdmin := doCall("POST", "/api/v3/lease", "adminSecretToken999", "admin-gpu", V3LeaseRequest{Build: minimumWorkerBuild,
 		WorkerID:     "admin-gpu",
 		Capabilities: &WorkerCapabilities{Roles: []string{StageSqueezeBroad}, Backend: "cuda", SupportsFP64: true},
 	})
@@ -1342,6 +1342,7 @@ func TestLLMsTxtAndRevocableWorkerOnlyTokensWithWSRevocation(t *testing.T) {
 	hdr := http.Header{}
 	hdr.Set("Authorization", "Bearer "+aliceTok)
 	hdr.Set("X-Worker-ID", "alice-ws")
+	hdr.Set("X-Worker-Build", "17")
 	wsConn, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
 	if err != nil {
 		t.Fatalf("worker websocket dial failed: %v", err)
@@ -1349,7 +1350,7 @@ func TestLLMsTxtAndRevocableWorkerOnlyTokensWithWSRevocation(t *testing.T) {
 	defer wsConn.Close()
 
 	// Lease job over WebSocket
-	leasePayload, _ := json.Marshal(V3LeaseRequest{
+	leasePayload, _ := json.Marshal(V3LeaseRequest{Build: minimumWorkerBuild,
 		WorkerID:     "alice-ws",
 		Capabilities: &WorkerCapabilities{Roles: []string{StageSqueezeBroad}, Backend: "cuda", SupportsFP64: true},
 	})

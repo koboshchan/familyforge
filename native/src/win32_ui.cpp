@@ -1071,6 +1071,10 @@ LRESULT CALLBACK MainWorkerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_TIMER: {
             if (ctx && wp == IDT_UI_REFRESH) {
+                if (ctx->telemetry && ctx->telemetry->update_requested()) {
+                    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                    return 0;
+                }
                 refresh_main_window(*ctx);
                 return 0;
             }
@@ -1288,6 +1292,9 @@ bool run_main_worker_window(
         }
     }
 
+    if (!is_logout && telemetry->update_requested() && hooks.on_update_required) {
+        hooks.on_update_required();
+    }
     return is_logout;
 }
 

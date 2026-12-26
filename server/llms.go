@@ -24,11 +24,13 @@ var llmsTxtBytes = []byte(strings.ReplaceAll(`# FamilyForge Worker — AI Assist
 
 ---
 
-## Mandatory worker update — blob format 2
+## Mandatory worker update — build 17 or newer, blob format 2
 
-Install the [latest FamilyForge release](https://github.com/koboshchan/familyforge/releases/latest) before running jobs. Older workers receive HTTP 426 with an update link. For the first upgrade, download and verify the full archive manually. Keep the Windows GUI, native backend and runtime DLLs together.
+Install the [latest FamilyForge release](https://github.com/koboshchan/familyforge/releases/latest) before running jobs. The minimum worker build is **17**. Missing and older builds can finish existing uploads and reports. They receive HTTP 200 with ~~job: null~~, ~~update_required: true~~ and ~~minimum_build~~ when asking for new work. A successful connection alone does not indicate eligibility. If you see this hint, finish active jobs and update before requesting more.
 
-Every Windows GUI launch checks GitHub Releases before starting work. If a newer release exists, click **Update** to download, verify the archive against GitHub's SHA-256 digest, install the matching GUI and backend, and relaunch. Closing the prompt or failing the online check blocks work. Retry with GitHub reachable. There is no silent periodic installation. Mac and Linux users should install the latest archive manually.
+Relaunch older Windows and macOS GUIs to check GitHub Releases and click **Update**. Build 17 and later also check for an update after receiving the server hint and finishing active work. For command-line workers, replace the whole package with the verified archive and restart. Keep the Windows GUI, native backend and runtime DLLs together.
+
+Send the actual release number as a JSON integer in ~~build~~ on every lease request. For WebSockets also set ~~X-Worker-Build~~ on the upgrade request. Both must meet the minimum for a socket lease. CPU-only workers on short-lived machines can pass ~~--ephemeral~~ for renewable leases up to 45 seconds. This is automatic for CPU-only worker IDs starting with ~~vm-~~ or containing ~~-vm-~~.
 
 Custom workers must send ~~POST /api/v3/blobs?n=N&dtype=f64&format=2&encoding=gzip&sha256=HEX~~ (or ~~dtype=f32~~). Use the lowercase SHA-256 of the original uncompressed layout bytes. Set ~~encoding=raw~~ only for uncompressed bytes that do not start with ~~1f 8b~~. If the raw layout starts with those bytes, wrap it in gzip even if larger. Send exactly one gzip layer for ~~encoding=gzip~~. On downloads use the response encoding flag. Report the client version as ~~v3-native-blob2~~ or an equivalent format-2 identifier when leasing. Certification checks are unchanged.
 
@@ -62,10 +64,10 @@ Download both ~~SHA256SUMS.txt~~ and the matching archive from ~~https://github.
 | Platform & Hardware | Release Archive | Included Executables & Notes |
 |---|---|---|
 | **Windows 10 / 11 (~~x64~~)** — NVIDIA GPU (RTX 20/30/40/50-series) **or** CPU-only | ~~familyforge-worker-windows-x64-cuda.zip~~ | ~~familyforge_v3_gui.exe~~ (native Win32 desktop app) + ~~familyforge_v3_native.exe~~ (CLI / isolated CUDA helper) + bundled runtime DLLs. Automatically uses CUDA if an NVIDIA GPU is present, or CPU-only if not. |
-| **macOS Apple Silicon (~~arm64~~, M1 / M2 / M3 / M4)** | ~~familyforge-worker-macos-arm64-metal.tar.gz~~ | ~~familyforge_v3_native~~ with native Apple Metal compute shaders (FP32 Stage 1 + strict-IEEE ~~df64~~ Stage 2) + multi-core CPU closer. Self-contained; zero Homebrew dependencies required. |
+| **macOS Apple Silicon (~~arm64~~, M1 / M2 / M3 / M4)** | ~~familyforge-worker-macos-arm64-metal.tar.gz~~ | ~~FamilyForge Worker.app~~ and ~~familyforge_v3_native~~ with native Apple Metal and multi-core CPU support. |
 | **Linux (~~x86_64~~)** — NVIDIA GPU (T4 / L4 / A100 / H100 / RTX) **or** CPU-only | ~~familyforge-worker-linux-x86_64-cuda.tar.gz~~ | ~~familyforge_v3_native~~ statically linked with CUDA runtime, MPFR/GMP certifier, and WebSocket TLS client. Works across Ubuntu, Debian, Arch, Fedora, RHEL, WSL2, RunPod, Vast.ai, and cloud VMs. |
 
-*(If a platform is not listed above—for example Linux ~~aarch64~~—clone ~~https://github.com/koboshchan/familyforge~~ and build from source with ~~cmake -S native -B build -DCMAKE_BUILD_TYPE=Release -DFF_ENABLE_CUDA=OFF && cmake --build build -j~~.)*
+For other platforms, check out the exact release commit and use its published FamilyForge-Build number as ~~N~~ in ~~cmake -S native -B build -DCMAKE_BUILD_TYPE=Release -DFF_WORKER_BUILD=N -DFF_ENABLE_CUDA=OFF && cmake --build build -j~~. Unversioned local builds default to 0.
 
 ---
 

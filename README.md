@@ -146,6 +146,8 @@ Pass `--merged-csv /path/to/baseline.csv` if you have a local baseline table (`i
 
 ## Short-lived CPU workers and queue timings
 
+The server requires build 17 or later for new leases. Native releases send the build number in the WebSocket handshake (`X-Worker-Build`) and each lease request (integer `build`). An older worker can finish active jobs and receives an empty lease with `update_required` and `minimum_build`. Relaunch an older GUI to check for updates, or replace the CLI package with the latest verified release. For a local build of an exact release commit, pass its published build number to CMake as `-DFF_WORKER_BUILD=N`. Unversioned builds default to 0.
+
 Use `--role cpu --ephemeral` on short-lived machines. CPU-only workers with IDs starting with `vm-` or containing `-vm-` enable this automatically. The server grants up to 45 seconds and the client renews every quarter of the granted interval. Disconnecting the socket returns its outstanding jobs to the queue. Older VM clients keep their requested lease duration and also return work on disconnect.
 
 CPU slots wait up to three seconds for work. When close jobs arrive, the server wakes eligible waiting workers in rotation. The authenticated admin endpoint `GET /api/v3/stats` exposes `waiting_cpu` (slots), `pipeline` grant counts by stage, and timing totals in milliseconds since server start. Divide `total_ms` by `samples` for the mean. The lease duration metric includes deliberate waiting. The scheduler metric includes expiration checks. Refine queue age is sampled per layout at grant.

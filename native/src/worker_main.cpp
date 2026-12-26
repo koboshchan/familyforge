@@ -509,6 +509,9 @@ public:
             bool any_alive = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                if (update_pending_.load() && active_leases_.empty() && active_gpu_leases_.empty()) {
+                    stop_.store(true);
+                }
                 if (finished_threads_ < static_cast<int>(threads.size())) {
                     any_alive = true;
                 }
@@ -550,6 +553,7 @@ public:
         summary["cpu_jobs"] = cpu_jobs_;
         summary["certified_wins"] = certified_wins_;
         summary["final_csv"] = ckpt_.final_csv_path().string();
+        if (update_pending_.load() && telemetry_) telemetry_->request_update();
         return summary;
     }
 
@@ -578,8 +582,16 @@ private:
         }
     }
 
+    void check_lease_update(const JsonValue& resp) {
+        if (resp["update_required"].as_bool(false) && !update_pending_.exchange(true)) {
+            std::fprintf(stderr, "FamilyForge build %d or newer is required. Finishing active jobs. "
+                         "Install https://github.com/koboshchan/familyforge/releases/latest\n",
+                         static_cast<int>(resp["minimum_build"].as_int(0)));
+        }
+    }
+
     bool try_claim_job_slot() {
-        if (should_stop()) return false;
+        if (should_stop() || update_pending_.load()) return false;
         std::lock_guard<std::mutex> lk(mu_);
         if (args_.max_jobs > 0 && claimed_jobs_ >= args_.max_jobs) return false;
         ++claimed_jobs_;
@@ -680,6 +692,7 @@ private:
         JsonValue resp;
         try {
             resp = gpu_client_.lease_job(plan_.gpu_caps, args_.families, args_.lease_ttl_sec, args_.allow_auto_wave);
+            check_lease_update(resp);
         } catch (...) {
             refund_job_slot();
             throw;
@@ -826,6 +839,7 @@ private:
 
                 if (!fetched.has_value()) {
                     if (!queue.empty()) continue;
+                    if (update_pending_.load()) break;
                     {
                         std::lock_guard<std::mutex> lk(mu_);
                         if (args_.max_jobs > 0 && claimed_jobs_ >= args_.max_jobs) break;
@@ -1192,6 +1206,7 @@ private:
             JsonValue resp;
             try {
                 resp = client_.lease_job(cpu_caps_req, args_.families, args_.lease_ttl_sec, args_.allow_auto_wave);
+                check_lease_update(resp);
             } catch (const std::exception& exc) {
                 refund_job_slot();
                 std::fprintf(stderr, "[cpu-%d] lease retry (%s)\n", slot_id, exc.what());
@@ -1203,6 +1218,7 @@ private:
             const double lease_ms = ms_since(lease_start);
             if (!resp.contains("job") || resp["job"].is_null() || !resp["job"].is_object()) {
                 refund_job_slot();
+                if (update_pending_.load()) break;
                 if (!args_.allow_auto_wave && args_.max_jobs > 0) break;
                 // Only back off locally for older servers that return immediately.
                 if (lease_ms < 500.0) sleep_interruptible(0.5);
@@ -1576,6 +1592,7 @@ private:
     WorkerTelemetry* telemetry_ = nullptr;
 
     std::atomic<bool> stop_{false};
+    std::atomic<bool> update_pending_{false};
     std::mutex mu_;
     std::mutex baseline_reload_mu_;
     std::set<std::string> active_leases_;
@@ -2164,6 +2181,7 @@ int entry_main(int argc, char** argv) {
             hooks.verify_token = [&](const std::string& tok, JsonValue* st) {
                 return verify_token(args.server_url, tok, st);
             };
+            hooks.on_update_required = []() { (void)check_gui_update(true); };
             hooks.start_worker_session = [&](const std::string& tok, std::shared_ptr<WorkerTelemetry> tel) {
                 return start_worker_session(args.server_url, tok, std::move(tel));
             };

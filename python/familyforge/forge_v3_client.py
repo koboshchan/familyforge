@@ -322,6 +322,7 @@ class FamilyForgeV3Client:
             "worker_id": self.worker_id,
             "device_type": self.device_type,
             "version": "v3-python-blob2",
+            "build": 17,
             "capabilities": capabilities or self.capabilities,
             "families": families or [],
             "lease_ttl_sec": lease_ttl_sec,

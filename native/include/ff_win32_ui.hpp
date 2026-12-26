@@ -84,6 +84,8 @@ public:
     void request_logout();
     bool quit_requested() const { return quit_requested_.load(); }
     bool logout_requested() const { return logout_requested_.load(); }
+    void request_update() { update_requested_.store(true); }
+    bool update_requested() const { return update_requested_.load(); }
 
     void on_job_started(int n, const std::string& stage, double main_L, double known_best_L);
     void on_candidate_progress(int n, const std::string& stage, double best_L, double main_L);
@@ -99,6 +101,7 @@ private:
     std::atomic<bool> paused_{false};
     std::atomic<bool> quit_requested_{false};
     std::atomic<bool> logout_requested_{false};
+    std::atomic<bool> update_requested_{false};
     std::atomic<int> target_cpu_threads_{1};
     int max_cpu_threads_ = 1;
     mutable std::mutex pause_mu_;
@@ -164,6 +167,7 @@ bool save_ui_settings(const SavedUiSettings& cfg, const std::filesystem::path& c
 // The callback runs the worker loop on a background thread until `telemetry.quit_requested()`
 // or `telemetry.logout_requested()` triggers stop.
 struct Win32UiAppHooks {
+    std::function<void()> on_update_required;
     std::string server_url;
     std::string initial_token;  // non-empty if --auth-token or env token was supplied
     bool autostart = false;     // if true, begins running immediately; otherwise waits for Start click

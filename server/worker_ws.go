@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -89,7 +90,8 @@ func (s *State) workerSocket(mux http.Handler) http.HandlerFunc {
 			return
 		}
 		ctx, cancel := context.WithCancel(r.Context())
-		session := &workerSession{}
+		build, _ := strconv.Atoi(r.Header.Get("X-Worker-Build"))
+		session := &workerSession{build: build}
 		ctx = context.WithValue(ctx, sessionKey{}, session)
 		connID := s.registerWSConn(principal.TokenID, func() {
 			cancel()
