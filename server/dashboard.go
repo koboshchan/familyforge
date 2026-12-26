@@ -9,6 +9,7 @@ import (
 )
 
 type publicStageCounts struct {
+	Prepared  int `json:"prepared"`
 	Pending   int `json:"pending"`
 	Leased    int `json:"leased"`
 	Completed int `json:"completed"`
@@ -36,14 +37,17 @@ type publicFleetStats struct {
 }
 
 type publicJobStats struct {
-	TotalCompleted    int                           `json:"total_completed"`
-	ActiveLeases      int                           `json:"active_leases"`
-	PendingQueue      int                           `json:"pending_queue"`
-	RefineBufferItems int                           `json:"refine_buffer_items"`
-	TotalRequeues     int                           `json:"total_requeues"`
-	DedupSaved        int64                         `json:"dedup_saved"`
-	AutoWave          bool                          `json:"auto_wave"`
-	Stages            map[string]*publicStageCounts `json:"stages"`
+	RefineReadyGroups   int                           `json:"refine_ready_groups"`
+	RefineWaitingGroups int                           `json:"refine_waiting_groups"`
+	RefineOldestSec     float64                       `json:"refine_oldest_sec"`
+	TotalCompleted      int                           `json:"total_completed"`
+	ActiveLeases        int                           `json:"active_leases"`
+	PendingQueue        int                           `json:"pending_queue"`
+	RefineBufferItems   int                           `json:"refine_buffer_items"`
+	TotalRequeues       int                           `json:"total_requeues"`
+	DedupSaved          int64                         `json:"dedup_saved"`
+	AutoWave            bool                          `json:"auto_wave"`
+	Stages              map[string]*publicStageCounts `json:"stages"`
 }
 
 type publicBestSummary struct {
@@ -143,6 +147,12 @@ func (s *State) handlePublicStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	ready, waiting, oldest := s.refineReadinessLocked(now)
+	for _, stage := range []string{StageSqueezeBroad, StageFamilySearch} {
+		stages[stage].Prepared = s.waves.count(stage)
+		stages[stage].Pending += stages[stage].Prepared
+		pendingQueue += stages[stage].Prepared
+	}
 	refineBatches := s.pendingRefineBatchesLocked()
 	if refineBatches > 0 {
 		stages[StageSqueezeRefine].Pending += refineBatches
@@ -352,14 +362,17 @@ func (s *State) handlePublicStats(w http.ResponseWriter, r *http.Request) {
 			Workers:               publicWorkers,
 		},
 		Jobs: publicJobStats{
-			TotalCompleted:    totalCompleted,
-			ActiveLeases:      activeLeases,
-			PendingQueue:      pendingQueue,
-			RefineBufferItems: s.totalRefineItemsLocked(),
-			TotalRequeues:     s.V2.TotalRequeues,
-			DedupSaved:        s.Dedup.SkippedRefineDups + s.Dedup.SkippedCloseDups,
-			AutoWave:          s.AutoWave,
-			Stages:            stages,
+			TotalCompleted:      totalCompleted,
+			ActiveLeases:        activeLeases,
+			PendingQueue:        pendingQueue,
+			RefineBufferItems:   s.totalRefineItemsLocked(),
+			RefineReadyGroups:   ready,
+			RefineWaitingGroups: waiting,
+			RefineOldestSec:     oldest,
+			TotalRequeues:       s.V2.TotalRequeues,
+			DedupSaved:          s.Dedup.SkippedRefineDups + s.Dedup.SkippedCloseDups,
+			AutoWave:            s.AutoWave,
+			Stages:              stages,
 		},
 		BestCurrent: publicBestCurrent{
 			Summary: bestSummary,
@@ -520,7 +533,9 @@ async function poll() {
 
     document.getElementById('kJobs').textContent = fmtInt(d.jobs.total_completed);
     document.getElementById('kJobsSub').textContent =
-      fmtInt(d.jobs.active_leases) + ' active · ' + fmtInt(d.jobs.pending_queue) + ' queued · buf ' + fmtInt(d.jobs.refine_buffer_items);
+      fmtInt(d.jobs.active_leases) + ' active · ' + fmtInt(d.jobs.pending_queue) + ' queued · refine ' + fmtInt(d.jobs.refine_buffer_items) +
+      ' layouts · ' + fmtInt(d.jobs.refine_ready_groups) + ' groups ready / ' + fmtInt(d.jobs.refine_waiting_groups) +
+      ' waiting · oldest ' + fmtInt(d.jobs.refine_oldest_sec) + 's';
 
     document.getElementById('kUptime').textContent = fmtUptime(d.uptime_sec);
     document.getElementById('kDedup').textContent =
@@ -530,7 +545,8 @@ async function poll() {
     const st = d.jobs.stages || {};
     document.getElementById('tblStages').innerHTML = order.map(k => {
       const x = st[k] || {pending:0,leased:0,completed:0};
-      return '<tr><td><b>' + esc(k) + '</b></td><td class="num">' + fmtInt(x.pending) + '</td><td class="num">' + fmtInt(x.leased) + '</td><td class="num">' + fmtInt(x.completed) + '</td></tr>';
+      const prepared = x.prepared ? ' (' + fmtInt(x.prepared) + ' prepared)' : '';
+      return '<tr><td><b>' + esc(k) + '</b></td><td class="num">' + fmtInt(x.pending) + prepared + '</td><td class="num">' + fmtInt(x.leased) + '</td><td class="num">' + fmtInt(x.completed) + '</td></tr>';
     }).join('');
 
     const ws = d.fleet.workers || [];
@@ -718,7 +734,9 @@ async function refreshStats() {
     document.getElementById('kQueues').innerHTML =
       ['close_certify','squeeze_refine','squeeze_broad','family_search','legacy_v2'].map(k => {
         const s = st[k] || {pending:0,leased:0,completed:0};
-        const extra = k === 'squeeze_refine' ? ' (buf ' + d.queues.refine_buffer_items + ')' : '';
+        const extra = k === 'squeeze_refine' ? ' (' + d.queues.refine_buffer_items +
+          ' layouts, ' + d.queues.refine_ready_groups + ' groups ready / ' + d.queues.refine_waiting_groups +
+          ' waiting, oldest ' + d.queues.refine_oldest_sec + 's)' : s.prepared ? ' (' + s.prepared + ' prepared)' : '';
         return '<div><b>' + k + '</b>: ' + s.pending + ' / ' + s.leased + ' (done ' + s.completed + ')' + extra + '</div>';
       }).join('');
 

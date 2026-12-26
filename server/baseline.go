@@ -513,6 +513,7 @@ func (s *State) ApplyBaselineCSV(sha string, raw []byte, source string) (map[str
 		recs = append(recs, walRecord{Op: "target_set", Target: &cp})
 	}
 	s.Targets = newTargets
+	s.waves.invalidate()
 
 	// Align pending V3 jobs with new main_L and prune any stale close_certify / RefineBuffer items
 	for _, pj := range s.V3Jobs {

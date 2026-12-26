@@ -30,7 +30,7 @@ auto submit_gpu_batch(Submit submit) {
     return submit();
 }
 
-// One serialized GPU report stream. Slow down repeated re-leases even
+// Caller serializes completions. Slow down repeated re-leases even
 // when the scheduler rotates among several failing targets.
 struct ReportWatchdog {
     int failures = 0;

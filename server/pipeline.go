@@ -168,6 +168,8 @@ func (t *timing) add(d time.Duration) {
 }
 
 type pipelineStats struct {
+	PreparedGrants     int        `json:"prepared_grants"`
+	OnDemandGrants     int        `json:"on_demand_grants"`
 	UpdateRequired     int        `json:"update_required"`
 	Family             cpuTimings `json:"family_search"`
 	BroadGrants        int        `json:"broad_grants"`

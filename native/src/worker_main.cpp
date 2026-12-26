@@ -12,6 +12,7 @@
 #endif
 #include "upload_survivors.hpp"
 #include "report_recovery.hpp"
+#include "gpu_report_queue.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -783,7 +784,8 @@ private:
             trace->open(path, std::ios::app);
             if (*trace) *trace << "epoch,stage,n,batch,emitted,fetch,setup,relax,post,wait,loop,upload,report,ok\n";
         }
-        std::future<void> pending_upload;
+        std::mutex completion_mu;
+        detail::GpuReportQueue reports;
         // Two concurrent preparations hide host seed generation and blob I/O.
         std::vector<std::future<std::optional<PrefetchedGpuJob>>> queue;
         auto drain = [&] {
@@ -803,9 +805,7 @@ private:
         try {
             while (!should_stop()) {
                 if (telemetry_ && telemetry_->is_paused()) {
-                    if (pending_upload.valid()) {
-                        pending_upload.get();
-                    }
+                    reports.drain();
                     drain();
                     if (!telemetry_->wait_if_paused(stop_)) break;
                     continue;
@@ -991,9 +991,7 @@ private:
                     if (telemetry_) telemetry_->on_job_aborted(n, stage);
                     untrack_lease(lease_id, true);
                     refund_job_slot();
-                    if (pending_upload.valid()) {
-                        try { pending_upload.get(); } catch (...) {}
-                    }
+                    reports.drain();
 #ifdef _WIN32
                     if (use_out_of_process_cuda(args_.ui_mode)) {
                         cuda_ipc::global_cuda_helper().reset();
@@ -1077,9 +1075,7 @@ private:
                 }
 
                 const auto submit = tick();
-                if (pending_upload.valid()) {
-                    pending_upload.get();
-                }
+                reports.wait_for_slot();
 #ifdef _WIN32
                 // Adaptive residual WDDM breathing gap after the CUDA burst (`done`):
                 // short bursts (<=60ms) already yield 3-5ms during IPC + post-processing, avoiding
@@ -1105,10 +1101,9 @@ private:
 #endif
                 const auto dispatch = tick();
 
-                pending_upload = std::async(
-                    std::launch::async,
+                reports.submit(
                     [this, lease_id, n, fam, stage, L_main, src_note, local_dedup_skip,
-                     tick, trace, start, ready, launch, done, submit, dispatch,
+                     tick, trace, &completion_mu, start, ready, launch, done, submit, dispatch,
                      surv = std::move(survivors), st = std::move(stats)]() mutable {
                         double uploaded = dispatch;
                         bool success = false;
@@ -1140,6 +1135,7 @@ private:
                             if (telemetry_) telemetry_->on_job_aborted(n, stage);
                         }
                         untrack_lease(lease_id, true);
+                        std::unique_lock<std::mutex> completion(completion_mu);
                         if (trace->is_open() && dispatch < 300) {
                             *trace << start << ',' << stage << ',' << n << ',' << st["attempts"].as_int()
                                    << ',' << surv.size() << ',' << ready-start << ',' << launch-ready
@@ -1148,6 +1144,7 @@ private:
                                    << ',' << success << std::endl;
                         }
                         const int delay = report_watchdog_.observe(success);
+                        completion.unlock();
                         if (!success) {
                             refund_job_slot();
                             if (delay) {
@@ -1169,9 +1166,7 @@ private:
                     });
             }
 
-            if (pending_upload.valid()) {
-                pending_upload.get();
-            }
+            reports.drain();
         } catch (const std::exception& exc) {
             std::fprintf(stderr, "[gpu] fatal loop exception: %s\n", exc.what());
         }

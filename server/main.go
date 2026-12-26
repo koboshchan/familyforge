@@ -911,6 +911,7 @@ func main() {
 		return
 	}
 	s.StartBlobGC(*gcInterval)
+	s.startWaveReserve()
 	s.StartFlusher(60 * time.Second)
 	s.StartBaselineWatcher(2 * time.Minute)
 

@@ -1128,9 +1128,9 @@ func (s *State) updateBanditLocked(n int, family string, bestL float64, wallSec 
 	return arm
 }
 
-func (s *State) pickAutoTargetAndFamilyLocked(stage string, caps WorkerCapabilities, famAllow map[string]bool) (*TargetMeta, string, int64) {
+func (s *State) selectWaveLocked(stage string, caps WorkerCapabilities, famAllow map[string]bool, queued map[int]int) (*TargetMeta, string) {
 	if len(s.Targets) == 0 {
-		return nil, "", 0
+		return nil, ""
 	}
 	totalBanditPulls := 1
 	tierPulls := map[string]int{}
@@ -1150,13 +1150,11 @@ func (s *State) pickAutoTargetAndFamilyLocked(stage string, caps WorkerCapabilit
 		if tm == nil || tm.N < caps.MinN || tm.N > caps.MaxN {
 			continue
 		}
-		nScore := tm.BasePriority - 2.6*math.Log1p(float64(tm.CompletedJobs)) - 1.0*float64(tm.WaveCursor)
+		nScore := tm.BasePriority - 2.6*math.Log1p(float64(tm.CompletedJobs)) - float64(tm.WaveCursor+queued[tm.N])
 		// Prefer completing partial same-n GPU batches before spreading six
 		// more layouts over another target. Keep the fairness penalty intact.
-		if stage == StageSqueezeBroad && caps.SplitPool {
-			if count := len(s.RefineBuffer[tm.N]); count > 0 && count < DefaultRefineMinBatch {
-				nScore += 8 * float64(count) / float64(DefaultRefineMinBatch)
-			}
+		if stage == StageSqueezeBroad {
+			nScore += refineFillBonus(caps, len(s.RefineBuffer[tm.N]))
 		}
 		// Intensify near-miss targets & neighbors of recent wins; cool off exact-tie dead targets!
 		if bl, ok := s.BestL[tm.N]; ok && tm.MainL > 0 {
@@ -1250,12 +1248,7 @@ func (s *State) pickAutoTargetAndFamilyLocked(stage string, caps WorkerCapabilit
 		}
 	}
 
-	if bestTM == nil {
-		return nil, "", 0
-	}
-	s.NextAutoSeed++
-	bestTM.WaveCursor++
-	return bestTM, bestFam, s.NextAutoSeed
+	return bestTM, bestFam
 }
 
 func (s *State) canCrossEliteGraftLocked(n int) bool {
@@ -1302,14 +1295,14 @@ func (s *State) leaseV3JobLocked(
 	gap := 0
 	pauseBroad := false
 	if split {
-		gap = s.pendingV3StageCountLocked(StageSqueezeBroad, false) + s.pendingRefineBatchesLocked() -
-			s.pendingV3StageCountLocked(StageCloseCertify, false) - s.pendingV3StageCountLocked(StageFamilySearch, false)
+		closeCount := s.pendingV3StageCountLocked(StageCloseCertify, false)
+		gap = s.poolGapLocked(s.pendingV3StageCountLocked(StageSqueezeBroad, false), closeCount)
 		if caps.Backend == "cpu" {
 			if caps.CPUCores < 1 || s.leasedV3StageCountLocked(StageFamilySearch, workerID)+
 				s.leasedV3StageCountLocked(StageCloseCertify, workerID) >= caps.CPUCores {
 				return nil, nil
 			}
-		} else if gap <= -s.PoolGap && s.pendingV3StageCountLocked(StageCloseCertify, false) > 0 {
+		} else if gap <= -s.PoolGap && closeCount > 0 {
 			pauseBroad = true
 		}
 	}
@@ -1360,60 +1353,24 @@ func (s *State) leaseV3JobLocked(
 
 	// 2. StageSqueezeRefine (aggregate Stage 1 survivors into full FP64 batches; on FP32-dominant GPUs,
 	// interleave at least 2 high-throughput Stage-1 broad batches per Stage-2 refine batch unless buffer is deep)
-	if hasRole(caps.Roles, StageSqueezeRefine) && caps.SupportsFP64 && caps.Backend != "mps" {
-		totalRef := s.totalRefineItemsLocked()
-		isHighFP64 := caps.FP64TFLOPS >= HighFP64ThresholdTFLOP
-		alsoDoesBroad := hasRole(caps.Roles, StageSqueezeBroad)
+	if canRefine(caps) {
 		wi := s.V2.Workers[workerID]
 		broadStreak := 0
 		if wi != nil {
 			broadStreak = wi.GpuBroadStreak
 		}
-		interleaveAllow := isHighFP64 || !alsoDoesBroad || totalRef >= 512 || broadStreak >= 2 ||
-			(s.pendingV3StageCountLocked(StageSqueezeBroad, false) == 0 && !allowAutoWave && !s.AutoWave)
-		canRouteFP64 := isHighFP64 || !hasHighFP64 || totalRef > 1024 || !alsoDoesBroad
-		if totalRef > 0 {
-			maxB := DefaultRefineMaxBatch
-			if b, ok := caps.PreferredBatch[StageSqueezeRefine]; ok && b > 0 {
-				maxB = b
-			} else if caps.Backend == "cpu" {
-				maxB = 12
-			} else if caps.VRAMGB > 0 && caps.VRAMGB < 20 {
-				maxB = 64
-			}
-			minB := DefaultRefineMinBatch
-			if minB > maxB {
-				minB = maxB
-			}
-
+		if totalRef := s.totalRefineItemsLocked(); totalRef > 0 {
+			broadAvailable := ((allowAutoWave || s.AutoWave) && len(s.Targets) > 0) || s.pendingV3StageCountLocked(StageSqueezeBroad, false) > 0
+			policy := newRefinePolicy(caps, broadStreak, totalRef, hasHighFP64, pauseBroad, broadAvailable)
 			bestN := 0
 			bestRefineScore := math.Inf(-1)
 			var oldestOverdue float64
 			for n, items := range s.RefineBuffer {
-				if len(items) == 0 || !inNRange(n) {
+				ageSec := refineAge(items, now)
+				if !policy.ready(n, len(items), ageSec) {
 					continue
 				}
-				oldest := items[0].Enqueued
-				for _, it := range items[1:] {
-					if it.Enqueued > 0 && (oldest == 0 || it.Enqueued < oldest) {
-						oldest = it.Enqueued
-					}
-				}
-				ageSec := 0.0
-				if oldest > 0 {
-					ageSec = float64(now.Unix() - oldest)
-				}
-				// An overdue group can use any compatible device, even when a
-				// dedicated accelerator is online or the broad streak is short.
-				limit := DefaultRefineMaxWaitS
-				// Give a dedicated FP64 accelerator first refusal.
-				if !canRouteFP64 {
-					limit += 4
-				}
-				overdue := ageSec >= limit
-				if !overdue && (pauseBroad || !canRouteFP64 || !interleaveAllow || (len(items) < minB && alsoDoesBroad)) {
-					continue
-				}
+				overdue := ageSec >= policy.deadline
 				mainL := s.mainLForLocked(n)
 				score := float64(len(items))*0.5 + ageSec*0.8
 				if mainL > 0 {
@@ -1434,10 +1391,7 @@ func (s *State) leaseV3JobLocked(
 					wi.GpuBroadStreak = 0
 				}
 				buf := s.RefineBuffer[bestN]
-				take := maxB
-				if take > len(buf) {
-					take = len(buf)
-				}
+				take := policy.take(len(buf), oldestOverdue > 0)
 				// The buffer is ranked by quality. Serve overdue layouts by
 				// arrival time even when the group exceeds one device batch.
 				if oldestOverdue > 0 && len(buf) > take {
@@ -1516,7 +1470,7 @@ func (s *State) leaseV3JobLocked(
 			if len(famAllow) > 0 && !famAllow[j.Family] && j.SeedBlobHash == "" {
 				continue
 			}
-			sc := j.Priority + vramAffinity(j.N)
+			sc := j.Priority + vramAffinity(j.N) + refineFillBonus(caps, len(s.RefineBuffer[j.N]))
 			if j.SeedBlobHash != "" {
 				sc += 25.0 // Always prioritize CPU family_search seed packs!
 			}
@@ -1606,38 +1560,12 @@ func (s *State) leaseV3JobLocked(
 
 		// Auto-wave UCB replenishment when backlog drains
 		if allowAutoWave || s.AutoWave {
-			if tm, fam, seed := s.pickAutoTargetAndFamilyLocked(StageSqueezeBroad, caps, famAllow); tm != nil {
-				j := &V3Job{
-					ID:        fmt.Sprintf("v3_auto_sb_n%04d_%s_s%d", tm.N, fam, seed),
-					Stage:     StageSqueezeBroad,
-					N:         tm.N,
-					Family:    fam,
-					Seed:      seed,
-					BatchSize: 0,
-					Priority:  tm.BasePriority,
-					MainL:     tm.MainL,
-					CreatedAt: now,
-					Status:    "leased",
-					LeaseID:   "ls3_" + randHex(8),
-					WorkerID:  workerID,
-					TokenID:   tokenID,
-					LeasedAt:  now,
-					ExpiresAt: now.Add(time.Duration(ttlSec) * time.Second),
-				}
-				s.V3Jobs[j.ID] = j
-				s.V3JobOrder = append(s.V3JobOrder, j.ID)
+			if j, waveRecs := s.takeWaveLocked(StageSqueezeBroad, workerID, caps, famAllow, now); j != nil {
+				recs = append(recs, waveRecs...)
 				if wi != nil {
 					wi.GpuBroadStreak++
 				}
-				cpT := *tm
-				cpJ := *j
-				sc := s.NextAutoSeed
-				recs = append(recs,
-					walRecord{Op: "target_set", Target: &cpT},
-					walRecord{Op: "counters_set", SeedCur: &sc},
-					walRecord{Op: "v3_job_upsert", V3Job: &cpJ},
-				)
-				return j, recs
+				return leaseExistingV3(j), recs
 			}
 		}
 	}
@@ -1690,35 +1618,9 @@ func (s *State) leaseV3JobLocked(
 			}
 
 			if (allowAutoWave || s.AutoWave) && pendingSeedPacks+leasedFSAll < maxSeedQueue {
-				if tm, fam, seed := s.pickAutoTargetAndFamilyLocked(StageFamilySearch, caps, famAllow); tm != nil {
-					j := &V3Job{
-						ID:        fmt.Sprintf("v3_auto_fs_n%04d_%s_s%d", tm.N, fam, seed),
-						Stage:     StageFamilySearch,
-						N:         tm.N,
-						Family:    fam,
-						Seed:      seed,
-						BatchSize: 64, // 64 diverse pre-screened seeds per CPU pack
-						Priority:  tm.BasePriority,
-						MainL:     tm.MainL,
-						CreatedAt: now,
-						Status:    "leased",
-						LeaseID:   "ls3_" + randHex(8),
-						WorkerID:  workerID,
-						TokenID:   tokenID,
-						LeasedAt:  now,
-						ExpiresAt: now.Add(time.Duration(ttlSec) * time.Second),
-					}
-					s.V3Jobs[j.ID] = j
-					s.V3JobOrder = append(s.V3JobOrder, j.ID)
-					cpT := *tm
-					cpJ := *j
-					sc := s.NextAutoSeed
-					recs = append(recs,
-						walRecord{Op: "target_set", Target: &cpT},
-						walRecord{Op: "counters_set", SeedCur: &sc},
-						walRecord{Op: "v3_job_upsert", V3Job: &cpJ},
-					)
-					return j, recs
+				if j, waveRecs := s.takeWaveLocked(StageFamilySearch, workerID, caps, famAllow, now); j != nil {
+					recs = append(recs, waveRecs...)
+					return leaseExistingV3(j), recs
 				}
 			}
 		}

@@ -132,6 +132,7 @@ type LayoutSample struct {
 }
 
 type WorkerInfo struct {
+	allowAutoWave  bool // most recent GPU lease request, for live readiness
 	session        *workerSession
 	Build          int                 `json:"build,omitempty"`
 	WorkerID       string              `json:"worker_id"`
@@ -293,6 +294,7 @@ type State struct {
 	waiters       []*closeWaiter
 	reserved      map[string]*closeWaiter
 	pipeline      pipelineStats
+	waves         waveReserve
 	V2            V2Store
 
 	// v3 Unified Extensions

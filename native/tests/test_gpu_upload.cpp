@@ -1,5 +1,7 @@
 #include "../src/upload_survivors.hpp"
 #include "../src/report_recovery.hpp"
+#include "../src/gpu_report_queue.hpp"
+#include "ff_cuda.hpp"
 #include <random>
 
 #include <array>
@@ -11,6 +13,55 @@
 #include <thread>
 
 int main() {
+    ff::CudaGPUProfile p;
+    p.backend = "cuda";
+    p.cc_major = 12;
+    p.sm_count = 170;
+    p.vram_gb = 32;
+    p.free_vram_gb = 25;
+    p.use_bf16 = true;
+    auto profile = [&](int n) { return ff::derive_cuda_profile_for_n(p, n); };
+    if (profile(150).stage1_batch != 4096 || profile(151).stage1_batch != 3072 ||
+        profile(500).stage1_batch != 3072 || profile(501).stage1_batch != 2048 ||
+        profile(501).stage2_batch != 96 || profile(501).stage1_steps != 280 ||
+        ff::derive_cuda_profile_for_n(p, 501, 128).stage1_batch != 128) return 1;
+    p.free_vram_gb = 4;
+    if (profile(730).stage1_batch != 1024) return 1;
+    p.free_vram_gb = 10;
+    p.sm_count = 56;
+    if (profile(730).stage1_batch != 1024) return 1;
+    p.cc_major = 8;
+    p.vram_gb = 12;
+    if (profile(334).stage1_batch != 1536 || profile(730).stage1_batch != 768) return 1;
+
+    // Hold all slots, then release the last one. The producer must block
+    // until a completion, and must not wait for the oldest report.
+    using namespace std::chrono_literals;
+    ff::detail::GpuReportQueue queue;
+    std::promise<void> slow, fast;
+    auto blocked = slow.get_future().share();
+    auto last = fast.get_future().share();
+    for (size_t i = 1; i < queue.capacity; ++i)
+        queue.submit([&] { blocked.wait(); });
+    queue.submit([&] { last.wait(); });
+    auto next = std::async(std::launch::async, [&] { queue.submit([] {}); });
+    bool held = next.wait_for(50ms) == std::future_status::timeout;
+    fast.set_value();
+    bool resumed = next.wait_for(5s) == std::future_status::ready;
+    slow.set_value();
+    next.get();
+    queue.drain();
+    if (!held || !resumed) return 1;
+    std::atomic<bool> completed{false};
+    queue.submit([&] { std::this_thread::sleep_for(20ms); completed = true; });
+    queue.submit([] { throw std::runtime_error("failed report"); });
+    try {
+        queue.drain();
+        return 1;
+    } catch (const std::runtime_error&) {
+        if (!completed) return 1;
+    }
+
     std::mt19937 rng(42);
     std::vector<uint8_t> raw(790 * 24);
     for (auto& b : raw) b = static_cast<uint8_t>(rng());

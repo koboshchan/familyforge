@@ -39,7 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Minimal CUDA 12.6 & Static Libraries
+      - name: Install Minimal CUDA 12.8 & Static Libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -48,15 +48,15 @@ jobs:
           sudo dpkg -i /tmp/cuda-keyring.deb
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cuda-nvcc-12-6 cuda-cudart-dev-12-6 cuda-driver-dev-12-6
+            cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-driver-dev-12-8 cuda-cuobjdump-12-8
 
       - name: Configure, Build, and Run CTests
         run: |
-          export PATH="/usr/local/cuda-12.6/bin:$PATH"
+          export PATH="/usr/local/cuda-12.8/bin:$PATH"
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.6/bin/nvcc \
-            '-DCMAKE_CUDA_ARCHITECTURES=75-real;80-real;86-real;89-real;90' \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc \
+            '-DCMAKE_CUDA_ARCHITECTURES=75-real;80-real;86-real;89-real;90;120' \
             -DFF_PORTABLE_BINARY=ON \
             -DFF_STATIC_DEPS=ON
           cmake --build build -j "$(nproc)"
@@ -72,6 +72,8 @@ jobs:
             exit 1
           fi
           strip build/familyforge_v3_native
+          /usr/local/cuda-12.8/bin/cuobjdump -lelf build/familyforge_v3_native > build/cubins.txt
+          grep -E 'sm_120\.cubin' build/cubins.txt
           ./build/familyforge_v3_native --help >/dev/null
           python3 - <<'PY'
           import pathlib, re, sys
@@ -236,21 +238,21 @@ jobs:
         with:
           arch: x64
 
-      - name: Install MPFR/GMP (MSYS2 UCRT64) & Minimal CUDA 12.6
+      - name: Install MPFR/GMP (MSYS2 UCRT64) & Minimal CUDA 12.8
         shell: pwsh
         run: |
           & "C:\msys64\usr\bin\pacman.exe" -Sy --noconfirm --needed `
             mingw-w64-ucrt-x86_64-mpfr mingw-w64-ucrt-x86_64-gmp
           if ($LASTEXITCODE -ne 0) { throw "MSYS2 pacman failed" }
 
-          $cudaUrl = "https://developer.download.nvidia.com/compute/cuda/12.6.3/network_installers/cuda_12.6.3_windows_network.exe"
+          $cudaUrl = "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe"
           curl.exe -fL --retry 3 -o "$env:TEMP\cuda_setup.exe" $cudaUrl
           if ($LASTEXITCODE -ne 0) { throw "CUDA download failed" }
 
-          $proc = Start-Process -FilePath "$env:TEMP\cuda_setup.exe" -ArgumentList "-s nvcc_12.6 cudart_12.6" -Wait -PassThru
+          $proc = Start-Process -FilePath "$env:TEMP\cuda_setup.exe" -ArgumentList "-s nvcc_12.8 cudart_12.8 cuobjdump_12.8" -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "CUDA installer failed with code $($proc.ExitCode)" }
 
-          $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6"
+          $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
           if (-not (Test-Path "$cudaRoot\bin\nvcc.exe")) {
             throw "nvcc.exe not found under $cudaRoot"
           }
@@ -264,7 +266,7 @@ jobs:
           cmake -S native -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             "-DCMAKE_CUDA_COMPILER=$nvcc" `
-            '-DCMAKE_CUDA_ARCHITECTURES=75-real;80-real;86-real;89-real;90' `
+            '-DCMAKE_CUDA_ARCHITECTURES=75-real;80-real;86-real;89-real;90;120' `
             -DFF_PORTABLE_BINARY=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -274,6 +276,11 @@ jobs:
           ctest --test-dir build --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          # Windows GUI delegates CUDA to this CLI helper.
+          $cubins = cuobjdump.exe -lelf .\build\familyforge_v3_native.exe
+          if ($LASTEXITCODE -ne 0 -or !($cubins -match 'sm_120\.cubin')) {
+            throw 'Missing native sm_120 CUDA code in the Windows worker'
+          }
           .\build\familyforge_v3_native.exe --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -422,7 +429,7 @@ jobs:
           ### Downloads
           - **Windows 10/11 (\`x64\`, Desktop GUI + CLI, NVIDIA CUDA + CPU fallback):** \`familyforge-worker-windows-x64-cuda.zip\`
           - **macOS Apple Silicon (\`arm64\`, Desktop GUI + CLI, native Metal GPU + CPU):** \`familyforge-worker-macos-arm64-metal.tar.gz\`
-          - **Linux (\`x86_64\`, NVIDIA CUDA \`sm_75..sm_90+\` + CPU fallback):** \`familyforge-worker-linux-x86_64-cuda.tar.gz\`
+          - **Linux (\`x86_64\`, NVIDIA CUDA \`sm_75..sm_120+\` + CPU fallback):** \`familyforge-worker-linux-x86_64-cuda.tar.gz\`
           - **Checksums:** \`SHA256SUMS.txt\`
 
           ### Onboarding & Personal Worker Tokens

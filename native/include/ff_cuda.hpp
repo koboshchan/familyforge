@@ -91,6 +91,12 @@ inline CudaGPUProfile derive_cuda_profile_for_n(CudaGPUProfile prof, int n, int 
         if (n <= 150) { b1 = 4096; b2 = 192; k = std::min(28, std::max(1, n - 1)); }
         else if (n <= 500) { b1 = 2048; b2 = 128; k = 32; }
         else { b1 = 1024; b2 = 96; k = 32; }
+        // Extra broad waves on large Blackwell GPUs. Keep the original
+        // solver and refine parameters, including under memory pressure.
+        if (prof.backend == "cuda" && prof.cc_major == 12 && prof.sm_count >= 120 &&
+            prof.free_vram_gb >= 8.0 && n > 150) {
+            b1 = n <= 500 ? 3072 : 2048;
+        }
         steps1 = 280; outer2 = 7; iters2 = 44;
     } else if (prof.use_bf16 && prof.vram_gb >= 11.0) {
         if (n <= 150) { b1 = 3072; b2 = 96; k = std::min(28, std::max(1, n - 1)); }

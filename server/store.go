@@ -1029,6 +1029,11 @@ func (s *State) StartFlusher(interval time.Duration) {
 
 func (s *State) Close() {
 	defer s.Blobs.Close()
+	if s.waves.stop != nil {
+		close(s.waves.stop)
+		<-s.waves.done
+		s.waves.stop = nil
+	}
 	if s.stopGC != nil {
 		close(s.stopGC)
 		<-s.gcDone

@@ -152,10 +152,15 @@ func (s *State) handleV3TargetsSeed(w http.ResponseWriter, r *http.Request) {
 
 	if req.EnableAutoWave != nil {
 		s.AutoWave = *req.EnableAutoWave
+		if !s.AutoWave {
+			// Re-register opt-in clients on their next request.
+			clear(s.waves.demand)
+		}
 		aw := s.AutoWave
 		recs = append(recs, walRecord{Op: "counters_set", AutoW: &aw})
 	}
 
+	s.waves.invalidate()
 	s.appendWalBatchLocked(recs...)
 	totalTargets := len(s.Targets)
 	totalV3Jobs := len(s.V3Jobs)
@@ -401,6 +406,9 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 	if req.Version != "" {
 		wi.Version = req.Version
 	}
+	if caps.Backend != "cpu" {
+		wi.allowAutoWave = req.AllowAutoWave
+	}
 	capsCopy := caps
 	if wi.Capabilities != nil && wi.Capabilities.Backend != "cpu" && caps.Backend == "cpu" {
 		merged := *wi.Capabilities
@@ -417,6 +425,7 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 		wi.Capabilities = &capsCopy
 	}
 
+	s.waves.observe(workerID, caps, famAllow, s.AutoWave || req.AllowAutoWave, now)
 	var picked *V3Job
 	var recs []walRecord
 	var reservedID string
@@ -1452,6 +1461,7 @@ func (s *State) handleV3Stats(w http.ResponseWriter, r *http.Request) {
 	s.reclaimExpiredLocked(now)
 
 	type stageCounts struct {
+		Prepared  int `json:"prepared"`
 		Pending   int `json:"pending"`
 		Leased    int `json:"leased"`
 		Completed int `json:"completed"`
@@ -1494,6 +1504,11 @@ func (s *State) handleV3Stats(w http.ResponseWriter, r *http.Request) {
 		case "completed":
 			sc.Completed++
 		}
+	}
+	for _, stage := range []string{StageSqueezeBroad, StageFamilySearch} {
+		stages[stage].Prepared = s.waves.count(stage)
+		stages[stage].Pending += stages[stage].Prepared
+
 	}
 	stages[StageSqueezeRefine].Pending += s.pendingRefineBatchesLocked()
 
@@ -1628,7 +1643,7 @@ func (s *State) handleV3Stats(w http.ResponseWriter, r *http.Request) {
 	}
 
 	refineItems := s.totalRefineItemsLocked()
-	refineGroups := len(s.RefineBuffer)
+	ready, waiting, oldest := s.refineReadinessLocked(now)
 	autoWave := s.AutoWave
 	totalTargets := len(s.Targets)
 	totalRequeues := s.V2.TotalRequeues
@@ -1670,11 +1685,11 @@ func (s *State) handleV3Stats(w http.ResponseWriter, r *http.Request) {
 	baseScore := s.BaselineScore
 	baseUpd := s.BaselineUpdatedAt
 	pipeline := s.pipeline
-	waiting := len(s.waiters)
+	waitingCPU := len(s.waiters)
 	s.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"pipeline": pipeline, "waiting_cpu": waiting,
+		"pipeline": pipeline, "waiting_cpu": waitingCPU,
 		"server_seq": seq,
 		"baseline": map[string]any{
 			"sha":        baseSHA,
@@ -1682,12 +1697,15 @@ func (s *State) handleV3Stats(w http.ResponseWriter, r *http.Request) {
 			"updated_at": baseUpd,
 		},
 		"queues": map[string]any{
-			"stages":               stages,
-			"refine_buffer_items":  refineItems,
-			"refine_buffer_groups": refineGroups,
-			"total_targets":        totalTargets,
-			"total_requeues":       totalRequeues,
-			"auto_wave":            autoWave,
+			"stages":                stages,
+			"refine_buffer_items":   refineItems,
+			"refine_buffer_groups":  ready + waiting,
+			"refine_ready_groups":   ready,
+			"refine_waiting_groups": waiting,
+			"refine_oldest_sec":     oldest,
+			"total_targets":         totalTargets,
+			"total_requeues":        totalRequeues,
+			"auto_wave":             autoWave,
 		},
 		"sweep_summary": map[string]any{
 			"total_targets":       totalTargets,

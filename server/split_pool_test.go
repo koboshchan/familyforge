@@ -99,7 +99,7 @@ func TestSplitPoolPartialBatch(t *testing.T) {
 	caps := WorkerCapabilities{SplitPool: true, Backend: "cuda", MinN: 1, MaxN: 1000}
 	for _, test := range []struct{ items, want int }{{18, 101}, {DefaultRefineMinBatch, 100}} {
 		s.RefineBuffer[101] = make([]CandidateItem, test.items)
-		tm, _, _ := s.pickAutoTargetAndFamilyLocked(StageSqueezeBroad, caps, nil)
+		tm, _ := s.selectWaveLocked(StageSqueezeBroad, caps, nil, nil)
 		if tm == nil || tm.N != test.want {
 			t.Fatalf("items=%d got %+v", test.items, tm)
 		}
