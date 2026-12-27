@@ -817,12 +817,12 @@ std::vector<Layout> make_candidate_batch(int n, int B, double spacing, double ti
 
 int main(int argc, char** argv) {
     bool do_bench = false;
-    bool metal_only_bench = false;
+    bool gpu_only_bench = false;
     std::string dump_csv_dir;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--bench") do_bench = true;
-        else if (a == "--bench-metal") { do_bench = true; metal_only_bench = true; }
+        else if (a == "--bench-gpu" || a == "--bench-metal") { do_bench = true; gpu_only_bench = true; }
         else if (a == "--dump-csv" && i + 1 < argc) dump_csv_dir = argv[++i];
     }
 
@@ -848,6 +848,14 @@ int main(int argc, char** argv) {
 
         auto gpu = relax_stage1_only_cuda(seeds, L_ref, prof, 32, 16, 42ULL);
         auto cpu = relax_stage1_cpu_ref(seeds, L_ref, prof, 32, 16, 42ULL, hw_threads);
+
+        // The same layout can rank highly by both energy and inflated side.
+        FF_CHECK(gpu.orig_indices.size() == 16);
+        bool picked[32] = {};
+        for (int index : gpu.orig_indices) {
+            FF_CHECK(index >= 0 && index < 32 && !picked[index]);
+            picked[index] = true;
+        }
 
         double max_L_diff = 0.0;
         for (int r = 0; r < 16; ++r) {
@@ -922,7 +930,7 @@ int main(int argc, char** argv) {
             max_rel = std::max(max_rel, std::abs(gpu_L[b] - cpu_L[b]) / std::max(1.0, cpu_L[b]));
         }
         double diff_best = std::abs(gpu.L_top[0] - cpu.L_top[0]);
-        std::printf("[Test 3] Stage-2 L-BFGS df64 vs CPU FP64 (n=%d, B=16): L_in=%.6f -> gpu=%.8f cpu=%.8f (best_diff=%.3e, max_rel=%.3e)\n",
+        std::printf("[Test 3] Stage-2 L-BFGS vs CPU FP64 (n=%d, B=16): L_in=%.6f -> gpu=%.8f cpu=%.8f (best_diff=%.3e, max_rel=%.3e)\n",
                     n_test, L_in_best, gpu.L_top[0], cpu.L_top[0], diff_best, max_rel);
         FF_CHECK(gpu.L_top[0] < L_in_best - 1e-3);
         FF_CHECK(diff_best < 1e-3);
@@ -950,7 +958,7 @@ int main(int argc, char** argv) {
             FF_CHECK(sat_max_overlap(gpu.p_top[r]) <= 0.0);
         }
         double diff_best = std::abs(gpu.L_top[0] - cpu.L_top[0]);
-        std::printf("[Test 4] Stage-2 Adam+L-BFGS df64 vs CPU FP64 (n=39, B=16): L_in=%.6f -> gpu=%.8f cpu=%.8f (best_diff=%.3e)\n",
+        std::printf("[Test 4] Stage-2 Adam+L-BFGS vs CPU FP64 (n=39, B=16): L_in=%.6f -> gpu=%.8f cpu=%.8f (best_diff=%.3e)\n",
                     L_in_best, gpu.L_top[0], cpu.L_top[0], diff_best);
         FF_CHECK(gpu.L_top[0] < L_in_best - 1e-2);
         FF_CHECK(diff_best < 2e-3);
@@ -972,7 +980,7 @@ int main(int argc, char** argv) {
         FF_CHECK(s1.batch_size == 8 && s1.top_k == 4 && std::isfinite(s1.L_top[0]));
         auto s2 = relax_stage2_only_cuda(s1.p_top, L_ref, prof);
         FF_CHECK(s2.batch_size == 4 && sat_max_overlap(s2.p_top[0]) <= 0.0 && std::isfinite(s2.L_top[0]));
-        std::printf("[Test 5] Max-n (n=1000) Stage-1 (L=%.6f) + Stage-2 df64 (L=%.6f, max_ov=%.2e) OK\n",
+        std::printf("[Test 5] Max-n (n=1000) Stage-1 (L=%.6f) + Stage-2 (L=%.6f, max_ov=%.2e) OK\n",
                     s1.L_top[0], s2.L_top[0], sat_max_overlap(s2.p_top[0]));
     }
 
@@ -1009,10 +1017,10 @@ int main(int argc, char** argv) {
     }
 
     // -----------------------------------------------------------------------
-    // Optional Benchmark Suite: Metal GPU vs CPU-only (1-thread & all-cores)
+    // Optional Benchmark Suite: GPU vs CPU-only (1-thread & all-cores)
     // -----------------------------------------------------------------------
     if (do_bench) {
-        std::printf("\n=== Benchmark: Apple Metal GPU vs CPU-only (1T & %dT) ===\n", hw_threads);
+        std::printf("\n=== Benchmark: %s GPU (%s) ===\n", prof0.name.c_str(), prof0.backend.c_str());
         struct BenchCase { int n; int B1; int B2; };
         std::vector<BenchCase> cases = {{39, 1024, 64}, {147, 1024, 64}, {500, 512, 32}};
 
@@ -1038,11 +1046,11 @@ int main(int argc, char** argv) {
             auto s2_gpu = relax_stage2_only_cuda(s1_gpu.p_top, L_ref, prof);
             double s2_gpu_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count();
 
-            if (metal_only_bench) {
+            if (gpu_only_bench) {
                 std::printf("\nn=%d (B1=%d x 280 steps, B2=%d x 6x24 ALM+L-BFGS):\n", bc.n, bc.B1, bc.B2);
-                std::printf("  Stage 1 | Metal GPU: %7.1f ms (%6.0f/s, L=%.6f)\n",
+                std::printf("  Stage 1 | GPU: %7.1f ms (%6.0f/s, L=%.6f)\n",
                             s1_gpu_sec * 1e3, bc.B1 / s1_gpu_sec, s1_gpu.L_top[0]);
-                std::printf("  Stage 2 | Metal GPU: %7.1f ms (%6.0f/s, L=%.6f)\n",
+                std::printf("  Stage 2 | GPU: %7.1f ms (%6.0f/s, L=%.6f)\n",
                             s2_gpu_sec * 1e3, bc.B2 / s2_gpu_sec, s2_gpu.L_top[0]);
                 continue;
             }
@@ -1073,11 +1081,11 @@ int main(int argc, char** argv) {
                                    * (static_cast<double>(bc.B2) / B2_1t);
 
             std::printf("\nn=%d (B1=%d x 280 steps, B2=%d x 6x24 ALM+L-BFGS):\n", bc.n, bc.B1, bc.B2);
-            std::printf("  Stage 1 | Metal GPU: %7.1f ms (%6.0f/s, L=%.6f) | CPU %dT: %8.1f ms (%5.0f/s) [%.1fx] | CPU 1T: %9.1f ms (%4.0f/s) [%.1fx]\n",
+            std::printf("  Stage 1 | GPU: %7.1f ms (%6.0f/s, L=%.6f) | CPU %dT: %8.1f ms (%5.0f/s) [%.1fx] | CPU 1T: %9.1f ms (%4.0f/s) [%.1fx]\n",
                         s1_gpu_sec * 1e3, bc.B1 / s1_gpu_sec, s1_gpu.L_top[0],
                         hw_threads, s1_cpu_mt_sec * 1e3, bc.B1 / s1_cpu_mt_sec, s1_cpu_mt_sec / s1_gpu_sec,
                         s1_cpu_1t_sec * 1e3, bc.B1 / s1_cpu_1t_sec, s1_cpu_1t_sec / s1_gpu_sec);
-            std::printf("  Stage 2 | Metal GPU: %7.1f ms (%6.0f/s, L=%.6f) | CPU %dT: %8.1f ms (%5.0f/s, L=%.6f) [%.1fx] | CPU 1T: %9.1f ms (%4.0f/s) [%.1fx]\n",
+            std::printf("  Stage 2 | GPU: %7.1f ms (%6.0f/s, L=%.6f) | CPU %dT: %8.1f ms (%5.0f/s, L=%.6f) [%.1fx] | CPU 1T: %9.1f ms (%4.0f/s) [%.1fx]\n",
                         s2_gpu_sec * 1e3, bc.B2 / s2_gpu_sec, s2_gpu.L_top[0],
                         hw_threads, s2_cpu_mt_sec * 1e3, bc.B2 / s2_cpu_mt_sec, s2_cpu_mt.L_top[0], s2_cpu_mt_sec / s2_gpu_sec,
                         s2_cpu_1t_sec * 1e3, bc.B2 / s2_cpu_1t_sec, s2_cpu_1t_sec / s2_gpu_sec);

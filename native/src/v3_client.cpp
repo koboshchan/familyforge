@@ -26,6 +26,25 @@ std::string lower_trim(std::string s) {
     return s;
 }
 
+// New servers append ordered binary inputs after the lease JSON line.
+// Ordinary replies (including older servers) remain plain JSON.
+JsonValue parse_reply(WorkerReply& reply, std::vector<uint8_t>* inputs = nullptr) {
+    if (reply.gzip) reply.body = gzip_decompress(reply.body.data(), reply.body.size(), 33u << 20);
+    std::string_view text(reinterpret_cast<const char*>(reply.body.data()), reply.body.size());
+    if (inputs) {
+        inputs->clear();
+        auto lf = text.find('\n');
+        if (lf != std::string_view::npos && lf + 1 < text.size()) {
+            auto meta = JsonValue::parse(text.substr(0, lf));
+            if (!meta["gpu_bundle"].as_bool() && !meta["cpu_bundle"].as_bool())
+                throw std::runtime_error("Unexpected lease attachment");
+            inputs->assign(reply.body.begin() + lf + 1, reply.body.end());
+            return meta;
+        }
+    }
+    return JsonValue::parse(text);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -170,10 +189,13 @@ void LocalBlobCache::clear() {
 }
 
 std::optional<std::vector<uint8_t>> LocalBlobCache::get(int n, const std::string& hash) const {
-    std::lock_guard<std::mutex> lk(db_->mu);
-    auto pool = live_.find(n);
-    if (pool == live_.end() || !pool->second.count(hash)) return std::nullopt;
-    auto raw = db_->find(hash);
+    std::optional<std::vector<uint8_t>> raw;
+    {
+        std::lock_guard<std::mutex> lk(db_->mu);
+        auto pool = live_.find(n);
+        if (pool == live_.end() || !pool->second.count(hash)) return std::nullopt;
+        raw = db_->find(hash);
+    }
     if (!raw || sha256_hex(*raw) != hash) return std::nullopt;
     return raw;
 }
@@ -452,7 +474,7 @@ JsonValue FamilyForgeV3Client::request_json(
                 payload ? body_str.size() : 0,
                 t_ms);
             if (resp.status >= 200 && resp.status < 300) {
-                return JsonValue::parse(resp.body_text());
+                return parse_reply(resp);
             }
             if (resp.status >= 400 && resp.status < 500) {
                 throw std::runtime_error("HTTP " + std::to_string(resp.status) + " " + method + " " + path + ": " + resp.body_text());
@@ -526,7 +548,7 @@ JsonValue FamilyForgeV3Client::seed_targets(
     return request_json("POST", "/api/v3/targets/seed", &req);
 }
 
-JsonValue FamilyForgeV3Client::lease_job(
+std::future<WorkerReply> FamilyForgeV3Client::begin_lease(
     const JsonValue& capabilities,
     const std::vector<std::string>& families,
     int lease_ttl_sec,
@@ -544,12 +566,24 @@ JsonValue FamilyForgeV3Client::lease_job(
     req["lease_ttl_sec"] = lease_ttl_sec;
     if (req["capabilities"]["backend"].as_string() == "cpu") {
         req["wait_ms"] = 3000;
+        req["cpu_bundle"] = true;
+    } else {
+        req["gpu_bundle"] = true;
     }
     req["elite_radius"] = 2;
     req["elite_limit"] = 8;
     req["allow_auto_wave"] = allow_auto_wave;
 
-    JsonValue resp = request_json("POST", "/api/v3/lease", &req);
+    const auto body = req.dump();
+    return socket_.request_async("POST", "/api/v3/lease",
+                                 reinterpret_cast<const uint8_t*>(body.data()), body.size(), timeout_ms_);
+}
+
+JsonValue FamilyForgeV3Client::finish_lease(std::future<WorkerReply> pending, std::vector<uint8_t>& inputs) {
+    auto reply = pending.get();
+    if (reply.status < 200 || reply.status >= 300)
+        throw std::runtime_error("Lease HTTP " + std::to_string(reply.status) + ": " + reply.body_text());
+    JsonValue resp = parse_reply(reply, &inputs);
     const auto& job = resp["job"];
     std::string bsha = resp.contains("baseline_sha") ? resp["baseline_sha"].as_string() : "";
     if (job.is_object()) {
@@ -561,6 +595,25 @@ JsonValue FamilyForgeV3Client::lease_job(
             resp["closed_basins"],
             resp["server_seq"].as_int64(0),
             bsha);
+        if (resp.contains("parent_indices")) {
+            // Parents are optional cache fills. Invalid or evicted entries are
+            // fetched by hash when fetch_parent_arrays encounters a miss.
+            const auto& exact = resp["elites"].arr_val;
+            const auto& neighbors = resp["neighbor_elites"].arr_val;
+            size_t pos = 0;
+            for (const auto& index : resp["parent_indices"].arr_val) {
+                const auto i = static_cast<size_t>(index.as_int(-1));
+                if (i >= exact.size() + neighbors.size()) break;
+                const auto& meta = i < exact.size() ? exact[i] : neighbors[i - exact.size()];
+                const int n = meta["n"].as_int();
+                if (n < 1 || n > 1000 || inputs.size() - pos < static_cast<size_t>(n) * 24) break;
+                const size_t end = pos + n * 24;
+                mirror_.parents().put(n, meta["blob_hash"].as_string(),
+                                      {inputs.begin() + pos, inputs.begin() + end});
+                pos = end;
+            }
+            inputs.clear();
+        }
     } else if (!bsha.empty()) {
         mirror_.set_baseline_sha(bsha);
     }
@@ -625,7 +678,7 @@ std::string FamilyForgeV3Client::upload_blob(
     if (!ok) {
         throw std::runtime_error("upload_blob failed after retries: " + last_err);
     }
-    auto out = JsonValue::parse(resp.body_text());
+    auto out = parse_reply(resp);
     std::string srv_hash = out["blob_hash"].as_string();
     if (srv_hash != blob_hash) throw std::runtime_error("Uploaded blob SHA-256 mismatch");
     return srv_hash;
@@ -664,7 +717,7 @@ std::vector<uint8_t> FamilyForgeV3Client::get_blob(const std::string& blob_hash)
 
     std::vector<uint8_t> raw;
     if (resp.gzip) {
-        raw = gzip_decompress(resp.body.data(), resp.body.size());
+        raw = gzip_decompress(resp.body.data(), resp.body.size(), 32u << 20);
     } else {
         raw = std::move(resp.body);
     }
@@ -716,19 +769,32 @@ std::vector<Layout> FamilyForgeV3Client::fetch_parent_arrays(int n, const JsonVa
     }
     if (wanted.empty()) return {};
 
+    // Only cache misses need network concurrency. Preserve parent order
+    // across cache hits, lease attachments and individual downloads.
     std::vector<std::optional<Layout>> decoded(wanted.size());
+    std::vector<size_t> missing;
+    for (size_t i = 0; i < wanted.size(); ++i) {
+        const auto& parent = wanted[i];
+        if (auto raw = mirror_.parents().get(parent.en, parent.bh)) {
+            try {
+                decoded[i] = decode_f64_layout(raw->data(), raw->size(), parent.en);
+            } catch (const std::exception&) {}
+        } else {
+            missing.push_back(i);
+        }
+    }
     detail::upload_survivors(
-        wanted.size(),
-        [&](size_t i) {
+        missing.size(),
+        [&](size_t j) {
+            const size_t i = missing[j];
             try {
                 const auto& parent = wanted[i];
-                auto cached = mirror_.parents().get(parent.en, parent.bh);
-                auto raw = cached ? std::move(*cached) : get_blob(parent.bh);
+                auto raw = get_blob(parent.bh);
                 decoded[i] = decode_f64_layout(raw.data(), raw.size(), parent.en);
-                if (!cached) mirror_.parents().put(parent.en, parent.bh, raw);
+                mirror_.parents().put(parent.en, parent.bh, raw);
             } catch (...) {}
         },
-        std::min<size_t>(8, wanted.size()));
+        8);
 
     std::vector<Layout> out;
     out.reserve(wanted.size());
@@ -806,7 +872,9 @@ JsonValue FamilyForgeV3Client::report_job(
     bool complete,
     const std::string& seed_blob_hash,
     int seed_count,
-    double seed_best_L) {
+    double seed_best_L,
+    const std::vector<uint8_t>& layouts,
+    const std::function<void()>& after_enqueue) {
     JsonValue req = JsonValue::object();
     req["lease_id"] = lease_id;
     req["worker_id"] = worker_id_;
@@ -819,7 +887,25 @@ JsonValue FamilyForgeV3Client::report_job(
     if (seed_best_L > 0.0) req["seed_best_L"] = seed_best_L;
     req["candidates"] = candidates;
     req["stats"] = stats;
-    return request_json("POST", "/api/v3/report", &req);
+    if (layouts.empty()) return request_json("POST", "/api/v3/report", &req);
+
+    auto line = req.dump();
+    std::vector<uint8_t> body;
+    body.reserve(line.size() + 1 + layouts.size());
+    body.insert(body.end(), line.begin(), line.end());
+    body.push_back('\n');
+    body.insert(body.end(), layouts.begin(), layouts.end());
+    const auto gz = detail::upload_wrapper(body, true);
+    const auto& wire = gz.empty() ? body : gz;
+    // The whole report may already have committed if the reply was lost.
+    const bool cpu = stage == "close_certify" || stage == "family_search";
+    auto pending = socket_.request_async("POST", cpu ? "/api/v3/cpu-report" : "/api/v3/gpu-report",
+                                         wire.data(), wire.size(), timeout_ms_);
+    if (after_enqueue) after_enqueue();
+    auto reply = pending.get();
+    if (reply.status < 200 || reply.status >= 300)
+        throw std::runtime_error("Bundled report HTTP " + std::to_string(reply.status) + ": " + reply.body_text());
+    return parse_reply(reply);
 }
 
 JsonValue FamilyForgeV3Client::sync_once(int wait_sec) {

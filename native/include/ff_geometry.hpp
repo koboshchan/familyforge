@@ -80,13 +80,12 @@ struct SpatialGrid2D {
                     int nx = cx + dx;
                     if (nx < 0 || nx >= gx) continue;
                     int j = head[ny * gx + nx];
-                    while (j >= 0) {
-                        if (j > i) {
-                            double ddx = p[j].x - p[i].x;
-                            double ddy = p[j].y - p[i].y;
-                            if (ddx * ddx + ddy * ddy <= cut2) {
-                                fn(i, j);
-                            }
+                    // build() prepends increasing indices, so each chain is descending.
+                    while (j > i) {
+                        double ddx = p[j].x - p[i].x;
+                        double ddy = p[j].y - p[i].y;
+                        if (ddx * ddx + ddy * ddy <= cut2) {
+                            fn(i, j);
                         }
                         j = next[j];
                     }

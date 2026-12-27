@@ -20,6 +20,8 @@ struct WitnessBox {
     double best_oy = 0.0;
 };
 
+constexpr double crop_endpoint_eps = 1e-13;
+
 WitnessBox witness_box_2d(const Layout& q, const std::vector<double>& h, double T) {
     const int n = static_cast<int>(q.size());
     std::vector<double> xl, xh, yl, yh;
@@ -30,7 +32,7 @@ WitnessBox witness_box_2d(const Layout& q, const std::vector<double>& h, double 
         double x1 = q[i].x - h[i];
         double y0 = q[i].y + h[i] - T;
         double y1 = q[i].y - h[i];
-        if (x0 <= x1 + 1e-13 && y0 <= y1 + 1e-13) {
+        if (x0 <= x1 + crop_endpoint_eps && y0 <= y1 + crop_endpoint_eps) {
             xl.push_back(x0);
             xh.push_back(std::max(x0, x1));
             yl.push_back(y0);
@@ -682,22 +684,48 @@ Layout drop_excess_smart(const Layout& q, int excess) {
 std::optional<std::pair<Layout, double>> compact_k_subset(const Layout& q, int k, int bisection_iters) {
     const int n = static_cast<int>(q.size());
     if (n < k || k <= 0) return std::nullopt;
-    auto [q_box, L_full] = box_0L(q);
+    auto boxed = box_0L(q);
+    auto& q_box = boxed.first;
+    const double L_full = boxed.second;
     if (n == k) return std::make_pair(std::move(q_box), L_full);
 
-    std::vector<double> h(n), two_h(n);
+    std::vector<double> h(n), edges(n);
     for (int i = 0; i < n; ++i) {
         h[i] = half_extent(q_box[i].a);
-        two_h[i] = 2.0 * h[i];
+        edges[i] = 2.0 * h[i];
     }
-    std::nth_element(two_h.begin(), two_h.begin() + (k - 1), two_h.end());
-    double lo = std::max(two_h[k - 1], std::sqrt(static_cast<double>(k)) * 0.85);
+    std::nth_element(edges.begin(), edges.begin() + (k - 1), edges.end());
+    double lo = std::max(edges[k - 1], std::sqrt(static_cast<double>(k)) * 0.85);
     double hi = L_full;
+
+    // A crop containing k squares cannot start beyond the kth largest
+    // left/bottom edge. These bounds do not depend on the trial side.
+    auto origin_limit = [&](double Pose::*axis) {
+        for (int i = 0; i < n; ++i) edges[i] = q_box[i].*axis - h[i];
+        std::nth_element(edges.begin(), edges.begin() + (n - k), edges.end());
+        return edges[n - k];
+    };
+    const double ox = origin_limit(&Pose::x);
+    const double oy = origin_limit(&Pose::y);
+    auto fits = [&](double side) {
+        int outside = 0, inside = 0;
+        for (int i = 0; i < n; ++i) {
+            const double x0 = q_box[i].x + h[i] - side;
+            const double y0 = q_box[i].y + h[i] - side;
+            // Include the sweep's endpoint tolerance when ruling out a square.
+            if (x0 > ox + crop_endpoint_eps || y0 > oy + crop_endpoint_eps) {
+                if (++outside > n - k) return false;
+            } else if (x0 <= ox && y0 <= oy && ox <= q_box[i].x - h[i] && oy <= q_box[i].y - h[i]) {
+                if (++inside >= k) return true;
+            }
+        }
+        // The independently bounded axes need not give a joint witness.
+        return witness_box_2d(q_box, h, side).best_cnt >= k;
+    };
 
     for (int it = 0; it < bisection_iters; ++it) {
         double mid = 0.5 * (lo + hi);
-        WitnessBox wb = witness_box_2d(q_box, h, mid);
-        if (wb.ok && wb.best_cnt >= k) hi = mid;
+        if (fits(mid)) hi = mid;
         else lo = mid;
     }
 

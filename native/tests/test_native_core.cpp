@@ -72,6 +72,8 @@ int main() {
     grid15_rattler[14].x += 0.23;
     FF_CHECK(layout_basin_hash(grid15) == "axis_wall_n0015_k04");
     FF_CHECK(layout_basin_hash(grid15_rattler) == "axis_wall_n0015_k04");
+    Layout tilted = {{-10.05, 0, 0.12}, {0, 0, 0}, {10.05, 0, -0.12}};
+    FF_CHECK(layout_basin_hash(tilted) == sha256_hex("3|0.00,10.05,10.05|0.00,0.12,0.12").substr(0, 20));
 
     // 5. Certifier & integrated C++ official checker (MPFR+GMP when available) on synthetic feasible packing
     Layout p26 = make_tilted_fixture(26, 1.05, 0.12);
@@ -139,6 +141,24 @@ int main() {
     with_outliers.push_back({8.5, 1.5, 0.2});
     auto comp9 = compact_k_subset(with_outliers, 9);
     FF_CHECK(comp9.has_value() && comp9->first.size() == 9 && std::abs(comp9->second - 3.0) < 1e-5);
+
+    // The largest possible x and y origins come from different clusters.
+    // A feasible crop still exists away from that corner.
+    Layout split = {{0, 4, 0}, {1, 4, 0}, {4, 0, 0}, {4, 1, 0}};
+    auto comp2 = compact_k_subset(split, 2);
+    FF_CHECK(comp2 && comp2->first.size() == 2 && std::abs(comp2->second - 2.0) < 1e-8);
+
+    // Interleave indices across grid cells and compare every pair to brute force.
+    SpatialGrid2D grid;
+    Layout points = {{0, 0, 0}, {1.6, 0, 0}, {0.6, 0, 0}, {1.7, 0, 0}, {0.9, 0, 0}};
+    grid.build(points);
+    int visits[5][5] = {};
+    grid.for_each_close_pair(points, 1.4, [&](int i, int j) { ++visits[i][j]; });
+    for (int i = 0; i < 5; ++i) {
+        for (int j = 0; j < 5; ++j) {
+            FF_CHECK(visits[i][j] == (i < j && std::abs(points[i].x - points[j].x) <= 1.4));
+        }
+    }
 
     auto ab_m = konig_mis_merge(core3x3, with_outliers, 0.015);
     FF_CHECK(ab_m.size() >= 9);

@@ -67,7 +67,7 @@ struct WorkerSocket::Impl {
         while (base.back() == '/') base.pop_back();
         url = base + "/api/v3/ws";
         for (auto& h : {"Authorization: Bearer " + token, "X-Worker-ID: " + worker_id,
-                        "X-Worker-Build: " + std::to_string(FF_WORKER_BUILD)}) {
+                        std::string("X-Worker-Gzip: 1"), "X-Worker-Build: " + std::to_string(FF_WORKER_BUILD)}) {
             if (h.find_first_of("\r\n") != std::string::npos) throw std::invalid_argument("Invalid worker header");
             auto* list = curl_slist_append(headers.get(), h.c_str());
             if (!list) throw std::bad_alloc();
@@ -149,6 +149,9 @@ struct WorkerSocket::Impl {
             if (frame->flags & (CURLWS_PONG | CURLWS_PING)) continue;
             if (!(frame->flags & CURLWS_BINARY) || message.size() + n > max_message)
                 throw std::runtime_error("Invalid WebSocket reply");
+            if (frame->bytesleft < 0 || static_cast<uint64_t>(frame->bytesleft) > max_message - message.size() - n)
+                throw std::runtime_error("Oversized WebSocket frame");
+            if (message.empty()) message.reserve(n + static_cast<size_t>(frame->bytesleft));
             message.insert(message.end(), buf, buf + n);
             if (frame->bytesleft || (frame->flags & CURLWS_CONT)) continue;
 
@@ -176,7 +179,7 @@ struct WorkerSocket::Impl {
             if (rc == CURLE_AGAIN) return;
             check(rc);
             if (call.offset < call.data.size()) return;
-            call.data.clear();
+            std::vector<uint8_t>().swap(call.data);
             waiting.emplace(call.id, std::move(sending.front()));
             sending.pop_front();
         }
@@ -263,6 +266,11 @@ WorkerSocket::~WorkerSocket() = default;
 
 WorkerReply WorkerSocket::request(const std::string& method, const std::string& path,
                                   const uint8_t* body, size_t length, int timeout_ms) {
+    return request_async(method, path, body, length, timeout_ms).get();
+}
+
+std::future<WorkerReply> WorkerSocket::request_async(const std::string& method, const std::string& path,
+                                                      const uint8_t* body, size_t length, int timeout_ms) {
     auto call = std::make_shared<Call>();
     call->id = impl_->next_id++;
     call->deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -276,7 +284,7 @@ WorkerReply WorkerSocket::request(const std::string& method, const std::string& 
         impl_->incoming.push_back(call);
     }
     curl_multi_wakeup(impl_->poller.get());
-    return result.get();
+    return result;
 }
 
 void WorkerSocket::disconnect() {

@@ -238,11 +238,17 @@ func (s *State) pruneBasinsForNLocked(n, maxPerN int) int {
 		}
 		return list[i].UpdatedAt.After(list[j].UpdatedAt)
 	})
-	dropped := len(bm) - maxPerN
 	kept := make(map[string]*BasinRecord, maxPerN)
-	for i := 0; i < maxPerN && i < len(list); i++ {
-		kept[list[i].GraphHash] = list[i]
+	for i, br := range list {
+		if i < maxPerN {
+			kept[br.GraphHash] = br
+		} else if isClosedBasin(br.Status) {
+			s.Dedup.ClosedBasins--
+		}
 	}
+	// Account for evictions here instead of recounting every target under the lock.
+	dropped := len(bm) - len(kept)
+	s.Dedup.TotalBasins -= int64(dropped)
 	s.Basins[n] = kept
 	return dropped
 }
@@ -251,9 +257,6 @@ func (s *State) pruneAllBasinsLocked(maxPerN int) int {
 	totalDropped := 0
 	for n := range s.Basins {
 		totalDropped += s.pruneBasinsForNLocked(n, maxPerN)
-	}
-	if totalDropped > 0 {
-		s.recomputeDedupCountsLocked()
 	}
 	return totalDropped
 }
@@ -433,7 +436,7 @@ func (s *State) recomputeDedupCountsLocked() {
 	for _, m := range s.Basins {
 		for _, br := range m {
 			total++
-			if br.Status == BasinClosed || br.Status == BasinCertified {
+			if isClosedBasin(br.Status) {
 				closed++
 			}
 		}

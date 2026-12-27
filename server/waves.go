@@ -135,7 +135,8 @@ func (s *State) refillOneLocked(now time.Time) bool {
 		goal := broadAhead
 		if key.stage == StageFamilySearch {
 			goal = min(32, max(2, 2*gpus))
-			goal -= s.pendingV3StageCountLocked(StageSqueezeBroad, true) + s.leasedV3StageCountLocked(StageFamilySearch, "")
+			q := s.queueCountsLocked("")
+			goal -= q.pendingSeeds + q.leasedFamily
 			goal = max(0, goal)
 		}
 		if len(d.jobs) >= goal {

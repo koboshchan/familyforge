@@ -839,6 +839,8 @@ func (s *State) buildMux() *http.ServeMux {
 		m.HandleFunc("/api/v3/sync", s.handleV3Sync)
 		m.HandleFunc("/api/v3/stats", s.handleV3Stats)
 	}
+	workerMux.HandleFunc("/api/v3/gpu-report", s.handleV3Report)
+	workerMux.HandleFunc("/api/v3/cpu-report", s.handleV3Report)
 	mux.HandleFunc("/api/v3/ws", s.workerSocket(workerMux))
 	mux.HandleFunc("/api/v3/events", s.handleV3SSE)
 	mux.HandleFunc("/api/v3/elites", s.handleV3Elites)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <string>
 #include <vector>
@@ -21,6 +22,8 @@ public:
     WorkerSocket(std::string url, const std::string& token, const std::string& worker_id);
     ~WorkerSocket();
 
+    std::future<WorkerReply> request_async(const std::string& method, const std::string& path,
+                                           const uint8_t* body, size_t length, int timeout_ms);
     WorkerReply request(const std::string& method, const std::string& path,
                         const uint8_t* body, size_t length, int timeout_ms);
 
