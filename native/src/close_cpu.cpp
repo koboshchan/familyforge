@@ -924,23 +924,23 @@ SparseLPResult solve_sparse_box_lp_ipm(
                         const std::vector<double>& d_zu,
                         double tau) -> std::pair<double, double> {
         double ap = 1.0, ad = 1.0;
+        // A positive slack only limits the step when it would reach the
+        // boundary at the current limit. Include equality for rounded products.
+        auto limit = [tau](double& step, double slack, double direction) {
+            const double bound = -tau * slack;
+            if (direction * step <= bound)
+                step = std::min(step, bound / direction);
+        };
         for (int i = 0; i < m; ++i) {
-            if (d_s[i] < 0.0) ap = std::min(ap, -tau * s[i] / d_s[i]);
-            if (d_y[i] < 0.0) ad = std::min(ad, -tau * y[i] / d_y[i]);
+            limit(ap, s[i], d_s[i]);
+            limit(ad, y[i], d_y[i]);
         }
-        if (all_bounded) {
-            for (int j = 0; j < nv; ++j) {
-                if (d_x[j] < 0.0) ap = std::min(ap, -tau * vl[j] / d_x[j]);
-                else if (d_x[j] > 0.0) ap = std::min(ap, tau * vu[j] / d_x[j]);
-                if (d_zl[j] < 0.0) ad = std::min(ad, -tau * zl[j] / d_zl[j]);
-                if (d_zu[j] < 0.0) ad = std::min(ad, -tau * zu[j] / d_zu[j]);
-            }
-        } else {
-            for (int j = 0; j < nv; ++j) {
-                if (d_x[j] < 0.0) ap = std::min(ap, -tau * vl[j] / d_x[j]);
-                if (has_ub[j] && d_x[j] > 0.0) ap = std::min(ap, tau * vu[j] / d_x[j]);
-                if (d_zl[j] < 0.0) ad = std::min(ad, -tau * zl[j] / d_zl[j]);
-                if (has_ub[j] && d_zu[j] < 0.0) ad = std::min(ad, -tau * zu[j] / d_zu[j]);
+        for (int j = 0; j < nv; ++j) {
+            limit(ap, vl[j], d_x[j]);
+            limit(ad, zl[j], d_zl[j]);
+            if (all_bounded || has_ub[j]) {
+                limit(ap, vu[j], -d_x[j]);
+                limit(ad, zu[j], d_zu[j]);
             }
         }
         return {std::clamp(ap, 0.0, 1.0), std::clamp(ad, 0.0, 1.0)};

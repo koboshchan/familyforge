@@ -11,11 +11,26 @@ int main() {
     std::mt19937 rng(42);
     // Unsorted CSR, explicit zeros, isolated columns, and varying fill.
     // Include a system beyond the old dense cutoff.
-    for (int n : {1, 7, 28, 150, 5001}) {
+    constexpr int grid_variables = 3 * 4 * 4;
+    for (int n : {1, 7, 28, 150, 5001, grid_variables}) {
         std::vector<int> ptr{0}, col;
         std::vector<double> val;
         const int m = 2 * n;
         for (int i = 0; i < m; ++i) {
+            if (n == grid_variables) {
+                // Each contact couples the x, y and angle of two grid neighbors.
+                const int edge = i % 12;
+                const int a = (i / 12) % 2 ? edge : edge + edge / 3;
+                const int b = a + ((i / 12) % 2 ? 4 : 1);
+                for (int square : {a, b}) {
+                    for (int axis = 0; axis < 3; ++axis) {
+                        col.push_back(3 * square + axis);
+                        val.push_back(0.001 * (rng() % 2001) - 1.0);
+                    }
+                }
+                ptr.push_back(static_cast<int>(val.size()));
+                continue;
+            }
             int width = std::min(n, 1 + static_cast<int>(rng() % 7));
             int base = static_cast<int>(rng() % n);
             for (int j = 0; j < width; ++j) {
