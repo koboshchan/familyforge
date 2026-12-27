@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <memory>
 #include <optional>
@@ -102,11 +103,12 @@ public:
         bool replace_targets = false,
         bool replace_jobs = false);
 
-    JsonValue lease_job(
+    std::future<WorkerReply> begin_lease(
         const JsonValue& capabilities,
         const std::vector<std::string>& families,
         int lease_ttl_sec = 600,
         bool allow_auto_wave = true);
+    JsonValue finish_lease(std::future<WorkerReply> pending, std::vector<uint8_t>& inputs);
 
     JsonValue heartbeat(const std::string& lease_id, int extend_sec = 600);
     bool release_lease(const std::string& lease_id);
@@ -134,7 +136,9 @@ public:
         bool complete = true,
         const std::string& seed_blob_hash = "",
         int seed_count = 0,
-        double seed_best_L = 0.0);
+        double seed_best_L = 0.0,
+        const std::vector<uint8_t>& layouts = {},
+        const std::function<void()>& after_enqueue = {});
 
     JsonValue sync_once(int wait_sec = 0);
     void start_background_sync(int wait_sec = 10);

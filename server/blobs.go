@@ -92,30 +92,41 @@ func (bs *BlobStore) cachePut(hash string, raw []byte) {
 
 // MaybeGunzip decompresses data if it starts with the gzip magic header (0x1f, 0x8b).
 func MaybeGunzip(data []byte) ([]byte, error) {
+	return maybeGunzipLimit(data, MaxBlobBytes)
+}
+
+func maybeGunzipLimit(data []byte, limit int) ([]byte, error) {
 	if len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b {
 		zr, err := gzip.NewReader(bytes.NewReader(data))
 		if err != nil {
 			return nil, fmt.Errorf("gzip header invalid: %w", err)
 		}
 		defer zr.Close()
-		out, err := io.ReadAll(io.LimitReader(zr, MaxBlobBytes+1))
+		out, err := io.ReadAll(io.LimitReader(zr, int64(limit)+1))
 		if err != nil {
 			return nil, fmt.Errorf("gzip decompress failed: %w", err)
 		}
-		if len(out) > MaxBlobBytes {
-			return nil, fmt.Errorf("decompressed blob exceeds %d bytes", MaxBlobBytes)
+		if len(out) > limit {
+			return nil, fmt.Errorf("decompressed blob exceeds %d bytes", limit)
 		}
 		return out, nil
 	}
 	return data, nil
 }
 
+var gzipWriters = sync.Pool{New: func() any {
+	zw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+	return zw
+}}
+
 func GzipBytes(raw []byte) ([]byte, error) {
 	var buf bytes.Buffer
-	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
-	if err != nil {
-		return nil, err
-	}
+	zw := gzipWriters.Get().(*gzip.Writer)
+	zw.Reset(&buf)
+	defer func() {
+		zw.Reset(io.Discard)
+		gzipWriters.Put(zw)
+	}()
 	if _, err := zw.Write(raw); err != nil {
 		_ = zw.Close()
 		return nil, err
@@ -137,25 +148,40 @@ func (bs *BlobStore) Put(raw []byte) (string, error) {
 	sum := sha256.Sum256(raw)
 	hash := hex.EncodeToString(sum[:])
 
-	if bs.db == nil {
-		bs.cachePut(hash, raw)
-		return hash, nil
-	}
-	req := blobWrite{hash, raw, make(chan error, 1)}
-	bs.batchMu.Lock()
-	bs.writes = append(bs.writes, req)
-	leader := len(bs.writes) == 1
-	bs.batchMu.Unlock()
-	if leader {
-		bs.submit()
-	}
-	if err := <-req.done; err != nil {
+	if err := bs.putVerified([]blobWrite{{hash: hash, raw: raw}}); err != nil {
 		return "", err
 	}
 	return hash, nil
 }
 
+// putVerified takes complete, checksum-verified blobs. Enqueue the entire
+// report together so its survivors commit in one SQLite transaction.
+func (bs *BlobStore) putVerified(batch []blobWrite) error {
+	if bs.db == nil {
+		for _, w := range batch {
+			bs.cachePut(w.hash, w.raw)
+		}
+		return nil
+	}
+	done := make(chan error, 1)
+	batch[len(batch)-1].done = done
+	bs.batchMu.Lock()
+	leader := len(bs.writes) == 0
+	bs.writes = append(bs.writes, batch...)
+	bs.batchMu.Unlock()
+	if leader {
+		bs.submit()
+	}
+	return <-done
+}
+
 func (bs *BlobStore) Get(hash string) ([]byte, error) {
+	data, err := bs.readBlob(hash)
+	return bytes.Clone(data), err
+}
+
+// readBlob may return shared cache storage. Callers must never modify it.
+func (bs *BlobStore) readBlob(hash string) ([]byte, error) {
 	hash = strings.ToLower(strings.TrimSpace(hash))
 	if !isValidHexHash(hash) {
 		return nil, fmt.Errorf("invalid blob hash")
@@ -182,7 +208,7 @@ func (bs *BlobStore) Get(hash string) ([]byte, error) {
 		bs.cachePut(hash, data)
 	}
 	bs.touch(hash)
-	return bytes.Clone(data), nil
+	return data, nil
 }
 
 func (bs *BlobStore) Has(hash string) bool {

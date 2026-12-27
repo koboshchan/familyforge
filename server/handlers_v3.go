@@ -177,6 +177,8 @@ func (s *State) handleV3TargetsSeed(w http.ResponseWriter, r *http.Request) {
 }
 
 type V3LeaseRequest struct {
+	CPUBundle     bool                `json:"cpu_bundle,omitempty"`
+	GPUBundle     bool                `json:"gpu_bundle,omitempty"`
 	Build         int                 `json:"build"`
 	WaitMS        int                 `json:"wait_ms,omitempty"`
 	WorkerID      string              `json:"worker_id"`
@@ -581,9 +583,13 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 	if p.Role == RoleWorker && len(baseSHA) > 8 {
 		baseSHA = baseSHA[:8]
 	}
+	var parents []leaseParent
+	if req.CPUBundle && session != nil && jobOut.Stage == StageFamilySearch {
+		parents = session.newParentsLocked(exact, nbrs)
+	}
 	s.Unlock()
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"job":             jobOut,
 		"lease_ttl_sec":   ttl,
 		"lease_id":        jobOut.LeaseID,
@@ -596,7 +602,36 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 		"reclaimed":       reclaimed,
 		"server_seq":      seq,
 		"baseline_sha":    baseSHA,
-	})
+	}
+	// Attach only granted blobs. Keep storage I/O outside State.Lock.
+	var inputs []byte
+	if session != nil {
+		switch {
+		case req.GPUBundle && (jobOut.Stage == StageSqueezeBroad || jobOut.Stage == StageSqueezeRefine):
+			resp["gpu_bundle"] = true
+			inputs = s.leaseInputs(jobOut)
+		case req.CPUBundle && jobOut.Stage == StageCloseCertify:
+			resp["cpu_bundle"] = true
+			inputs = s.leaseInputs(jobOut)
+		case req.CPUBundle && jobOut.Stage == StageFamilySearch:
+			resp["cpu_bundle"] = true
+			var indices []int
+			for _, parent := range parents {
+				raw, err := s.Blobs.readBlob(parent.hash)
+				if err == nil && len(raw) == parent.n*24 {
+					indices = append(indices, parent.index)
+					inputs = append(inputs, raw...)
+				}
+			}
+			if len(indices) > 0 {
+				resp["parent_indices"] = indices
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+	if len(inputs) > 0 {
+		_, _ = w.Write(inputs)
+	}
 }
 
 func (s *State) handleV3Heartbeat(w http.ResponseWriter, r *http.Request) {
@@ -875,7 +910,14 @@ func (s *State) handleV3Report(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req V3ReportRequest
-	if err := readJSON(w, r, &req); err != nil {
+	bundled := r.URL.Path == "/api/v3/gpu-report" || r.URL.Path == "/api/v3/cpu-report"
+	var jobID string
+	if bundled {
+		jobID, ok = s.readBundledReport(w, r, p, &req)
+		if !ok {
+			return
+		}
+	} else if err := readJSON(w, r, &req); err != nil {
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -887,14 +929,17 @@ func (s *State) handleV3Report(w http.ResponseWriter, r *http.Request) {
 	if workerID == "" {
 		workerID = p.WorkerID
 	}
-	if req.SeedBlobHash != "" && !s.Blobs.Has(req.SeedBlobHash) {
+	if !bundled && req.SeedBlobHash != "" && !s.Blobs.Has(req.SeedBlobHash) {
 		http.Error(w, "seed_blob_hash not found on server", http.StatusBadRequest)
 		return
 	}
-	for i := range req.Candidates {
-		if err := s.validateV3Candidate(req.N, &req.Candidates[i]); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
+	// readBundledReport already validated each candidate and committed its blob.
+	if !bundled {
+		for i := range req.Candidates {
+			if err := s.validateV3Candidate(req.N, &req.Candidates[i]); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 		}
 	}
 
@@ -908,15 +953,30 @@ func (s *State) handleV3Report(w http.ResponseWriter, r *http.Request) {
 	var parentPrio float64 = 100.0
 	var seedVal int64
 
-	j3 := s.findLeasedV3JobLocked(req.LeaseID)
-	if p.Role == RoleWorker {
-		if j3 == nil || j3.TokenID != p.TokenID || j3.N != req.N {
+	var j3 *V3Job
+	if bundled {
+		j3 = s.V3Jobs[jobID]
+		if !matchesBundledReport(j3, p, &req) {
+			s.Unlock()
+			http.Error(w, "active matching lease required", http.StatusForbidden)
+			return
+		}
+		hashes := make([]string, 0, len(req.Candidates)+1)
+		if req.SeedBlobHash != "" {
+			hashes = append(hashes, req.SeedBlobHash)
+		}
+		for _, c := range req.Candidates {
+			hashes = append(hashes, c.BlobHash)
+		}
+		s.recordBlobUploadsLocked(p, hashes...)
+	} else {
+		j3 = s.findLeasedV3JobLocked(req.LeaseID)
+		if p.Role == RoleWorker && (j3 == nil || j3.TokenID != p.TokenID || j3.N != req.N) {
 			s.Unlock()
 			http.Error(w, "forbidden: active matching lease required for worker token", http.StatusForbidden)
 			return
 		}
 	}
-
 	if j3 != nil {
 		leaseMatched = true
 		if stage == "" {
@@ -1101,6 +1161,16 @@ func (s *State) handleV3Report(w http.ResponseWriter, r *http.Request) {
 
 const updateWorker = "Update required: install the latest FamilyForge worker from https://github.com/koboshchan/familyforge/releases/latest (blob format 2)"
 
+func (s *State) recordBlobUploadsLocked(p AuthPrincipal, hashes ...string) bool {
+	if s.blobUploads == nil {
+		s.blobUploads = map[string]int64{}
+	}
+	first := s.blobUploads[p.WorkerID] == 0
+	s.blobUploads[p.WorkerID] += int64(len(hashes))
+	s.grantTokenBlobsLocked(p.TokenID, s.now(), hashes...)
+	return first
+}
+
 func (s *State) handleV3BlobUpload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
@@ -1144,13 +1214,13 @@ func (s *State) handleV3BlobUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "n and dtype=f32 or f64 required", http.StatusBadRequest)
 		return
 	}
-	if nStr := r.URL.Query().Get("n"); nStr != "" {
+	if nStr := q.Get("n"); nStr != "" {
 		n, err := strconv.Atoi(nStr)
 		if err != nil || n < 1 || n > 1000 {
 			http.Error(w, "invalid n query param", http.StatusBadRequest)
 			return
 		}
-		dtype := r.URL.Query().Get("dtype")
+		dtype := q.Get("dtype")
 		switch dtype {
 		case "f32":
 			if len(raw) == 0 || len(raw)%(n*3*4) != 0 {
@@ -1164,20 +1234,13 @@ func (s *State) handleV3BlobUpload(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	hash, err := s.Blobs.Put(raw)
-	if err != nil {
+	hash := q.Get("sha256")
+	if err := s.Blobs.putVerified([]blobWrite{{hash: hash, raw: raw}}); err != nil {
 		http.Error(w, "store failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 	s.Lock()
-	if s.blobUploads == nil {
-		s.blobUploads = map[string]int64{}
-	}
-	s.blobUploads[p.WorkerID]++
-	firstUpload := s.blobUploads[p.WorkerID] == 1
-	if p.TokenID != "" {
-		s.grantTokenBlobsLocked(p.TokenID, s.now(), hash)
-	}
+	firstUpload := s.recordBlobUploadsLocked(p, hash)
 	s.Unlock()
 	if firstUpload {
 		log.Printf("blob upload succeeded worker=%q bytes=%d", p.WorkerID, len(raw))
@@ -1229,7 +1292,7 @@ func (s *State) handleV3BlobDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, max-age=86400, immutable")
 	w.Header().Set("X-Blob-Bytes", strconv.Itoa(len(raw)))
 	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") && len(raw) >= 512 {
-		if gz, err := GzipBytes(raw); err == nil {
+		if gz, err := GzipBytes(raw); err == nil && (len(gz) < len(raw) || (raw[0] == 0x1f && raw[1] == 0x8b)) {
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.Header().Set("Content-Encoding", "gzip")
 			w.WriteHeader(http.StatusOK)

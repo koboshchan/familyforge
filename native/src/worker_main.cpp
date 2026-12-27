@@ -5,10 +5,10 @@
 #include "ff_geometry.hpp"
 #include "ff_json.hpp"
 #include "ff_v3_client.hpp"
+#include "ff_sha256.hpp"
 #include "ff_win32_ui.hpp"
 #ifdef FF_MACOS_GUI
 #include "ff_macos_ui.hpp"
-#include "ff_sha256.hpp"
 #endif
 #include "upload_survivors.hpp"
 #include "report_recovery.hpp"
@@ -691,8 +691,10 @@ private:
         if (!try_claim_job_slot()) return std::nullopt;
         maybe_hot_reload_baseline();
         JsonValue resp;
+        std::vector<uint8_t> inputs;
         try {
-            resp = gpu_client_.lease_job(plan_.gpu_caps, args_.families, args_.lease_ttl_sec, args_.allow_auto_wave);
+            auto pending = gpu_client_.begin_lease(plan_.gpu_caps, args_.families, args_.lease_ttl_sec, args_.allow_auto_wave);
+            resp = gpu_client_.finish_lease(std::move(pending), inputs);
             check_lease_update(resp);
         } catch (...) {
             refund_job_slot();
@@ -727,17 +729,28 @@ private:
                         hashes.push_back(it["blob_hash"].as_string());
                         out.refine_items.push_back(it);
                     }
-                    auto raws = gpu_client_.get_blobs_parallel(hashes, 8);
-                    out.refine_inputs.reserve(raws.size());
-                    for (const auto& raw : raws) {
-                        out.refine_inputs.push_back(decode_f64_layout(raw.data(), raw.size(), n));
+                    out.refine_inputs.reserve(hashes.size());
+                    if (!inputs.empty()) {
+                        const size_t stride = static_cast<size_t>(n) * 24;
+                        if (n < 1 || n > 1000 || inputs.size() != hashes.size() * stride)
+                            throw std::runtime_error("Invalid refine input bundle size");
+                        for (size_t i = 0; i < hashes.size(); ++i) {
+                            const auto* raw = inputs.data() + i * stride;
+                            if (sha256_hex(raw, stride) != hashes[i])
+                                throw std::runtime_error("Refine input checksum mismatch");
+                            out.refine_inputs.push_back(decode_f64_layout(raw, stride, n));
+                        }
+                    } else {
+                        for (const auto& raw : gpu_client_.get_blobs_parallel(hashes, 8))
+                            out.refine_inputs.push_back(decode_f64_layout(raw.data(), raw.size(), n));
                     }
                 }
             } else {
                 std::string seed_bh = job["seed_blob_hash"].as_string();
                 if (!seed_bh.empty()) {
-                    auto raw = gpu_client_.get_blob(seed_bh);
-                    out.seed_pack = decode_f32_pack(raw.data(), raw.size(), n);
+                    if (inputs.empty()) inputs = gpu_client_.get_blob(seed_bh);
+                    else if (sha256_hex(inputs) != seed_bh) throw std::runtime_error("Seed pack checksum mismatch");
+                    out.seed_pack = decode_f32_pack(inputs.data(), inputs.size(), n);
                 } else {
                     out.parents = gather_parents(n, resp, gpu_client_, bank);
                     out.parent_count = static_cast<int>(out.parents.size());
@@ -1104,12 +1117,24 @@ private:
                 reports.submit(
                     [this, lease_id, n, fam, stage, L_main, src_note, local_dedup_skip,
                      tick, trace, &completion_mu, start, ready, launch, done, submit, dispatch,
-                     surv = std::move(survivors), st = std::move(stats)]() mutable {
+                     bundle = resp["gpu_bundle"].as_bool(), surv = std::move(survivors), st = std::move(stats)]() mutable {
                         double uploaded = dispatch;
                         bool success = false;
                         try {
                             auto rep = detail::submit_gpu_batch([&] {
                                 JsonValue cands = JsonValue::array();
+                                if (bundle && !surv.empty()) {
+                                    std::vector<uint8_t> layouts;
+                                    layouts.reserve(surv.size() * n * 24);
+                                    for (auto& pr : surv) {
+                                        auto raw = encode_f64_layout(pr.first);
+                                        pr.second["blob_hash"] = sha256_hex(raw);
+                                        layouts.insert(layouts.end(), raw.begin(), raw.end());
+                                        cands.push_back(pr.second);
+                                    }
+                                    uploaded = tick();
+                                    return gpu_client_.report_job(lease_id, n, fam, stage, cands, st, true, "", 0, 0.0, layouts);
+                                }
                                 detail::upload_survivors(surv.size(), [&](size_t i) {
                                     auto& pr = surv[i];
                                     pr.second["blob_hash"] = gpu_client_.upload_blob(encode_f64_layout(pr.first), n, "f64", true);
@@ -1187,20 +1212,39 @@ private:
         };
         double idle_ms = 0.0, previous_report_ms = -1.0;
 
-        try {
-        while (!should_stop()) {
-            if (telemetry_ && !telemetry_->wait_until_cpu_slot_active(slot_id, stop_)) break;
-            if (!try_claim_job_slot()) break;
-
-            JsonValue cpu_caps_req = plan_.cpu_caps;
-            if (telemetry_) {
-                cpu_caps_req["cpu_cores"] = telemetry_->target_cpu_threads();
+        // Only prefetch once the previous report is on the socket queue.
+        // Each pending request owns a job slot, including during shutdown.
+        std::future<WorkerReply> pending;
+        auto slot_active = [&] {
+            return !telemetry_ || (!telemetry_->is_paused() && telemetry_->is_cpu_slot_active(slot_id));
+        };
+        auto start_lease = [&] {
+            auto caps = plan_.cpu_caps;
+            if (telemetry_) caps["cpu_cores"] = telemetry_->target_cpu_threads();
+            pending = client_.begin_lease(caps, args_.families, args_.lease_ttl_sec, args_.allow_auto_wave);
+        };
+        auto prefetch = [&] {
+            if (!slot_active() || !try_claim_job_slot()) return;
+            try {
+                start_lease();
+            } catch (const std::exception& exc) {
+                refund_job_slot();
+                std::fprintf(stderr, "[cpu-%d] prefetch warning: %s\n", slot_id, exc.what());
             }
+        };
 
+        try {
+        while (pending.valid() || !should_stop()) {
+            if (!pending.valid()) {
+                if (telemetry_ && !telemetry_->wait_until_cpu_slot_active(slot_id, stop_)) break;
+                if (!try_claim_job_slot()) break;
+            }
             auto lease_start = Clock::now();
             JsonValue resp;
+            std::vector<uint8_t> inputs;
             try {
-                resp = client_.lease_job(cpu_caps_req, args_.families, args_.lease_ttl_sec, args_.allow_auto_wave);
+                if (!pending.valid()) start_lease();
+                resp = client_.finish_lease(std::move(pending), inputs);
                 check_lease_update(resp);
             } catch (const std::exception& exc) {
                 refund_job_slot();
@@ -1211,6 +1255,14 @@ private:
             }
 
             const double lease_ms = ms_since(lease_start);
+            if (should_stop() || update_pending_.load() || !slot_active()) {
+                client_.release_lease(resp["lease_id"].as_string());
+                refund_job_slot();
+                if (update_pending_.load()) break;
+                continue;
+            }
+            const bool bundle = resp["cpu_bundle"].as_bool();
+            std::vector<uint8_t> layouts;
             if (!resp.contains("job") || resp["job"].is_null() || !resp["job"].is_object()) {
                 refund_job_slot();
                 if (update_pending_.load()) break;
@@ -1268,11 +1320,16 @@ private:
                         const auto& items = job["input_items"].arr_val;
                         n_inputs = static_cast<int>(items.size());
                         const auto closed_set = client_.mirror().get_closed_basins(n);
+                        const size_t stride = static_cast<size_t>(n) * 24;
+                        if (!inputs.empty() && (n < 1 || n > 1000 || inputs.size() != items.size() * stride))
+                            throw std::runtime_error("Invalid close input bundle size");
+                        bool inline_outputs = bundle && items.size() <= 16;
 
                         // Prefetch next blob asynchronously for multi-item jobs & overlap blob uploads
                         struct PendingUpload {
                             std::future<std::pair<std::string, double>> bh_fut;
                             JsonValue entry;
+                            std::vector<uint8_t> raw;
                             bool beats = false;
                         };
                         std::vector<PendingUpload> pending_uploads;
@@ -1298,7 +1355,7 @@ private:
                             }
                             prefetch_idx = items.size();
                         };
-                        if (items.size() > 1) start_prefetch(0);
+                        if (inputs.empty() && items.size() > 1) start_prefetch(0);
 
                         for (size_t item_i = 0; item_i < items.size(); ++item_i) {
                             const auto& it = items[item_i];
@@ -1310,15 +1367,20 @@ private:
                                 continue;
                             }
 
-                            auto fetched = prefetch_idx == item_i && prefetch_fut.valid()
-                                ? prefetch_fut.get() : download(it["blob_hash"].as_string());
-                            download_ms += fetched.second;
-                            const auto& raw_b = fetched.first;
-                            if (item_i + 1 < items.size() && prefetch_idx <= item_i) {
-                                start_prefetch(item_i + 1);
+                            Layout p_cand;
+                            if (!inputs.empty()) {
+                                const auto* raw = inputs.data() + item_i * stride;
+                                if (sha256_hex(raw, stride) != it["blob_hash"].as_string())
+                                    throw std::runtime_error("Close input checksum mismatch");
+                                p_cand = decode_f64_layout(raw, stride, n);
+                            } else {
+                                auto fetched = prefetch_idx == item_i && prefetch_fut.valid()
+                                    ? prefetch_fut.get() : download(it["blob_hash"].as_string());
+                                download_ms += fetched.second;
+                                if (item_i + 1 < items.size() && prefetch_idx <= item_i)
+                                    start_prefetch(item_i + 1);
+                                p_cand = decode_f64_layout(fetched.first.data(), fetched.first.size(), n);
                             }
-
-                            Layout p_cand = decode_f64_layout(raw_b.data(), raw_b.size(), n);
                             double L_ref = client_.mirror().get_best_L(n, L_main);
 
                             auto solve_start = Clock::now();
@@ -1330,16 +1392,19 @@ private:
                             if (telemetry_) telemetry_->on_candidate_progress(n, stage, best_L, L_main);
                             std::string gh_out = layout_basin_hash(cl.p_best);
                             auto encoded_out = encode_f64_layout(cl.p_best);
-                            auto up_fut = std::async(std::launch::async, [this, enc = std::move(encoded_out), n, ms_since]() {
-                                auto start = Clock::now();
-                                auto hash = client_.upload_blob(enc, n, "f64", true);
-                                return std::make_pair(std::move(hash), ms_since(start));
-                            });
+                            std::future<std::pair<std::string, double>> up_fut;
+                            if (!inline_outputs) {
+                                up_fut = std::async(std::launch::async, [this, enc = std::move(encoded_out), n, ms_since]() {
+                                    auto start = Clock::now();
+                                    auto hash = client_.upload_blob(enc, n, "f64", true);
+                                    return std::make_pair(std::move(hash), ms_since(start));
+                                });
+                            }
 
                             NativeCertReport cr;
                             bool beats = false;
                             // Run native C++ official MPFR+GMP interval-escalating certification check
-                            // (overlapped with WebSocket blob upload!) whenever strictly beating or tying within rounding.
+                            // whenever strictly beating or tying within rounding.
                             if (cl.L_best <= L_main + 1e-9) {
                                 cr = certify_single_candidate_native(n, cl.p_best, L_main);
                                 beats = cr.certified && cr.beats_main;
@@ -1377,15 +1442,27 @@ private:
                                             cr.L_literal.substr(0, 14).c_str(), cr.delta_mm);
                                 std::fflush(stdout);
                             }
-                            pending_uploads.push_back({std::move(up_fut), std::move(entry), beats});
+                            // Keep the existing early win upload and stream before the final report.
+                            if (beats) inline_outputs = false;
+                            pending_uploads.push_back({std::move(up_fut), std::move(entry), std::move(encoded_out), beats});
                         }
                         if (prefetch_fut.valid()) {
                             try { (void)prefetch_fut.get(); } catch (...) {}
                         }
+                        if (inline_outputs) layouts.reserve(pending_uploads.size() * stride);
                         for (auto& pu : pending_uploads) {
-                            auto sent = pu.bh_fut.get();
-                            pu.entry["blob_hash"] = sent.first;
-                            upload_ms += sent.second;
+                            if (pu.bh_fut.valid()) {
+                                auto sent = pu.bh_fut.get();
+                                pu.entry["blob_hash"] = sent.first;
+                                upload_ms += sent.second;
+                            } else if (inline_outputs) {
+                                pu.entry["blob_hash"] = sha256_hex(pu.raw);
+                                layouts.insert(layouts.end(), pu.raw.begin(), pu.raw.end());
+                            } else {
+                                auto start = Clock::now();
+                                pu.entry["blob_hash"] = client_.upload_blob(pu.raw, n, "f64", true);
+                                upload_ms += ms_since(start);
+                            }
                             if (pu.beats) {
                                 JsonValue single_arr = JsonValue::array();
                                 single_arr.push_back(pu.entry);
@@ -1427,7 +1504,8 @@ private:
                     // residual time blocked waiting on the future.
                     stats["pipeline"] = cpu_timing(download_ms, solver_ms, upload_ms);
                     auto report_start = Clock::now();
-                    client_.report_job(lease_id, n, fam, STAGE_CLOSE_CERTIFY, cands_out, stats, true);
+                    client_.report_job(lease_id, n, fam, STAGE_CLOSE_CERTIFY, cands_out, stats,
+                                       true, "", 0, 0.0, layouts, prefetch);
                     previous_report_ms = ms_since(report_start);
                     std::printf("[cpu-%d:close] n=%d closed=%d best_L=%.6f (dL=%+.6f) in %.2fs\n",
                                 slot_id, n, closed_cnt,
@@ -1474,15 +1552,29 @@ private:
 
                     auto pack_bytes = encode_f32_pack(res_fs.pack, n);
                     auto send_start = Clock::now();
-                    std::string pack_hash = client_.upload_blob(pack_bytes, n, "f32", true);
-                    double upload_ms = ms_since(send_start);
+                    std::string pack_hash;
+                    double upload_ms = 0.0;
+                    if (bundle) {
+                        pack_hash = sha256_hex(pack_bytes);
+                        layouts = std::move(pack_bytes);
+                    } else {
+                        pack_hash = client_.upload_blob(pack_bytes, n, "f32", true);
+                        upload_ms = ms_since(send_start);
+                    }
 
                     JsonValue fs_cands = JsonValue::array();
                     int fs_wins = 0;
                     for (const auto& dc : res_fs.direct_closed) {
-                        send_start = Clock::now();
-                        std::string bh_dc = client_.upload_blob(encode_f64_layout(dc.p_best), n, "f64", true);
-                        upload_ms += ms_since(send_start);
+                        auto raw = encode_f64_layout(dc.p_best);
+                        std::string bh_dc;
+                        if (bundle) {
+                            bh_dc = sha256_hex(raw);
+                            layouts.insert(layouts.end(), raw.begin(), raw.end());
+                        } else {
+                            send_start = Clock::now();
+                            bh_dc = client_.upload_blob(raw, n, "f64", true);
+                            upload_ms += ms_since(send_start);
+                        }
                         NativeCertReport cr_dc;
                         bool beats_dc = false;
                         if (dc.L_best < L_main - 1e-10) {
@@ -1536,7 +1628,7 @@ private:
                     auto report_start = Clock::now();
                     client_.report_job(
                         lease_id, n, fam, STAGE_FAMILY_SEARCH, fs_cands, stats,
-                        true, pack_hash, seed_count, res_fs.seed_best_L);
+                        true, pack_hash, seed_count, res_fs.seed_best_L, layouts, prefetch);
                     previous_report_ms = ms_since(report_start);
 
                     std::printf("[cpu-%d:family] n=%d fam=%s seeds=%d direct_sqp=%zu (dedup_skip=%d) est_L=%.4f in %.2fs -> queued GPU pack\n",

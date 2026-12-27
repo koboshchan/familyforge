@@ -12,8 +12,10 @@ const minimumWorkerBuild = 17
 // One owner per socket, never per credential: a fleet can share one token.
 type sessionKey struct{}
 type workerSession struct {
-	closed bool
-	build  int
+	// Under State.Lock. A hint only, workers can still GET evicted parents.
+	sentParents map[string]bool
+	closed      bool
+	build       int
 }
 
 // Gate only new work. Keep the socket and any previously issued leases usable

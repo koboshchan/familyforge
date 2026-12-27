@@ -280,7 +280,7 @@ std::vector<uint8_t> gzip_compress(const uint8_t* data, size_t len) {
                     if (l > best_len) {
                         best_len = l;
                         best_dist = static_cast<int>(i - cpos);
-                        if (l >= 128) break;
+                        if (l >= 128 || l == max_l) break;
                     }
                 }
                 cand = prev[cpos & 32767];
@@ -313,7 +313,7 @@ std::vector<uint8_t> gzip_compress(const uint8_t* data, size_t len) {
     return out;
 }
 
-std::vector<uint8_t> gzip_decompress(const uint8_t* data, size_t len) {
+std::vector<uint8_t> gzip_decompress(const uint8_t* data, size_t len, size_t limit) {
     if (len < 18 || data[0] != 0x1Fu || data[1] != 0x8Bu || data[2] != 0x08u) {
         throw std::runtime_error("gzip decompress: invalid header");
     }
@@ -357,6 +357,7 @@ std::vector<uint8_t> gzip_decompress(const uint8_t* data, size_t len) {
                               (static_cast<uint32_t>(data[len - 2]) << 16) |
                               (static_cast<uint32_t>(data[len - 1]) << 24);
     std::vector<uint8_t> out;
+    if (expected_isize > limit) throw std::runtime_error("gzip: output too large");
     out.reserve(std::min<size_t>(expected_isize ? expected_isize : 4096, 32 * 1024 * 1024));
 
     BitReader br{data + pos, len - pos};
@@ -369,6 +370,7 @@ std::vector<uint8_t> gzip_decompress(const uint8_t* data, size_t len) {
             uint32_t blen = br.read_bits(16);
             uint32_t nlen = br.read_bits(16);
             if ((blen ^ 0xFFFFu) != nlen) throw std::runtime_error("gzip: stored block LEN mismatch");
+            if (blen > limit - out.size()) throw std::runtime_error("gzip: output too large");
             for (uint32_t i = 0; i < blen; ++i) {
                 out.push_back(static_cast<uint8_t>(br.read_bits(8)));
             }
@@ -420,6 +422,7 @@ std::vector<uint8_t> gzip_decompress(const uint8_t* data, size_t len) {
             while (true) {
                 int sym = lit_tab.decode(br);
                 if (sym < 256) {
+                    if (out.size() == limit) throw std::runtime_error("gzip: output too large");
                     out.push_back(static_cast<uint8_t>(sym));
                 } else if (sym == 256) {
                     break;
@@ -431,6 +434,7 @@ std::vector<uint8_t> gzip_decompress(const uint8_t* data, size_t len) {
                     if (dc < 0 || dc >= 30) throw std::runtime_error("gzip: invalid dist symbol");
                     size_t dist = static_cast<size_t>(DIST_BASE[dc] + static_cast<int>(br.read_bits(DIST_EXTRA[dc])));
                     if (dist == 0 || dist > out.size()) throw std::runtime_error("gzip: distance out of bounds");
+                    if (static_cast<size_t>(match_len) > limit - out.size()) throw std::runtime_error("gzip: output too large");
                     for (int k = 0; k < match_len; ++k) {
                         out.push_back(out[out.size() - dist]);
                     }

@@ -152,18 +152,35 @@ Use `--role cpu --ephemeral` on short-lived machines. CPU-only workers with IDs 
 
 CPU slots wait up to three seconds for work. When close jobs arrive, the server wakes eligible waiting workers in rotation. The authenticated admin endpoint `GET /api/v3/stats` exposes `waiting_cpu` (slots), `pipeline` grant counts by stage, and timing totals in milliseconds since server start. Divide `total_ms` by `samples` for the mean. The lease duration metric includes deliberate waiting. The scheduler metric includes expiration checks. Refine queue age is sampled per layout at grant.
 
-Top-level client timings cover close jobs. `pipeline.family_search` covers seed production, with parent gathering counted as download time. Transfers can overlap solving. Idle time covers previous empty polls and retries, while the successful lease is timed separately. Report latency arrives with the next successful job on the same CPU slot.
+The native CPU worker can receive close layouts or new family parents with the lease. It sends the seed pack and any direct results together, or sends the closed layouts with the close report. Each slot can request its next lease while waiting for the server to acknowledge the report. Close jobs with strict wins keep their separate upload and early win submission. Older servers and workers continue to use individual blob requests.
+
+Top-level client timings cover close jobs. `pipeline.family_search` covers seed production, with parent gathering counted as download time. The lease timer measures the remaining wait for work and any attached inputs. Separate transfers count toward download and upload time. Bundled uploads count toward report latency, which arrives with the next successful job on the same CPU slot. Idle time covers previous empty polls and retries. See [CPU replay instructions](ops/gpu-pipeline.md#cpu-replay).
 
 ## GPU upload timing
 
-The worker prefetches one job and reports the previous job in the background. Up to four survivor blobs from a single job upload concurrently. The report preserves ranking and waits for every upload to succeed. This leaves the CPU solver thread setting and CUDA batches unchanged.
+The C++ worker can prepare two GPU jobs ahead and run three reports in the background. CUDA and Metal workers request input layouts with each lease and send ranked survivors in one report. This takes two WebSocket requests per job when the lease includes all inputs. Both ends check layout hashes. Older servers and workers keep using separate blob requests with up to four concurrent uploads per report. See [GPU pipeline checks](ops/gpu-pipeline.md) for protocol details and an offline replay.
 
 Set `FAMILYFORGE_GPU_TRACE` to a writable CSV path before starting the worker to record the first five minutes of each GPU loop. Use a fresh path per run. The trace omits layout contents and credentials. Times are in seconds, with `epoch` relative to loop startup.
 
 - `fetch` measures the foreground wait for the next lease and inputs.
-- `setup`, `relax` and `post` cover host preparation, the CUDA relax call including transfers, and survivor selection and checkpointing.
-- `wait` measures the time blocked on the previous report. Divide its sum by the sum of `loop` to measure the fraction of foreground time lost to reporting.
-- `upload` and `report` measure background work that overlaps the next job. Exclude both when adding up foreground times.
+- `setup`, `relax` and `post` cover host preparation, GPU relaxation including transfers, and survivor selection and checkpointing.
+- `wait` includes waiting for a free report slot and any Windows GPU pacing delay.
+- `upload` covers preparing the layouts plus any separate uploads. For bundled reports, `report` includes compression and transmission of the layouts. Both run in the background and can overlap the next job.
+
+## Offline CPU family search benchmark
+
+After configuring CMake, run the synthetic benchmark from the repository root.
+It uses fixed seeds, requires no baseline CSV or server, and reports the median
+of five timed runs after a warmup for each operation at n = 39, 147 and 503.
+
+```sh
+cmake --build native/build --target ff_search_bench
+native/build/ff_search_bench
+```
+
+The crop case selects n squares from n + 1. Each full search requests a
+64-layout pack. Compare the output digests on the same toolchain to check
+that the ordered FP64 layouts and basin fingerprints match across builds.
 
 ## Offline CPU closer benchmark
 

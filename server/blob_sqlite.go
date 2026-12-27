@@ -77,7 +77,9 @@ func (bs *BlobStore) submit() {
 	}
 	bs.ioMu.Unlock()
 	for _, w := range batch {
-		w.done <- err
+		if w.done != nil {
+			w.done <- err
+		}
 	}
 }
 func (bs *BlobStore) commitBatch(batch []blobWrite) error {

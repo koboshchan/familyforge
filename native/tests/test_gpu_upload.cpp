@@ -79,6 +79,21 @@ int main() {
     auto small = ff::detail::upload_wrapper(raw, true);
     if (ff::gzip_decompress(small.data(), small.size()) != raw) return 1;
 
+    // A compressed lease must respect the output bound even when the trailer
+    // understates its size. Include a repeated match ending at the last byte.
+    raw.assign(100000, 42);
+    auto pack = ff::gzip_compress(raw.data(), raw.size());
+    if (ff::gzip_decompress(pack.data(), pack.size(), raw.size()) != raw) return 1;
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass) std::fill(pack.end() - 4, pack.end(), 0);
+        try {
+            ff::gzip_decompress(pack.data(), pack.size(), raw.size() - 1);
+            return 1;
+        } catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) != "gzip: output too large") return 1;
+        }
+    }
+
     const char* missing = "HTTP 400 POST /api/v3/report: referenced blob_hash abc not found on server";
     int attempts = 0;
     int result = ff::detail::submit_gpu_batch([&] {
