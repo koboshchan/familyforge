@@ -19,7 +19,6 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace ff {
@@ -730,7 +729,6 @@ Stage1CudaOutput relax_stage1_only_cuda(
     const size_t b_f32_bytes = static_cast<size_t>(B) * sizeof(float);
 
     double s1_sec = 0.0;
-    std::vector<float> h_eng(B), h_mv(B), h_ext(B);
     std::vector<int> pick;
     std::vector<VerifiedLayout> verified;
 
@@ -878,9 +876,10 @@ Stage1CudaOutput relax_stage1_only_cuda(
 
         s1_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
-        std::memcpy(h_eng.data(), d_eng.contents, b_f32_bytes);
-        std::memcpy(h_mv.data(), d_mv.contents, b_f32_bytes);
-        std::memcpy(h_ext.data(), d_ext.contents, b_f32_bytes);
+        // The command buffer has completed. Rank directly from this thread's shared buffers.
+        const auto* h_eng = static_cast<const float*>(d_eng.contents);
+        const auto* h_mv = static_cast<const float*>(d_mv.contents);
+        const auto* h_ext = static_cast<const float*>(d_ext.contents);
 
         const int k_out = std::min(B, (top_k > 0) ? top_k : std::max(32, std::min(96, profile.stage2_batch)));
         const int half = std::max(1, k_out / 2);
@@ -899,12 +898,14 @@ Stage1CudaOutput relax_stage1_only_cuda(
                           [&](int a, int b) { return h_eng[a] < h_eng[b]; });
 
         pick.reserve(k_out);
-        std::unordered_set<int> seen;
+        // Each permutation is unique. Only the two rankings can overlap.
+        std::vector<uint8_t> seen(B, 0);
         for (int i = 0; i < std::min(B, half) && static_cast<int>(pick.size()) < k_out; ++i) {
-            if (seen.insert(idx_inf[i]).second) pick.push_back(idx_inf[i]);
+            seen[idx_inf[i]] = 1;
+            pick.push_back(idx_inf[i]);
         }
         for (int i = 0; i < std::min(B, k_out) && static_cast<int>(pick.size()) < k_out; ++i) {
-            if (seen.insert(idx_eng[i]).second) pick.push_back(idx_eng[i]);
+            if (!seen[idx_eng[i]]) pick.push_back(idx_eng[i]);
         }
 
         const int Kp = static_cast<int>(pick.size());

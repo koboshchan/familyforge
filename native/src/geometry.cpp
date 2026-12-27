@@ -273,30 +273,40 @@ std::string layout_basin_hash(const Layout& p) {
 
     double cx = 0.5 * (lo_x + hi_x);
     double cy = 0.5 * (lo_y + hi_y);
-    std::vector<double> r2(n), ang_q(n);
+    std::vector<double> r2(n);
     for (int i = 0; i < n; ++i) {
         double r = std::hypot(p[i].x - cx, p[i].y - cy);
         r2[i] = std::nearbyint(r * 20.0) / 20.0;
-        ang_q[i] = std::nearbyint(ang_mod[i] * 100.0) / 100.0;
-        if (r2[i] == -0.0) r2[i] = 0.0;
-        if (ang_q[i] == -0.0) ang_q[i] = 0.0;
+        ang_mod[i] = std::nearbyint(ang_mod[i] * 100.0) / 100.0;
     }
     std::sort(r2.begin(), r2.end());
-    std::sort(ang_q.begin(), ang_q.end());
+    std::sort(ang_mod.begin(), ang_mod.end());
 
     std::string sig = std::to_string(n) + "|";
-    char buf[32];
-    for (int i = 0; i < n; ++i) {
-        if (i > 0) sig.push_back(',');
-        std::snprintf(buf, sizeof(buf), "%.2f", r2[i]);
-        sig += buf;
-    }
+    sig.reserve(sig.size() + 11 * p.size());
+    // Both series are already rounded to multiples of 0.01. Emit the same
+    // fixed two decimals without invoking printf twice per square.
+    auto append_series = [&](const std::vector<double>& values) {
+        for (int i = 0; i < n; ++i) {
+            if (i > 0) sig.push_back(',');
+            const double v = values[i];
+            if (v >= 0.0 && v < 100.0) {
+                const int cents = static_cast<int>(v * 100.0 + 0.5);
+                if (cents >= 1000) sig.push_back('0' + cents / 1000);
+                sig.push_back('0' + cents / 100 % 10);
+                sig.push_back('.');
+                sig.push_back('0' + cents / 10 % 10);
+                sig.push_back('0' + cents % 10);
+            } else {
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "%.2f", v);
+                sig += buf;
+            }
+        }
+    };
+    append_series(r2);
     sig.push_back('|');
-    for (int i = 0; i < n; ++i) {
-        if (i > 0) sig.push_back(',');
-        std::snprintf(buf, sizeof(buf), "%.2f", ang_q[i]);
-        sig += buf;
-    }
+    append_series(ang_mod);
     return sha256_hex(sig).substr(0, 20);
 }
 
