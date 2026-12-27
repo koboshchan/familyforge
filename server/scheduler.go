@@ -169,7 +169,7 @@ func (s *State) evictPendingCloseJobLocked(j *V3Job) []walRecord {
 	recs := []walRecord{{Op: "v3_job_delete", ID: j.ID}}
 	for _, it := range j.InputItems {
 		if br := s.getBasinLocked(j.N, it.GraphHash); br != nil && br.Status == BasinClosing {
-			br.Status = BasinRefined
+			s.setBasinStatusLocked(br, BasinRefined)
 			cpB := *br
 			recs = append(recs, walRecord{Op: "basin_upsert", N: j.N, Basin: &cpB})
 		}
@@ -233,32 +233,43 @@ func (s *State) pruneStaleCloseQueueLocked() []walRecord {
 	return recs
 }
 
-func (s *State) pendingV3StageCountLocked(stage string, onlyWithSeedBlob bool) int {
-	cnt := 0
-	for _, j := range s.V3Jobs {
-		if j == nil || j.Status != "pending" || j.Stage != stage {
-			continue
-		}
-		if onlyWithSeedBlob && j.SeedBlobHash == "" {
-			continue
-		}
-		cnt++
-	}
-	return cnt
+// A single scheduling decision can check several quotas. Count them in
+// one pass and discard the result before releasing the state lock.
+type queueCounts struct {
+	pendingBroad, pendingSeeds, pendingClose, pendingFamily int
+	leasedFamily, workerFamily, workerClose                 int
 }
 
-func (s *State) leasedV3StageCountLocked(stage, workerID string) int {
-	cnt := 0
+func (s *State) queueCountsLocked(workerID string) (q queueCounts) {
 	for _, j := range s.V3Jobs {
-		if j == nil || j.Status != "leased" || j.Stage != stage {
+		if j == nil {
 			continue
 		}
-		if workerID != "" && j.WorkerID != workerID {
-			continue
+		switch j.Status {
+		case "pending":
+			switch j.Stage {
+			case StageSqueezeBroad:
+				q.pendingBroad++
+				if j.SeedBlobHash != "" {
+					q.pendingSeeds++
+				}
+			case StageCloseCertify:
+				q.pendingClose++
+			case StageFamilySearch:
+				q.pendingFamily++
+			}
+		case "leased":
+			if j.Stage == StageFamilySearch {
+				q.leasedFamily++
+				if workerID == "" || j.WorkerID == workerID {
+					q.workerFamily++
+				}
+			} else if j.Stage == StageCloseCertify && (workerID == "" || j.WorkerID == workerID) {
+				q.workerClose++
+			}
 		}
-		cnt++
 	}
-	return cnt
+	return q
 }
 
 func stageDisplayRank(st string) int {
@@ -581,7 +592,7 @@ func (s *State) releaseLeaseLocked(leaseID, workerID string, now time.Time) bool
 			if j3.Stage == StageCloseCertify {
 				for _, it := range j3.InputItems {
 					if br := s.getBasinLocked(j3.N, it.GraphHash); br != nil && br.Status == BasinClosing {
-						br.Status = BasinRefined
+						s.setBasinStatusLocked(br, BasinRefined)
 						cpB := *br
 						recs = append(recs, walRecord{Op: "basin_upsert", N: j3.N, Basin: &cpB})
 					}
@@ -672,6 +683,21 @@ func (s *State) getBasinLocked(n int, hash string) *BasinRecord {
 	return nil
 }
 
+func isClosedBasin(status string) bool {
+	return status == BasinClosed || status == BasinCertified
+}
+
+func (s *State) setBasinStatusLocked(br *BasinRecord, status string) {
+	// A better candidate can reopen an already closed basin.
+	if isClosedBasin(br.Status) {
+		s.Dedup.ClosedBasins--
+	}
+	if isClosedBasin(status) {
+		s.Dedup.ClosedBasins++
+	}
+	br.Status = status
+}
+
 func (s *State) upsertBasinLocked(n int, hash, status string, L float64, blobHash, family, workerID string, now time.Time) (*BasinRecord, bool) {
 	family = normalizeFamilyName(family)
 	if hash == "" {
@@ -685,7 +711,6 @@ func (s *State) upsertBasinLocked(n int, hash, status string, L float64, blobHas
 	if !exists {
 		br = &BasinRecord{
 			GraphHash: hash,
-			Status:    status,
 			BestL:     L,
 			BlobHash:  blobHash,
 			Family:    family,
@@ -695,22 +720,17 @@ func (s *State) upsertBasinLocked(n int, hash, status string, L float64, blobHas
 		}
 		s.Basins[n][hash] = br
 		s.Dedup.TotalBasins++
-		if status == BasinClosed || status == BasinCertified {
-			s.Dedup.ClosedBasins++
-		}
+		s.setBasinStatusLocked(br, status)
 		if len(s.Basins[n]) > MaxBasinsPerN+128 {
-			if dropped := s.pruneBasinsForNLocked(n, MaxBasinsPerN); dropped > 0 {
-				s.recomputeDedupCountsLocked()
-			}
+			s.pruneBasinsForNLocked(n, MaxBasinsPerN)
 		}
 		return br, true
 	}
 
 	br.Hits++
 	br.UpdatedAt = now
-	wasClosed := br.Status == BasinClosed || br.Status == BasinCertified
 	if basinRank(status) > basinRank(br.Status) {
-		br.Status = status
+		s.setBasinStatusLocked(br, status)
 	}
 	if L > 0 && (br.BestL <= 0 || L < br.BestL) {
 		br.BestL = L
@@ -719,10 +739,6 @@ func (s *State) upsertBasinLocked(n int, hash, status string, L float64, blobHas
 		}
 	} else if br.BlobHash == "" && blobHash != "" {
 		br.BlobHash = blobHash
-	}
-	nowClosed := br.Status == BasinClosed || br.Status == BasinCertified
-	if !wasClosed && nowClosed {
-		s.Dedup.ClosedBasins++
 	}
 	return br, isNew
 }
@@ -811,6 +827,7 @@ func (s *State) ingestCandidatesLocked(
 	var toClose []CandidateItem
 	refineDirty := false
 	admittedStage1 := 0
+	pendingClose := -1 // Close jobs are enqueued only after the candidate loop.
 
 	for idx := range candidates {
 		c := candidates[idx]
@@ -883,7 +900,7 @@ func (s *State) ingestCandidatesLocked(
 			cutoff := s.stage1RefineCutoffLocked(n, mainL)
 			if c.BlobHash != "" && (c.L <= cutoff || (mainL <= 0 && len(s.V2.Elites[n]) < 3)) {
 				admittedStage1++
-				br.Status = BasinRefining
+				s.setBasinStatusLocked(br, BasinRefining)
 				cpB2 := *br
 				walRecs = append(walRecs, walRecord{Op: "basin_upsert", N: n, Basin: &cpB2})
 				s.returnItemsToRefineBufferLocked(n, []CandidateItem{{
@@ -959,9 +976,11 @@ func (s *State) ingestCandidatesLocked(
 			if alreadyClosingOrClosed && (prevBasinL > 0 && c.L >= prevBasinL-1e-6) {
 				s.Dedup.SkippedCloseDups++
 			} else {
-				pendClose := s.pendingV3StageCountLocked(StageCloseCertify, false)
-				if s.isCloseCandidateCompetitiveLocked(n, c.L, pendClose) {
-					br.Status = BasinClosing
+				if pendingClose < 0 {
+					pendingClose = s.queueCountsLocked("").pendingClose
+				}
+				if s.isCloseCandidateCompetitiveLocked(n, c.L, pendingClose) {
+					s.setBasinStatusLocked(br, BasinClosing)
 					cpB3 := *br
 					walRecs = append(walRecs, walRecord{Op: "basin_upsert", N: n, Basin: &cpB3})
 					toClose = append(toClose, CandidateItem{
@@ -1146,6 +1165,7 @@ func (s *State) selectWaveLocked(stage string, caps WorkerCapabilities, famAllow
 	bestFam := ""
 	bestScore := math.Inf(-1)
 
+	candFams := make([]string, 0, len(DefaultMotifFamilies)+1)
 	for _, tm := range s.Targets {
 		if tm == nil || tm.N < caps.MinN || tm.N > caps.MaxN {
 			continue
@@ -1185,7 +1205,7 @@ func (s *State) selectWaveLocked(stage string, caps WorkerCapabilities, famAllow
 			}
 		}
 
-		var candFams []string
+		candFams = candFams[:0]
 		if len(tm.Families) > 0 {
 			for _, tf := range tm.Families {
 				addUniqueStr(&candFams, normalizeFamilyName(tf))
@@ -1196,14 +1216,15 @@ func (s *State) selectWaveLocked(stage string, caps WorkerCapabilities, famAllow
 		} else {
 			candFams = append(candFams, DefaultMotifFamilies...)
 		}
+		canGraft := s.canCrossEliteGraftLocked(tm.N)
 		if len(famAllow) > 0 {
 			for f := range famAllow {
-				if f != "cross_elite_graft" || s.canCrossEliteGraftLocked(tm.N) {
+				if f != "cross_elite_graft" || canGraft {
 					addUniqueStr(&candFams, f)
 				}
 			}
 		}
-		if s.canCrossEliteGraftLocked(tm.N) {
+		if canGraft {
 			addUniqueStr(&candFams, "cross_elite_graft")
 		}
 
@@ -1294,15 +1315,15 @@ func (s *State) leaseV3JobLocked(
 	split := caps.SplitPool && s.PoolGap > 0
 	gap := 0
 	pauseBroad := false
+	var q queueCounts
 	if split {
-		closeCount := s.pendingV3StageCountLocked(StageCloseCertify, false)
-		gap = s.poolGapLocked(s.pendingV3StageCountLocked(StageSqueezeBroad, false), closeCount)
+		q = s.queueCountsLocked(workerID)
+		gap = s.poolGapLocked(q)
 		if caps.Backend == "cpu" {
-			if caps.CPUCores < 1 || s.leasedV3StageCountLocked(StageFamilySearch, workerID)+
-				s.leasedV3StageCountLocked(StageCloseCertify, workerID) >= caps.CPUCores {
+			if caps.CPUCores < 1 || q.workerFamily+q.workerClose >= caps.CPUCores {
 				return nil, nil
 			}
-		} else if gap <= -s.PoolGap && closeCount > 0 {
+		} else if gap <= -s.PoolGap && q.pendingClose > 0 {
 			pauseBroad = true
 		}
 	}
@@ -1326,7 +1347,7 @@ func (s *State) leaseV3JobLocked(
 	}
 
 	// 1. StageCloseCertify (highest priority: turn refined basins into certified wins, with gentle aging so valid jobs never starve)
-	if hasRole(caps.Roles, StageCloseCertify) {
+	if hasRole(caps.Roles, StageCloseCertify) && (!split || q.pendingClose > 0) {
 		// The lease handler already pruned stale work in reclaimExpiredLocked
 		// under this same lock, including after a long poll wakes up.
 		var picked *V3Job
@@ -1360,7 +1381,13 @@ func (s *State) leaseV3JobLocked(
 			broadStreak = wi.GpuBroadStreak
 		}
 		if totalRef := s.totalRefineItemsLocked(); totalRef > 0 {
-			broadAvailable := ((allowAutoWave || s.AutoWave) && len(s.Targets) > 0) || s.pendingV3StageCountLocked(StageSqueezeBroad, false) > 0
+			broadAvailable := (allowAutoWave || s.AutoWave) && len(s.Targets) > 0
+			if !broadAvailable {
+				if !split {
+					q = s.queueCountsLocked(workerID)
+				}
+				broadAvailable = q.pendingBroad > 0
+			}
 			policy := newRefinePolicy(caps, broadStreak, totalRef, hasHighFP64, pauseBroad, broadAvailable)
 			bestN := 0
 			bestRefineScore := math.Inf(-1)
@@ -1572,10 +1599,11 @@ func (s *State) leaseV3JobLocked(
 
 	// 4. StageFamilySearch (CPU structural search & cross-elite grafting, gated by pending + in-flight backpressure)
 	if hasRole(caps.Roles, StageFamilySearch) {
-		pendingClose := s.pendingV3StageCountLocked(StageCloseCertify, false)
-		pendingSeedPacks := s.pendingV3StageCountLocked(StageSqueezeBroad, true)
-		leasedFSAll := s.leasedV3StageCountLocked(StageFamilySearch, "")
-		leasedFSWorker := s.leasedV3StageCountLocked(StageFamilySearch, workerID)
+		if !split {
+			q = s.queueCountsLocked(workerID)
+		}
+		pendingClose, pendingSeedPacks := q.pendingClose, q.pendingSeeds
+		leasedFSAll, leasedFSWorker := q.leasedFamily, q.workerFamily
 		maxSeedQueue := 6
 		if activeGPUs*4 > maxSeedQueue {
 			maxSeedQueue = activeGPUs * 4
@@ -1585,7 +1613,7 @@ func (s *State) leaseV3JobLocked(
 		if dedicatedFS || (s.V2.Workers[workerID] != nil && s.V2.Workers[workerID].Capabilities != nil && s.V2.Workers[workerID].Capabilities.Backend == "cpu") {
 			maxWorkerFS = 8
 		}
-		hasexplicitFS := s.pendingV3StageCountLocked(StageFamilySearch, false) > 0
+		hasExplicitFS := q.pendingFamily > 0
 		// Allow 1 hybrid CPU slot to synthesize fresh König/graft seed packs whenever GPU seed packs run dry
 		// and no high-priority close backlog is saturated (avoiding permanent family_search starvation).
 		seedTarget := activeGPUs * 2
@@ -1595,22 +1623,24 @@ func (s *State) leaseV3JobLocked(
 		needSeedPacks := (pendingSeedPacks + leasedFSAll) < seedTarget
 		allowHybridFS := needSeedPacks && leasedFSWorker == 0 && pendingClose < 12
 		allowFS := (pendingClose == 0 || dedicatedFS || allowHybridFS) &&
-			leasedFSWorker < maxWorkerFS && (hasexplicitFS || (pendingSeedPacks+leasedFSAll) < maxSeedQueue)
+			leasedFSWorker < maxWorkerFS && (hasExplicitFS || (pendingSeedPacks+leasedFSAll) < maxSeedQueue)
 		if split {
 			allowFS = allowFS && gap < s.PoolGap
 		}
 		if allowFS && s.totalRefineItemsLocked() < BackpressureMaxRefine {
 			var picked *V3Job
-			for _, id := range s.V3JobOrder {
-				j := s.V3Jobs[id]
-				if j == nil || j.Status != "pending" || j.Stage != StageFamilySearch || !inNRange(j.N) {
-					continue
-				}
-				if len(famAllow) > 0 && !famAllow[j.Family] {
-					continue
-				}
-				if picked == nil || j.Priority > picked.Priority {
-					picked = j
+			if hasExplicitFS {
+				for _, id := range s.V3JobOrder {
+					j := s.V3Jobs[id]
+					if j == nil || j.Status != "pending" || j.Stage != StageFamilySearch || !inNRange(j.N) {
+						continue
+					}
+					if len(famAllow) > 0 && !famAllow[j.Family] {
+						continue
+					}
+					if picked == nil || j.Priority > picked.Priority {
+						picked = j
+					}
 				}
 			}
 			if picked != nil {

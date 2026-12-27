@@ -1,6 +1,7 @@
 package main
 
 import (
+	"sort"
 	"sync"
 	"time"
 )
@@ -87,12 +88,17 @@ func (eb *EventBus) Since(sinceSeq int64, filterN int) (events []SyncEvent, curS
 }
 
 func (eb *EventBus) filterLocked(sinceSeq int64, filterN int) []SyncEvent {
-	out := make([]SyncEvent, 0, 16)
-	for _, ev := range eb.ring {
-		if ev.Seq <= sinceSeq {
-			continue
-		}
-		if filterN > 0 && ev.N != 0 && ev.N != filterN {
+	// ResetSeq can leave gaps, so locate the first unread event by sequence.
+	start := sort.Search(len(eb.ring), func(i int) bool { return eb.ring[i].Seq > sinceSeq })
+	unread := eb.ring[start:]
+	if filterN <= 0 {
+		out := make([]SyncEvent, len(unread))
+		copy(out, unread)
+		return out
+	}
+	out := make([]SyncEvent, 0, min(16, len(unread)))
+	for _, ev := range unread {
+		if ev.N != 0 && ev.N != filterN {
 			continue
 		}
 		out = append(out, ev)

@@ -20,8 +20,8 @@ func refineFillBonus(c WorkerCapabilities, count int) float64 {
 	return 8 * float64(count) / float64(goal)
 }
 
-func (s *State) poolGapLocked(broad, close int) int {
-	return broad + s.pendingRefineBatchesLocked() - close - s.pendingV3StageCountLocked(StageFamilySearch, false)
+func (s *State) poolGapLocked(q queueCounts) int {
+	return q.pendingBroad + s.pendingRefineBatchesLocked() - q.pendingClose - q.pendingFamily
 }
 
 type refinePolicy struct {
@@ -102,9 +102,8 @@ func (s *State) refineReadinessLocked(now time.Time) (ready, waiting int, oldest
 		return
 	}
 	dedicated, _, _ := s.fleetCapabilitiesLocked(now)
-	broad := s.pendingV3StageCountLocked(StageSqueezeBroad, false)
-	close := s.pendingV3StageCountLocked(StageCloseCertify, false)
-	pause := s.PoolGap > 0 && close > 0 && s.poolGapLocked(broad, close) <= -s.PoolGap
+	q := s.queueCountsLocked("")
+	pause := s.PoolGap > 0 && q.pendingClose > 0 && s.poolGapLocked(q) <= -s.PoolGap
 	var policies []refinePolicy
 	for _, w := range s.V2.Workers {
 		if w == nil || w.Build < minimumWorkerBuild || w.Capabilities == nil || !workerOnline(w, now) {
@@ -113,7 +112,7 @@ func (s *State) refineReadinessLocked(now time.Time) (ready, waiting int, oldest
 		c := normalizeCapabilities(w.Capabilities, w.DeviceType)
 		if c.Backend != "cpu" && canRefine(c) {
 			policies = append(policies, newRefinePolicy(c, w.GpuBroadStreak, total, dedicated,
-				pause && c.SplitPool, broad > 0 || ((w.allowAutoWave || s.AutoWave) && len(s.Targets) > 0)))
+				pause && c.SplitPool, q.pendingBroad > 0 || ((w.allowAutoWave || s.AutoWave) && len(s.Targets) > 0)))
 		}
 	}
 	for n, items := range s.RefineBuffer {

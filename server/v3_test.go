@@ -846,7 +846,7 @@ func TestCloseCertifyQueuePruningPriorityEvictionAndPublicLayout(t *testing.T) {
 	s.RefineBuffer[963] = refItems
 
 	pruned := s.pruneStaleCloseQueueLocked()
-	pendAfter := s.pendingV3StageCountLocked(StageCloseCertify, false)
+	pendAfter := s.queueCountsLocked("").pendingClose
 	// Verify per-n cap (MaxPendingClosePerN = 12) and stale eviction reset BasinClosing -> BasinRefined
 	staleBasin := s.getBasinLocked(963, "stale_h_0")
 	s.Unlock()
