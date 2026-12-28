@@ -405,6 +405,9 @@ target_link_libraries(ff_close_bench PRIVATE ff_core ff_cuda_backend)
 add_executable(ff_search_bench EXCLUDE_FROM_ALL tests/bench_search.cpp)
 target_link_libraries(ff_search_bench PRIVATE ff_core)
 
+add_executable(ff_stage1_bench EXCLUDE_FROM_ALL tests/bench_stage1.cpp)
+target_link_libraries(ff_stage1_bench PRIVATE ff_core ff_cuda_backend)
+
 add_executable(ff_gpu_upload_tests tests/test_gpu_upload.cpp)
 target_link_libraries(ff_gpu_upload_tests PRIVATE ff_core ff_cuda_backend)
 add_test(NAME ff_gpu_upload_tests COMMAND ff_gpu_upload_tests)
