@@ -583,6 +583,9 @@ inline void stage1_compute_grad_and_step_cached(
     float gy = ((yi > 0.0f) ? 1.0f : ((yi < 0.0f) ? -1.0f : 0.0f)) * wy;
     float ga = (wx + wy) * dh_da;
 
+    // The host caps Verlet lists at 32. Pack close neighbors into a bit
+    // mask so SIMD lanes evaluate SAT together, in the original order.
+    uint nearby = 0;
     for (int k = 0; k < cnt; ++k) {
         int j = (uint(k) < CACHE_K)
             ? int(sh_nbr[ulong(k) * ulong(n) + ulong(i)])
@@ -590,8 +593,17 @@ inline void stage1_compute_grad_and_step_cached(
         float2 xyj = sh_xy[j];
         float dx = xi - xyj.x;
         float dy = yi - xyj.y;
-        if (dx * dx + dy * dy > 2.02f) continue;
-
+        if (dx * dx + dy * dy <= 2.02f) nearby |= 1u << uint(k);
+    }
+    while (nearby != 0) {
+        uint k = ctz(nearby);
+        nearby &= nearby - 1u;
+        int j = (uint(k) < CACHE_K)
+            ? int(sh_nbr[ulong(k) * ulong(n) + ulong(i)])
+            : int(nbr_base[ulong(k) * ulong(n) + ulong(i)]);
+        float2 xyj = sh_xy[j];
+        float dx = xi - xyj.x;
+        float dy = yi - xyj.y;
         float2 csj = sh_cs[j];
         float cj = csj.x, sj = csj.y;
 

@@ -167,6 +167,24 @@ Set `FAMILYFORGE_GPU_TRACE` to a writable CSV path before starting the worker to
 - `wait` includes waiting for a free report slot and any Windows GPU pacing delay.
 - `upload` covers preparing the layouts plus any separate uploads. For bundled reports, `report` includes compression and transmission of the layouts. Both run in the background and can overlap the next job.
 
+## Offline GPU Stage 1 benchmark
+
+Run the same synthetic pack on CUDA or Metal without a coordinator. The arguments
+are the batch size, the number of timed repetitions and one or more square counts.
+
+```sh
+cmake --build native/build --target ff_stage1_bench
+native/build/ff_stage1_bench 768 5 39 147 334 730 997
+```
+
+Each size gets one warmup. Compare median `stage_ms` for GPU relaxation and
+`wall_ms` for the entire call including ranking and verification. The digest
+covers the selected layouts, input indices, side lengths and gaps in rank order.
+Compare digests using the same device and toolchain. Metal can visit neighbors in
+different orders above 64 squares, so its digests can vary between identical runs.
+Use the [loopback replay](ops/gpu-pipeline.md#offline-comparison) to include
+worker scheduling, transfers and reporting.
+
 ## Offline CPU family search benchmark
 
 After configuring CMake, run the synthetic benchmark from the repository root.

@@ -866,6 +866,34 @@ int main(int argc, char** argv) {
         FF_CHECK(max_L_diff < 1e-4);
     }
 
+    // Exercise partial warps, all 32 mask bits, a full CUDA block, and a
+    // short final chunk that crosses the step-64 recentering boundary.
+    for (int n : {26, 65, 257, 513, 1024}) {
+        const double spacing = n == 65 ? 0.30 : 1.03;
+        auto seeds = make_candidate_batch(n, 4, spacing, 0.12, 1111ULL + n);
+        auto profile = detect_cuda_profile_native(n, 0);
+        profile.stage1_steps = 67;
+        profile.k_neighbors = 32;
+        const auto run = [&] {
+            return relax_stage1_only_cuda(seeds, bounding_extent(seeds[0]), profile, 8, 4, 42ULL);
+        };
+        auto first = run();
+        FF_CHECK(first.p_top.size() == 4 && first.L_top.size() == 4);
+        for (int r = 0; r < 4; ++r) {
+            FF_CHECK(static_cast<int>(first.p_top[r].size()) == n);
+            FF_CHECK(std::isfinite(first.L_top[r]) && first.L_top[r] >= std::sqrt(n) - 1e-6);
+            FF_CHECK(r == 0 || first.L_top[r] >= first.L_top[r - 1]);
+        }
+        // CUDA constructs the neighbor lists in deterministic order. Reusing
+        // scratch buffers must not carry moments over from the previous job.
+        if (profile.backend == "cuda") {
+            auto repeat = run();
+            FF_CHECK(first.orig_indices == repeat.orig_indices && first.L_top == repeat.L_top);
+            for (int r = 0; r < 4; ++r)
+                FF_CHECK(encode_f64_layout(first.p_top[r]) == encode_f64_layout(repeat.p_top[r]));
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Test 2: Full Stage-1 280-step parity (n=147, B=128)
     // -----------------------------------------------------------------------
