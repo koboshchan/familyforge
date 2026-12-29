@@ -177,6 +177,7 @@ func (s *State) handleV3TargetsSeed(w http.ResponseWriter, r *http.Request) {
 }
 
 type V3LeaseRequest struct {
+	LeanContext   bool                `json:"lean_context,omitempty"`
 	CPUBundle     bool                `json:"cpu_bundle,omitempty"`
 	GPUBundle     bool                `json:"gpu_bundle,omitempty"`
 	Build         int                 `json:"build"`
@@ -301,7 +302,7 @@ func (s *State) collectClosedBasinsLocked(n, limit int) []string {
 	}
 	out := make([]string, 0, minInt(limit, len(bm)))
 	for h, br := range bm {
-		if br != nil && (br.Status == BasinClosed || br.Status == BasinCertified) {
+		if br != nil && isClosedBasin(br.Status) {
 			out = append(out, h)
 			if len(out) >= limit {
 				break
@@ -526,7 +527,9 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 		radius = 2
 	}
 	var exact, nbrs []EliteCandidate
-	if picked.Stage != StageCloseCertify || !short {
+	selfContained := picked.Stage == StageCloseCertify || picked.Stage == StageSqueezeRefine ||
+		(picked.Stage == StageSqueezeBroad && picked.SeedBlobHash != "")
+	if !(req.LeanContext && selfContained) && (picked.Stage != StageCloseCertify || !short) {
 		exact, nbrs = s.collectElitesMetaLocked(picked.N, radius, req.EliteLimit)
 	}
 	if p.TokenID != "" {
@@ -573,7 +576,18 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 	if mainL <= 0 {
 		mainL = s.mainLForLocked(picked.N)
 	}
-	closedBasins := s.collectClosedBasinsLocked(picked.N, 160)
+	var closedBasins []string
+	if req.LeanContext && picked.Stage == StageCloseCertify {
+		// Close jobs only consult the hashes of their own inputs.
+		for _, item := range picked.InputItems {
+			br := s.Basins[picked.N][item.GraphHash]
+			if br != nil && isClosedBasin(br.Status) {
+				closedBasins = append(closedBasins, item.GraphHash)
+			}
+		}
+	} else {
+		closedBasins = s.collectClosedBasinsLocked(picked.N, 160)
+	}
 	jobOut := *picked
 	if len(picked.InputItems) > 0 {
 		jobOut.InputItems = append([]CandidateItem(nil), picked.InputItems...)
@@ -602,6 +616,10 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 		"reclaimed":       reclaimed,
 		"server_seq":      seq,
 		"baseline_sha":    baseSHA,
+	}
+	if req.LeanContext && jobOut.Stage == StageCloseCertify {
+		// Unlike a sampled list, this covers every input in the lease.
+		resp["inputs_checked"] = true
 	}
 	// Attach only granted blobs. Keep storage I/O outside State.Lock.
 	var inputs []byte
@@ -1322,6 +1340,11 @@ func (s *State) handleV3Sync(w http.ResponseWriter, r *http.Request) {
 	}
 	if waitSec > 20 {
 		waitSec = 20 // Safe margin below 35s Go WriteTimeout & 100s Cloudflare timeout
+	}
+
+	if p.Role == RoleWorker && filterN == 0 && r.URL.Query().Get("compact") == "1" {
+		s.workerSync(w, r, since, time.Duration(waitSec)*time.Second)
+		return
 	}
 
 	events, curSeq, fullResync := s.Events.WaitSince(

@@ -12,7 +12,8 @@ type EventBus struct {
 	seq     int64
 	ring    []SyncEvent
 	maxRing int
-	waiters map[chan struct{}]struct{}
+	epoch   int64
+	changed chan struct{}
 }
 
 func NewEventBus(maxRing int) *EventBus {
@@ -22,7 +23,7 @@ func NewEventBus(maxRing int) *EventBus {
 	return &EventBus{
 		ring:    make([]SyncEvent, 0, maxRing),
 		maxRing: maxRing,
-		waiters: make(map[chan struct{}]struct{}),
+		epoch:   time.Now().UnixMicro(),
 	}
 }
 
@@ -61,9 +62,9 @@ func (eb *EventBus) Publish(now time.Time, kind string, n int, data map[string]a
 	}
 	eb.ring = append(eb.ring, ev)
 
-	for ch := range eb.waiters {
-		close(ch)
-		delete(eb.waiters, ch)
+	if eb.changed != nil {
+		close(eb.changed)
+		eb.changed = nil
 	}
 	eb.mu.Unlock()
 	return ev
@@ -118,8 +119,12 @@ func (eb *EventBus) WaitSince(sinceSeq int64, filterN int, wait time.Duration, c
 		eb.mu.Unlock()
 		return eb.Since(sinceSeq, filterN)
 	}
-	ch := make(chan struct{})
-	eb.waiters[ch] = struct{}{}
+	// All listeners wait for the same next publication. Cancelled polls
+	// drop their own references without contending on the bus mutex.
+	if eb.changed == nil {
+		eb.changed = make(chan struct{})
+	}
+	ch := eb.changed
 	eb.mu.Unlock()
 
 	timer := time.NewTimer(wait)
@@ -128,13 +133,7 @@ func (eb *EventBus) WaitSince(sinceSeq int64, filterN int, wait time.Duration, c
 	select {
 	case <-ch:
 	case <-timer.C:
-		eb.mu.Lock()
-		delete(eb.waiters, ch)
-		eb.mu.Unlock()
 	case <-ctxDone:
-		eb.mu.Lock()
-		delete(eb.waiters, ch)
-		eb.mu.Unlock()
 	}
 	return eb.Since(sinceSeq, filterN)
 }

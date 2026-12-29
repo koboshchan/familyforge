@@ -100,25 +100,34 @@ class LiveStateMirror:
                 en = int(item.get("n") or 0)
                 if en > 0 and en not in self.elites_meta:
                     self.elites_meta[en] = [item]
-            if closed_basins:
+            # A lease covers one size. Only sync advances the global cursor.
+            if closed_basins and server_seq >= self.seq:
                 self.closed_basins.setdefault(n, set()).update(closed_basins)
-            if server_seq > self.seq:
-                self.seq = server_seq
 
     def apply_sync_payload(self, payload: Dict[str, Any]) -> int:
         applied = 0
         with self._lock:
-            if payload.get("full_resync"):
+            full = payload.get("full_resync")
+            compact = "sync_epoch" in payload
+            if full and compact:
+                self.best_L.clear()
+                self.closed_basins.clear()
+            if compact:
+                self.wins_count += int(payload.get("wins", 0))
+            if full or compact:
                 for k, v in (payload.get("best_L") or {}).items():
                     n = int(k)
                     fv = float(v)
                     if fv > 0:
                         self.best_L[n] = min(fv, self.best_L.get(n, fv))
-                self._parents.clear()
-                self.elites_meta.clear()
+                if full:
+                    self._parents.clear()
+                    self.elites_meta.clear()
                 for k, pool in (payload.get("top_elites") or {}).items():
                     if pool:
                         self.elites_meta[int(k)] = list(pool)
+                for k, hashes in (payload.get("reopened_basins") or {}).items():
+                    self.closed_basins.get(int(k), set()).difference_update(hashes)
                 for k, hashes in (payload.get("closed_basins") or {}).items():
                     if hashes:
                         self.closed_basins.setdefault(int(k), set()).update(hashes)
@@ -150,6 +159,8 @@ class LiveStateMirror:
                         self._replace_elites(n, cur_list[:12])
                     if data.get("closed") and data.get("graph_hash"):
                         self.closed_basins.setdefault(n, set()).add(str(data["graph_hash"]))
+                elif kind == "basin_reopened" and n > 0:
+                    self.closed_basins.get(n, set()).discard(data.get("graph_hash"))
                 elif kind == "basin_closed" and n > 0:
                     gh = data.get("graph_hash")
                     if gh:
@@ -164,7 +175,7 @@ class LiveStateMirror:
                         self.closed_basins.setdefault(n, set()).add(str(gh))
 
             sseq = int(payload.get("server_seq") or 0)
-            if sseq > self.seq:
+            if full or sseq > self.seq:
                 self.seq = sseq
         return applied
 
@@ -231,6 +242,8 @@ class FamilyForgeV3Client:
 
         # Keep cache_dir for existing callers. Transfers never create files.
         self.mirror = LiveStateMirror()
+        self._sync_lock = threading.Lock()
+        self._sync_epoch = 0
         self._sync_stop = threading.Event()
         self._sync_thread: Optional[threading.Thread] = None
 
@@ -473,10 +486,15 @@ class FamilyForgeV3Client:
         })
 
     def sync_once(self, wait_sec: int = 0) -> Dict[str, Any]:
-        qs = urlparse.urlencode({"since": self.mirror.seq, "wait": max(0, min(20, wait_sec))})
-        payload = self._request_json("GET", f"/api/v3/sync?{qs}", timeout=max(self.timeout, wait_sec + 10.0))
-        self.mirror.apply_sync_payload(payload)
-        return payload
+        with self._sync_lock:
+            qs = urlparse.urlencode({
+                "since": self.mirror.seq, "wait": max(0, min(20, wait_sec)),
+                "compact": 1, "epoch": self._sync_epoch,
+            })
+            payload = self._request_json("GET", f"/api/v3/sync?{qs}", timeout=max(self.timeout, wait_sec + 10.0))
+            self.mirror.apply_sync_payload(payload)
+            self._sync_epoch = int(payload.get("sync_epoch", 0))
+            return payload
 
     def start_background_sync(self, wait_sec: int = 12) -> None:
         if self._sync_thread is not None:

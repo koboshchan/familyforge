@@ -105,6 +105,29 @@ int main() {
     {
         auto dir = std::filesystem::temp_directory_path() / "ff_public_test_cache";
         LiveStateMirror cpu(dir), gpu(dir);
+        // A concurrent lease for 26 must not skip another size's closure.
+        cpu.apply_sync_payload(JsonValue::parse(R"({"sync_epoch":1,"full_resync":true,"server_seq":4})"));
+        cpu.apply_lease_context(26, 7, {}, {}, {}, 9);
+        FF_CHECK(cpu.current_seq() == 4);
+        cpu.apply_sync_payload(JsonValue::parse(
+            R"({"sync_epoch":1,"server_seq":9,"best_L":{"39":6.9},"closed_basins":{"39":["done"]}})"));
+        FF_CHECK(cpu.current_seq() == 9 && cpu.is_basin_closed(39, "done"));
+        auto checked = JsonValue::parse(R"([{"graph_hash":"done"}])");
+        cpu.apply_lease_context(39, 0, {}, {}, {}, 8, "", &checked);
+        FF_CHECK(cpu.is_basin_closed(39, "done"));
+        cpu.apply_lease_context(39, 0, {}, {}, {}, 10, "", &checked);
+        FF_CHECK(!cpu.is_basin_closed(39, "done"));
+        cpu.mark_basin_closed(39, "done");
+        cpu.apply_sync_payload(JsonValue::parse(
+            R"({"sync_epoch":1,"server_seq":10,"reopened_basins":{"39":["done"]}})"));
+        cpu.apply_lease_context(39, 0, {}, {}, JsonValue::parse(R"(["done"])"), 9);
+        FF_CHECK(!cpu.is_basin_closed(39, "done"));
+        cpu.mark_basin_closed(39, "done");
+        FF_CHECK(cpu.get_best_L(39, 8) == 6.9 && cpu.get_best_L(26, 8) == 7);
+        cpu.apply_sync_payload(JsonValue::parse(
+            R"({"sync_epoch":2,"server_seq":1,"full_resync":true,"best_L":{"39":7.5}})"));
+        FF_CHECK(cpu.current_seq() == 1 && !cpu.is_basin_closed(39, "done"));
+        FF_CHECK(cpu.get_best_L(39, 8) == 7.5);
         auto raw = encode_f64_layout(p26);
         auto hash = sha256_hex(raw);
         auto elite = JsonValue::object();
