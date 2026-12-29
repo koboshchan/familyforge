@@ -30,6 +30,7 @@ class NormalCholesky {
         int src_sn = 0;
         int p_begin = 0;
         int p_end = 0;
+        int offsets = -1;
     };
 
     struct CachedSymbolic {
@@ -46,6 +47,7 @@ class NormalCholesky {
         std::vector<size_t> diag_off;
         std::vector<int> upd_start;
         std::vector<SnUpdate> updates;
+        std::vector<uint16_t> offsets;
         std::vector<int> index;
     };
 
@@ -100,7 +102,8 @@ class NormalCholesky {
     int n = 0;
     const CachedSymbolic* active_sym_ = nullptr;
     uint64_t active_sym_id_ = 0;
-    std::vector<size_t> slots;  // A^T W A nonzero products -> offsets in L
+    // L is capped at 1,500,000 entries, well within 32-bit indices.
+    std::vector<uint32_t> slots;  // A^T W A nonzero products -> offsets in L
 
     // Exact CSR pattern cache for zero-overhead slots reuse across identical-pattern LPs
     int last_pattern_n_ = 0;
@@ -113,7 +116,7 @@ class NormalCholesky {
     std::vector<double> work;
     std::vector<double> panel_buf;
     std::vector<int> map_T;
-    std::vector<int> rel_idx;
+    std::vector<uint16_t> rel_idx;
 
     // -----------------------------------------------------------------------
     // Explicit AVX-512 / AVX2 FMA Micro-Kernels (with portable scalar tail)
@@ -734,7 +737,7 @@ class NormalCholesky {
         const double* __restrict val_d = val.data();
 
         slots.resize(products);
-        size_t* __restrict slot_out = slots.data();
+        uint32_t* __restrict slot_out = slots.data();
 
         int slot_cnt = 0;
         int q_cnt = 0;
@@ -757,7 +760,7 @@ class NormalCholesky {
                     const int cur_slot = slot_cnt++;
                     // Fast O(1) direct offset when r falls inside diagonal block of supernode s!
                     if (r < sn.col_begin + sn.width) {
-                        slot_out[cur_slot] = sn.val_offset + static_cast<size_t>(q) * sn.height + (r - sn.col_begin);
+                        slot_out[cur_slot] = static_cast<uint32_t>(sn.val_offset + static_cast<size_t>(q) * sn.height + (r - sn.col_begin));
                     } else {
                         qn[q_cnt] = qh[s];
                         qr[q_cnt] = r;
@@ -787,7 +790,7 @@ class NormalCholesky {
             while (qid >= 0) {
                 const int r = qr[qid];
                 if (rstamp[r] != st) return false;  // New edge outside cached envelope
-                slot_out[qs[qid]] = sn.val_offset + static_cast<size_t>(qq[qid]) * sn.height + rpos[r];
+                slot_out[qs[qid]] = static_cast<uint32_t>(sn.val_offset + static_cast<size_t>(qq[qid]) * sn.height + rpos[r]);
                 qid = qn[qid];
             }
         }
@@ -971,6 +974,26 @@ public:
             }
         }
 
+        // Each numeric factorization scatters the same rows. Materialize
+        // small plans once, keeping a bounded fallback for dense fill.
+        dst.offsets.clear();
+        constexpr size_t budget = 65536;
+        for (int t = 0; t < num_sn; ++t) {
+            const auto& target = dst.sns[t];
+            const int* rows = dst.sn_rows.data() + target.row_offset;
+            for (int i = 0; i < target.height; ++i) sc.row_pos[rows[i]] = i;
+            for (int ui = dst.upd_start[t]; ui < dst.upd_start[t + 1]; ++ui) {
+                auto& u = dst.updates[ui];
+                const auto& src = dst.sns[u.src_sn];
+                const int* from = dst.sn_rows.data() + src.row_offset + u.p_begin;
+                const int count = src.height - u.p_begin;
+                if (count == target.height - (from[0] - target.col_begin)) continue;
+                if (dst.offsets.size() + count > budget) continue;
+                u.offsets = static_cast<int>(dst.offsets.size());
+                for (int k = 0; k < count; ++k) dst.offsets.push_back(static_cast<uint16_t>(sc.row_pos[from[k]]));
+            }
+        }
+
         dst.n = n;
         dst.products = products;
         dst.sym_id = sc.next_sym_id++;
@@ -999,7 +1022,7 @@ public:
         const int* __restrict ptr_data = ptr.data();
         const double* __restrict val_data = val.data();
         const double* __restrict W_data = W.data();
-        const size_t* __restrict slot_data = slots.data();
+        const uint32_t* __restrict slot_data = slots.data();
         size_t pos = 0;
         const size_t m_rows = W.size();
         for (size_t i = 0; i < m_rows; ++i) {
@@ -1025,7 +1048,7 @@ public:
         const int* __restrict upd_st = sym.upd_start.data();
         const SnUpdate* __restrict upds = sym.updates.data();
         int* __restrict map_ptr = map_T.data();
-        int* __restrict rel_ptr = rel_idx.data();
+
         double* __restrict buf_ptr = panel_buf.data();
         const int* __restrict all_rows = sym.sn_rows.data();
 
@@ -1058,12 +1081,17 @@ public:
                         continue;
                     }
 
-                    if (!map_ready) {
-                        for (int p = 0; p < hT; ++p) map_ptr[rowsT[p]] = p;
-                        map_ready = true;
-                    }
-                    for (int idx = 0; idx < mS; ++idx) {
-                        rel_ptr[idx] = map_ptr[rowsS[p0 + idx]];
+                    const uint16_t* rel_ptr;
+                    if (upd.offsets >= 0) {
+                        rel_ptr = sym.offsets.data() + upd.offsets;
+                    } else {
+                        if (!map_ready) {
+                            for (int p = 0; p < hT; ++p) map_ptr[rowsT[p]] = p;
+                            map_ready = true;
+                        }
+                        for (int idx = 0; idx < mS; ++idx)
+                            rel_idx[idx] = static_cast<uint16_t>(map_ptr[rowsS[p0 + idx]]);
+                        rel_ptr = rel_idx.data();
                     }
 
                     if (wS == 1) {
@@ -1074,7 +1102,7 @@ public:
                             const int len = mS - a;
                             const double* __restrict c0 = LS + u;
                             double* __restrict dst = LT + static_cast<size_t>(rowsS[u] - cT) * hT;
-                            const int* __restrict rel_u = rel_ptr + a;
+                            const uint16_t* __restrict rel_u = rel_ptr + a;
                             for (int idx = 0; idx < len; ++idx) {
                                 dst[rel_u[idx]] -= v0 * c0[idx];
                             }
@@ -1122,7 +1150,7 @@ public:
                             double* d1 = LT + static_cast<size_t>(rowsS[u + 1] - cT) * hT;
                             double* d2 = LT + static_cast<size_t>(rowsS[u + 2] - cT) * hT;
                             double* d3 = LT + static_cast<size_t>(rowsS[u + 3] - cT) * hT;
-                            const int* __restrict rel_u = rel_ptr + a;
+                            const uint16_t* __restrict rel_u = rel_ptr + a;
                             d0[rel_u[0]] -= acc0[0];
                             d0[rel_u[1]] -= acc0[1]; d1[rel_u[1]] -= acc1[1];
                             d0[rel_u[2]] -= acc0[2]; d1[rel_u[2]] -= acc1[2]; d2[rel_u[2]] -= acc2[2];
@@ -1143,7 +1171,7 @@ public:
                                 const double* y = x + hS;
                                 const double* z = y + hS;
                                 double* dst = LT + static_cast<size_t>(rowsS[u] - cT) * hT;
-                                const int* rel = rel_ptr + a;
+                                const uint16_t* rel = rel_ptr + a;
                                 for (int i = 0; i < len; ++i)
                                     dst[rel[i]] -= dot3(x[0], y[0], z[0], x[i], y[i], z[i], i, len);
                                 continue;
@@ -1166,7 +1194,7 @@ public:
                                 }
                             }
                             double* __restrict dst = LT + static_cast<size_t>(rowsS[u] - cT) * hT;
-                            const int* __restrict rel_u = rel_ptr + a;
+                            const uint16_t* __restrict rel_u = rel_ptr + a;
                             for (int idx = 0; idx < len; ++idx) {
                                 dst[rel_u[idx]] -= acc[idx];
                             }

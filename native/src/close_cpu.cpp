@@ -874,14 +874,8 @@ SparseLPResult solve_sparse_box_lp_ipm(
                                std::vector<double>& out_dy,
                                std::vector<double>& out_dzl,
                                std::vector<double>& out_dzu) -> bool {
-        if (all_bounded) {
-            for (int j = 0; j < nv; ++j) {
-                rhs[j] = rd[j] + rlz[j] * inv_vl[j] - ruz[j] * inv_vu[j];
-            }
-        } else {
-            for (int j = 0; j < nv; ++j) {
-                rhs[j] = rd[j] + rlz[j] * inv_vl[j] - ruz[j] * inv_vu[j];
-            }
+        for (int j = 0; j < nv; ++j) {
+            rhs[j] = rd[j] + rlz[j] * inv_vl[j] - ruz[j] * inv_vu[j];
         }
         for (int i = 0; i < m; ++i) {
             double t = (rsy[i] - y[i] * rp[i]) * inv_s[i];
@@ -994,6 +988,7 @@ SparseLPResult solve_sparse_box_lp_ipm(
         }
 
         for (int i = 0; i < m; ++i) {
+            r_sy[i] = -s[i] * y[i];
             double is = 1.0 / s[i];
             inv_s[i] = is;
             W[i] = std::clamp(y[i] * is, 1e-14, 1e14);
@@ -1001,6 +996,8 @@ SparseLPResult solve_sparse_box_lp_ipm(
         if (all_bounded) {
             for (int j = 0; j < nv; ++j) {
                 double ivl = 1.0 / vl[j];
+                r_lz[j] = -vl[j] * zl[j];
+                r_uz[j] = -vu[j] * zu[j];
                 double ivu = 1.0 / vu[j];
                 inv_vl[j] = ivl;
                 inv_vu[j] = ivu;
@@ -1009,6 +1006,8 @@ SparseLPResult solve_sparse_box_lp_ipm(
         } else {
             for (int j = 0; j < nv; ++j) {
                 double ivl = 1.0 / vl[j];
+                r_lz[j] = -vl[j] * zl[j];
+                r_uz[j] = has_ub[j] ? (-vu[j] * zu[j]) : 0.0;
                 double ivu = has_ub[j] ? (1.0 / vu[j]) : 0.0;
                 inv_vl[j] = ivl;
                 inv_vu[j] = ivu;
@@ -1017,19 +1016,6 @@ SparseLPResult solve_sparse_box_lp_ipm(
         }
 
         factored = factor.factor(row_ptr, val, W, Dx);
-        // Predictor (affine scaling, sigma = 0)
-        for (int i = 0; i < m; ++i) r_sy[i] = -s[i] * y[i];
-        if (all_bounded) {
-            for (int j = 0; j < nv; ++j) {
-                r_lz[j] = -vl[j] * zl[j];
-                r_uz[j] = -vu[j] * zu[j];
-            }
-        } else {
-            for (int j = 0; j < nv; ++j) {
-                r_lz[j] = -vl[j] * zl[j];
-                r_uz[j] = has_ub[j] ? (-vu[j] * zu[j]) : 0.0;
-            }
-        }
         if (!build_and_solve(r_sy, r_lz, r_uz, dx_aff, ds_aff, dy_aff, dzl_aff, dzu_aff)) break;
 
         auto [ap_aff, ad_aff] = max_step(dx_aff, ds_aff, dy_aff, dzl_aff, dzu_aff, 1.0);
@@ -1051,17 +1037,17 @@ SparseLPResult solve_sparse_box_lp_ipm(
         double sigma = ratio * ratio * ratio;
         double target = sigma * mu;
 
-        // Corrector
-        for (int i = 0; i < m; ++i) r_sy[i] = target - s[i] * y[i] - ds_aff[i] * dy_aff[i];
+        // Reuse the negative complementarity products from the predictor.
+        for (int i = 0; i < m; ++i) r_sy[i] = target + r_sy[i] - ds_aff[i] * dy_aff[i];
         if (all_bounded) {
             for (int j = 0; j < nv; ++j) {
-                r_lz[j] = target - vl[j] * zl[j] - dx_aff[j] * dzl_aff[j];
-                r_uz[j] = target - vu[j] * zu[j] + dx_aff[j] * dzu_aff[j];
+                r_lz[j] = target + r_lz[j] - dx_aff[j] * dzl_aff[j];
+                r_uz[j] = target + r_uz[j] + dx_aff[j] * dzu_aff[j];
             }
         } else {
             for (int j = 0; j < nv; ++j) {
-                r_lz[j] = target - vl[j] * zl[j] - dx_aff[j] * dzl_aff[j];
-                r_uz[j] = has_ub[j] ? (target - vu[j] * zu[j] + dx_aff[j] * dzu_aff[j]) : 0.0;
+                r_lz[j] = target + r_lz[j] - dx_aff[j] * dzl_aff[j];
+                r_uz[j] = has_ub[j] ? (target + r_uz[j] + dx_aff[j] * dzu_aff[j]) : 0.0;
             }
         }
         if (!build_and_solve(r_sy, r_lz, r_uz, dx, ds, dy, dzl, dzu)) break;
