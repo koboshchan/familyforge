@@ -1,4 +1,5 @@
 #include "ff_v3_client.hpp"
+#include "ff_win32_ui.hpp"
 #include "ff_gzip.hpp"
 #include "ff_sha256.hpp"
 #include <sqlite3.h>
@@ -586,6 +587,10 @@ bool FamilyForgeV3Client::warm() const {
     return offline_ && offline_->warm();
 }
 
+bool FamilyForgeV3Client::recovering() const {
+    return offline_ && offline_->recovering.load();
+}
+
 void FamilyForgeV3Client::replay_offline() {
     if (!offline_) return;
     offline_->replay([this](const std::string& id, const std::string& hash, const auto& raw) {
@@ -635,7 +640,8 @@ JsonValue FamilyForgeV3Client::request_json(
         } catch (const std::exception& e) {
             std::string msg = e.what();
             // A dropped reply does not imply the server rejected a mutation; intentional local disconnect must not retry.
-            if ((offline_ && path.find("/api/v3/sync?") == 0) || method == "POST" || msg.rfind("HTTP 4", 0) == 0 ||
+            if (path == "/api/v3/worker/session" || (offline_ && path.find("/api/v3/sync?") == 0) ||
+                method == "POST" || msg.rfind("HTTP 4", 0) == 0 ||
                 msg.find("WebSocket disconnected") != std::string::npos ||
                 msg.find("WebSocket stopped") != std::string::npos) {
                 throw;
@@ -652,6 +658,37 @@ JsonValue FamilyForgeV3Client::request_json(
 bool FamilyForgeV3Client::health() {
     auto resp = socket_.request("GET", "/health", nullptr, 0, timeout_ms_);
     return resp.status == 200 && lower_trim(resp.body_text()) == "ok";
+}
+
+void FamilyForgeV3Client::configure_gui_session(const std::filesystem::path& dir, const WorkerTelemetry& telemetry) {
+    set_admin_session(telemetry.admin_session());
+    if (!telemetry.admin_session()) {
+        try {
+            enable_offline(dir);
+        } catch (const std::exception& e) {
+            if (telemetry.deferred_update() || telemetry.snapshot().link == WorkerLink::Offline) throw;
+            std::fprintf(stderr, "[gui] offline cache unavailable: %s\n", e.what());
+        }
+    }
+}
+
+JsonValue FamilyForgeV3Client::get_gui_session(const std::filesystem::path& dir) {
+    try {
+        JsonValue st = get_worker_session();
+        if (is_admin_session()) {
+            try { st = get_stats(); } catch (...) {}
+        }
+        st["role"] = is_admin_session() ? "admin" : "worker";
+        st["offline_start"] = false;
+        return st;
+    } catch (const WorkerUnavailable&) {
+        enable_offline(dir);
+        if (!warm()) throw WorkerUnavailable("Offline mode requires a warm cache. Connect first.");
+        auto st = JsonValue::object();
+        st["role"] = "worker";
+        st["offline_start"] = true;
+        return st;
+    }
 }
 
 JsonValue FamilyForgeV3Client::get_worker_session() {
@@ -705,7 +742,7 @@ std::future<WorkerReply> FamilyForgeV3Client::begin_lease(
     const std::vector<std::string>& families,
     int lease_ttl_sec,
     bool allow_auto_wave) {
-    if (offline_ && offline_->recovering.load())
+    if (recovering())
         throw std::runtime_error("waiting for offline synchronization");
     JsonValue fams = JsonValue::array();
     for (const auto& f : families) fams.push_back(JsonValue(f));
@@ -1091,35 +1128,59 @@ JsonValue FamilyForgeV3Client::sync_once(int wait_sec) {
     return payload;
 }
 
-void FamilyForgeV3Client::start_background_sync(int wait_sec) {
+void FamilyForgeV3Client::start_background_sync(int wait_sec, WorkerTelemetry* telemetry) {
     std::lock_guard<std::mutex> lk(sync_lifecycle_mu_);
     if (sync_thread_.joinable()) return;
     sync_stop_.store(false);
-    sync_thread_ = std::thread([this, wait_sec]() {
+    // Block both GUI lease sockets until the initial sync and replay attempt.
+    if (telemetry && offline_) offline_->recovering.store(true);
+    sync_thread_ = std::thread([this, wait_sec, telemetry]() {
         bool refresh = true;
+        auto next_cache_check = std::chrono::steady_clock::now();
         std::mt19937 rng(std::random_device{}());
         while (!sync_stop_.load()) {
             try {
-                sync_once(refresh ? 0 : wait_sec);
+                auto reply = sync_once(refresh ? 0 : wait_sec);
+                // A busy event stream should not read SQLite for every delta.
+                auto now = std::chrono::steady_clock::now();
+                if (!refresh && !reply["full_resync"].as_bool() && now < next_cache_check) continue;
+                next_cache_check = now + std::chrono::seconds(3);
                 refresh = false;
             } catch (const std::exception& e) {
                 if (sync_stop_.load()) break;
                 refresh = true;
                 if (offline_) offline_->recovering.store(true);
                 // A rejected login or an invalid payload is not an outage.
-                const std::string msg = e.what();
-                if (offline_ && msg.find("HTTP ") == std::string::npos &&
-                    (msg.find("WebSocket") != std::string::npos || msg.find("connect") != std::string::npos ||
-                     msg.find("timeout") != std::string::npos || msg.find("timed out") != std::string::npos)) {
-                    try { offline_->compute(); }
-                    catch (const std::exception& err) { std::fprintf(stderr, "[offline] %s\n", err.what()); }
+                if (offline_ && dynamic_cast<const WorkerUnavailable*>(&e)) {
+                    try {
+                        if (telemetry) telemetry->set_link(offline_->has_search() ? WorkerLink::Offline : WorkerLink::Waiting);
+                        if (!telemetry || telemetry->can_search_offline()) offline_->compute();
+                        if (telemetry && !offline_->has_search()) telemetry->set_link(WorkerLink::Waiting);
+                    } catch (const std::exception& err) {
+                        if (telemetry) telemetry->set_link(WorkerLink::SyncError);
+                        std::fprintf(stderr, "[offline] %s\n", err.what());
+                    }
+                } else if (telemetry) {
+                    telemetry->set_link(WorkerLink::SyncError);
                 }
                 std::unique_lock<std::mutex> clk(sync_cv_mu_);
                 sync_cv_.wait_for(clk, std::chrono::milliseconds(1800 + rng() % 1200), [this]() { return sync_stop_.load(); });
                 continue;
             }
-            try { replay_offline(); }
-            catch (const std::exception& err) { std::fprintf(stderr, "[offline] replay pending: %s\n", err.what()); }
+            if (telemetry && recovering()) telemetry->set_link(WorkerLink::Syncing);
+            try {
+                replay_offline();
+                if (telemetry) telemetry->set_link(offline_ && offline_->has_search() ?
+                    WorkerLink::CacheReady : WorkerLink::Online);
+            } catch (const std::exception& err) {
+                if (telemetry) telemetry->set_link(WorkerLink::SyncError);
+                std::fprintf(stderr, "[offline] replay pending: %s\n", err.what());
+            }
+            if (telemetry && telemetry->deferred_update()) {
+                // Resume the normal release check before taking any online leases.
+                telemetry->request_update();
+                break;
+            }
             if (offline_) offline_->recovering.store(false);
         }
     });

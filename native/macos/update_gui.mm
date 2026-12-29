@@ -117,7 +117,7 @@ NSString *install(FFRelease *release, NSURL *archive, NSURL *stage, NSURL *insta
 }
 }  // namespace
 
-void FFCheckForUpdate(void (^completion)(FFRelease *, NSString *)) {
+void FFCheckForUpdate(void (^completion)(FFRelease *, NSString *, BOOL)) {
     auto url = [NSURL URLWithString:@"https://api.github.com/repos/koboshchan/familyforge/releases/latest"];
     auto http = session(25);
     [[http dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *networkError) {
@@ -167,7 +167,12 @@ void FFCheckForUpdate(void (^completion)(FFRelease *, NSString *)) {
             }
         }
         [http finishTasksAndInvalidate];
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(update, error); });
+        BOOL unavailable = [networkError.domain isEqualToString:NSURLErrorDomain] &&
+            (networkError.code == NSURLErrorNotConnectedToInternet ||
+             networkError.code == NSURLErrorCannotFindHost || networkError.code == NSURLErrorDNSLookupFailed ||
+             networkError.code == NSURLErrorCannotConnectToHost || networkError.code == NSURLErrorTimedOut ||
+             networkError.code == NSURLErrorNetworkConnectionLost);
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(update, error, unavailable); });
     }] resume];
 }
 

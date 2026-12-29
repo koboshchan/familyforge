@@ -24,9 +24,9 @@ Local P95 publication-to-wakeup times for 0, 5, 10 and 20 ms windows were approx
 
 ### Offline behavior
 
-The [CLI instructions](../README.md#worker-sync-and-offline-mode) describe setup and limits. The coordinator issues separate standby assignments during eligible leases. A standby assignment is excluded from live queue counts. Its existing job ID becomes the downstream GPU job ID on receipt of a verified pack. The coordinator checks worker identity, token, baseline, expiration, shape, finite coordinates and checksum. It flushes a durable log record before acknowledging the transition. Retrying the same bytes returns the original success while the receipt exists. Pruned receipts cannot create new work.
+The [GUI and CLI instructions](../README.md#worker-sync-and-offline-mode) describe setup and limits. The coordinator issues separate standby assignments during eligible leases. A standby assignment is excluded from live queue counts. Its existing job ID becomes the downstream GPU job ID on receipt of a verified pack. The coordinator checks worker identity, token, baseline, expiration, shape, finite coordinates and checksum. It flushes a durable log record before acknowledging the transition. Retrying the same bytes returns the original success while the receipt exists. Pruned receipts cannot create new work.
 
-For end-to-end testing, set `FF_TEST_CPU_WORKER` to the native CLI, `FF_TEST_GPU_WORKER` to a CUDA or Metal CLI, and `FF_TEST_PYTHON` to a Python interpreter with the project dependencies. Run `go test -race -count=1 ./...` in `server/`. Restart tests take the coordinator offline on loopback, check that an empty cache refuses to start, then restore the same endpoint after seeing a saved pack.
+For end-to-end testing, set `FF_TEST_CPU_WORKER` to the native CLI, `FF_TEST_GPU_WORKER` to a CUDA or Metal CLI, `FF_TEST_GUI_PROBE` to the native `ff_native_core_tests` executable, and `FF_TEST_PYTHON` to a Python interpreter with the project dependencies. Run `go test -race -count=1 ./...` in `server/`. Restart tests take the coordinator offline on loopback, check that an empty cache refuses to start, then restore the same endpoint after seeing a saved pack.
 
 ## Original design and baseline
 

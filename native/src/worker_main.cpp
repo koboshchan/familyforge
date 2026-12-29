@@ -492,7 +492,7 @@ public:
     }
 
     JsonValue run() {
-        client_.start_background_sync(12);
+        client_.start_background_sync(12, telemetry_);
 
         std::vector<std::thread> threads;
         if (!plan_.gpu_roles.empty() && plan_.has_gpu) {
@@ -825,6 +825,10 @@ private:
                     continue;
                 }
 
+                if (queue.empty() && gpu_client_.recovering()) {
+                    sleep_interruptible(0.25);
+                    continue;
+                }
                 const auto start = tick();
                 std::optional<PrefetchedGpuJob> fetched;
                 try {
@@ -1238,6 +1242,10 @@ private:
         while (pending.valid() || !should_stop()) {
             if (!pending.valid()) {
                 if (telemetry_ && !telemetry_->wait_until_cpu_slot_active(slot_id, stop_)) break;
+                if (client_.recovering()) {
+                    sleep_interruptible(0.25);
+                    continue;
+                }
                 if (!try_claim_job_slot()) break;
             }
             auto lease_start = Clock::now();
@@ -1886,7 +1894,7 @@ std::string resolve_stable_worker_id(const std::filesystem::path& ckpt_dir, cons
 #ifndef FF_RELEASE_BUILD
 #define FF_RELEASE_BUILD 0
 #endif
-static bool check_gui_update(bool autostart) {
+static bool check_gui_update(bool autostart, bool* deferred = nullptr) {
     const auto pid = std::to_wstring(GetCurrentProcessId());
     const auto event_name = L"Local\\FamilyForgeUpdate" + pid;
     HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, event_name.c_str());
@@ -1909,7 +1917,13 @@ static bool check_gui_update(bool autostart) {
         HANDLE handles[] = {ready, pi.hProcess};
         if (WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
             DWORD code = 1;
-            current = GetExitCodeProcess(pi.hProcess, &code) && code == 0;
+            if (GetExitCodeProcess(pi.hProcess, &code)) {
+                if (deferred) *deferred = code == 3;
+                current = code == 0 || (deferred && *deferred);
+                if (code == 3 && !deferred)
+                    MessageBoxW(nullptr, L"Update check unavailable. Reconnect and reopen FamilyForge.",
+                                L"FamilyForge", MB_ICONWARNING);
+            }
         }
         CloseHandle(pi.hProcess);
     } else {
@@ -2013,12 +2027,13 @@ int entry_main(int argc, char** argv) {
         }
 
 #ifdef _WIN32
+        bool deferred_update = false;
         if (args.logout_saved_token) {
             dpapi_clear_token();
         }
 
         if (args.ui_mode) {
-            if (!check_gui_update(args.autostart)) return 2;
+            if (!check_gui_update(args.autostart, &deferred_update)) return 2;
             // Load persisted GUI settings first; explicit command-line args always override saved values.
             SavedUiSettings saved = load_ui_settings();
             if (!args.server_url_explicit) {
@@ -2128,6 +2143,7 @@ int entry_main(int argc, char** argv) {
             hooks.clear_saved_token = args.logout_saved_token;
 #else
             Win32UiAppHooks hooks;
+            hooks.deferred_update = deferred_update;
 #endif
             hooks.server_url = args.server_url;
             hooks.initial_token = args.logout_saved_token ? "" : args.auth_token;
@@ -2160,12 +2176,11 @@ int entry_main(int argc, char** argv) {
                     FamilyForgeV3Client probe(
                         server_url, tok, checkpoint_for(server_url),
                         args.worker_id, plan.device_label, primary_caps, 12000);
-                    JsonValue st = probe.get_worker_session();
-                    if (probe.is_admin_session()) {
-                        try { st = probe.get_stats(); } catch (...) {}
-                    }
+                    JsonValue st = probe.get_gui_session(checkpoint_for(server_url));
                     if (st_out) *st_out = std::move(st);
                     return "";
+                } catch (const WorkerUnavailable& exc) {
+                    return exc.what();
                 } catch (const std::exception& exc) {
                     std::string msg = exc.what();
                     if (msg.find("HTTP 401") != std::string::npos) {
@@ -2221,17 +2236,13 @@ int entry_main(int argc, char** argv) {
                 session_bank = std::make_shared<SharedMainBank>(load_initial_bank(session_args.checkpoint_dir));
 #endif
                 auto sess = std::make_shared<RunningUiSession>(session_args, tok, plan, session_bank, primary_caps, tel);
-                try {
-                    if (session_args.offline) {
-                        sess->client.enable_offline(session_args.checkpoint_dir);
-                        if (sess->gpu_client_owner) sess->gpu_client_owner->share_state(sess->client);
-                    }
-                    JsonValue s0 = sess->client.get_worker_session();
-                    if (sess->gpu_client_owner) {
-                        sess->gpu_client_owner->set_admin_session(sess->client.is_admin_session());
-                    }
-                    tel->apply_server_stats(s0);
-                } catch (...) {}
+                // Reuse the login probe. A second synchronous request would stall
+                // the dashboard for the full network timeout during an outage.
+                sess->client.configure_gui_session(session_args.checkpoint_dir, *tel);
+                if (sess->gpu_client_owner) {
+                    sess->gpu_client_owner->share_state(sess->client);
+                    sess->gpu_client_owner->set_admin_session(tel->admin_session());
+                }
                 if (sess->client.is_admin_session()) {
                     sync_baseline_from_server_if_needed(sess->client, *sess->sb_ptr, session_args.checkpoint_dir);
                     if (args.seed_targets_if_empty && !sess->sb_ptr->empty()) {
@@ -2248,6 +2259,7 @@ int entry_main(int argc, char** argv) {
                             if (sess->poll_stop.load() || t.quit_requested() || t.logout_requested()) return;
                             std::this_thread::sleep_for(std::chrono::milliseconds(100));
                         }
+                        if (sess->client.recovering()) continue;
                         try {
                             if (sess->client.is_admin_session()) {
                                 JsonValue st = sess->client.get_stats();
@@ -2278,7 +2290,7 @@ int entry_main(int argc, char** argv) {
             hooks.verify_token = [&](const std::string& tok, JsonValue* st) {
                 return verify_token(args.server_url, tok, st);
             };
-            hooks.on_update_required = []() { (void)check_gui_update(true); };
+            hooks.on_update_required = [](bool start) { return check_gui_update(start); };
             hooks.start_worker_session = [&](const std::string& tok, std::shared_ptr<WorkerTelemetry> tel) {
                 return start_worker_session(args.server_url, tok, std::move(tel));
             };
@@ -2310,8 +2322,8 @@ int entry_main(int argc, char** argv) {
         bool connected = false;
         try {
             connected = client.health();
-        } catch (const std::exception& e) {
-            if (!args.offline || std::string(e.what()).find("HTTP ") != std::string::npos) throw;
+        } catch (const WorkerUnavailable&) {
+            if (!args.offline) throw;
             if (!client.warm()) throw std::runtime_error("Offline mode requires a warm, unexpired cache. Run --offline while connected first.");
             std::fprintf(stderr, "[offline] starting with verified cached assignments\n");
         }

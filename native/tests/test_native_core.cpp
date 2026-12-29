@@ -44,7 +44,69 @@ ff::Layout make_tilted_fixture(int n, double spacing = 1.03, double tilt = 0.08)
 }
 }  // namespace
 
-int main() {
+// Invoked by the coordinator's loopback outage test. Exercise the same login,
+// pause, cache and reconnect code as both GUIs without accessing saved tokens.
+static int gui_probe(const std::string& url, const std::filesystem::path& dir, bool live) {
+    using namespace ff;
+    using namespace std::chrono_literals;
+    WorkerTelemetry tel;
+    auto caps = JsonValue::parse(R"({"roles":["family_search"],"backend":"cpu","cpu_cores":1})");
+    FamilyForgeV3Client client(url, "offline", dir, "cpu", "cpu", caps);
+    try {
+        auto info = client.get_gui_session(dir);
+        const bool offline = info["offline_start"].as_bool();
+        tel.initialize_session(info, offline);
+        client.configure_gui_session(dir, tel);
+        if (live) {
+            FF_CHECK(!offline && client.warm());
+            client.start_background_sync(1, &tel);
+            bool monitoring = false, lost = false;
+            for (int i = 0; i < 450; ++i) {
+                auto link = tel.snapshot().link;
+                if (!monitoring && link == WorkerLink::CacheReady) {
+                    std::fprintf(stderr, "[gui] monitoring\n");
+                    monitoring = true;
+                }
+                if (link == WorkerLink::Offline) lost = true;
+                if (lost && link == WorkerLink::CacheReady && !client.recovering()) break;
+                std::this_thread::sleep_for(100ms);
+            }
+            client.stop_background_sync();
+            FF_CHECK(monitoring && lost && !tel.update_requested() && !client.recovering());
+            return 0;
+        }
+        if (!offline) {
+            client.sync_once();
+            std::vector<uint8_t> inputs;
+            client.finish_lease(client.begin_lease(caps, {}, 600, false), inputs);
+            FF_CHECK(client.warm());
+            return 0;
+        }
+        tel.set_paused(true);
+        FF_CHECK(tel.snapshot().link == WorkerLink::Offline && !tel.can_search_offline());
+        client.start_background_sync(1, &tel);
+        std::this_thread::sleep_for(3500ms);
+        std::fprintf(stderr, "[gui] starting searches\n");
+        tel.set_paused(false);
+        for (int i = 0; i < 450 && !tel.update_requested(); ++i) std::this_thread::sleep_for(100ms);
+        client.stop_background_sync();
+        FF_CHECK(tel.update_requested() && tel.snapshot().link == WorkerLink::CacheReady);
+        try {
+            client.begin_lease(caps, {}, 600, false);
+            FF_CHECK(false);
+        } catch (const std::runtime_error& e) {
+            FF_CHECK(std::string(e.what()).find("waiting for offline") != std::string::npos);
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s\n", e.what());
+        return 1;
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc == 4 && std::string(argv[1]) == "--gui-probe") return gui_probe(argv[2], argv[3], false);
+    if (argc == 4 && std::string(argv[1]) == "--gui-live") return gui_probe(argv[2], argv[3], true);
     using namespace ff;
 
     // 1. SHA-256 test vectors

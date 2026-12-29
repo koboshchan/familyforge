@@ -148,7 +148,9 @@ Pass `--merged-csv /path/to/baseline.csv` if you have a local baseline table (`i
 
 Updated native and Python workers automatically negotiate scoped sync with the coordinator. Best scores and baseline changes reach all workers. Detailed closure updates cover up to 32 recently used sizes and expire from the subscription after two minutes without a lease. Older installations keep the previous sync protocol.
 
-To enable offline work, use a named worker token in `FAMILYFORGE_TOKEN` and set `FAMILYFORGE_URL`. **Run with `--offline` while connected first.** Choose one of these commands and reuse the same worker ID, token, server URL and checkpoint directory on each start.
+**Windows and macOS GUI** — Offline mode is automatic. Sign in with a named worker token and start the worker while online. Once the dashboard shows **Offline cache ready**, it can run cached CPU searches during an outage, even after a restart with the same profile. **Stop** pauses new searches. The worker keeps checking for connectivity and uploads saved results automatically. If a network outage prevented the startup release check, the GUI repeats it before accepting new online leases. A rejected token or a failed release verification still blocks startup.
+
+**Command line** — To enable offline work, use a named worker token in `FAMILYFORGE_TOKEN` and set `FAMILYFORGE_URL`. **Run with `--offline` while connected first.** Choose one of these commands and reuse the same worker ID, token, server URL and checkpoint directory on each start.
 
 ```sh
 ./native/build/familyforge_v3_native --role cpu --worker-id desk-1 --checkpoint-dir ./forge_ckpt --offline
@@ -159,7 +161,7 @@ python -m familyforge.worker --role cpu --worker-id desk-1 --checkpoint-dir ./fo
 2. During an outage the worker runs CPU family searches from that parent. The coordinator issues up to eight standby assignments per worker, each valid for 24 hours and producing up to 64 seeds. After these run out the worker waits for connectivity. GPU stages and certification continue to require online leases.
 3. The worker saves each finished pack in a local SQLite file under the checkpoint directory. On reconnect it syncs with the coordinator and retries outstanding uploads. A successful upload creates one GPU job, even if the worker missed the first acknowledgement. Expired assignments, conflicting results and assignments from an obsolete baseline are retired. Normal in-flight leases still follow their usual expiration and requeue rules.
 
-Keep the checkpoint directory private and persistent. To stop offline computation, omit `--offline`. Restart with the flag while online to submit any saved packs. See the [sync design and measurements](docs/worker-sync-plan.md).
+Keep the checkpoint directory private and persistent. To disable offline mode on the command line, omit `--offline`. Restart with the flag while online to submit any saved packs. See the [sync design and measurements](docs/worker-sync-plan.md).
 
 ---
 

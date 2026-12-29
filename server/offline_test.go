@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -66,17 +67,32 @@ func TestOfflineReplay(t *testing.T) {
 }
 
 func TestNativeOfflineRestart(t *testing.T) {
-	testOfflineRestart(t, os.Getenv("FF_TEST_CPU_WORKER"), false)
+	testOfflineRestart(t, os.Getenv("FF_TEST_CPU_WORKER"), "native")
 }
-func TestPythonOfflineRestart(t *testing.T) { testOfflineRestart(t, os.Getenv("FF_TEST_PYTHON"), true) }
+func TestPythonOfflineRestart(t *testing.T) {
+	testOfflineRestart(t, os.Getenv("FF_TEST_PYTHON"), "python")
+}
+func TestGUIOfflineRestart(t *testing.T) {
+	testOfflineRestart(t, os.Getenv("FF_TEST_GUI_PROBE"), "gui")
+}
+func TestGUIOfflineLive(t *testing.T) {
+	testOfflineRestart(t, os.Getenv("FF_TEST_GUI_PROBE"), "gui-live")
+}
 
 type offlineLog struct {
-	b     bytes.Buffer
-	saved chan struct{}
+	b          bytes.Buffer
+	saved      chan struct{}
+	monitoring chan struct{}
 }
 
 func (l *offlineLog) Write(p []byte) (int, error) {
 	n, err := l.b.Write(p)
+	if bytes.Contains(l.b.Bytes(), []byte("[gui] monitoring")) {
+		select {
+		case l.monitoring <- struct{}{}:
+		default:
+		}
+	}
 	if bytes.Contains(l.b.Bytes(), []byte("[offline] saved")) {
 		select {
 		case l.saved <- struct{}{}:
@@ -86,9 +102,10 @@ func (l *offlineLog) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func testOfflineRestart(t *testing.T, bin string, python bool) {
+func testOfflineRestart(t *testing.T, bin, mode string) {
+	python, gui, live := mode == "python", mode == "gui", mode == "gui-live"
 	if bin == "" {
-		t.Skip("set FF_TEST_CPU_WORKER or FF_TEST_PYTHON")
+		t.Skip("set FF_TEST_CPU_WORKER, FF_TEST_GUI_PROBE or FF_TEST_PYTHON")
 	}
 	bin, err := filepath.Abs(bin)
 	if err != nil {
@@ -109,14 +126,25 @@ func testOfflineRestart(t *testing.T, bin string, python bool) {
 	s.V3Jobs["a"] = &V3Job{ID: "a", Status: "pending", Stage: StageFamilySearch, N: 39, MainL: 7, Family: "mixed_all", BatchSize: 8}
 	s.V3JobOrder = []string{"a"}
 	dir := t.TempDir()
-	srv := httptest.NewServer(s.buildMux())
+	srv := httptest.NewUnstartedServer(s.buildMux())
+	connections := make(chan net.Conn, 4)
+	if live {
+		srv.Config.ConnState = func(c net.Conn, state http.ConnState) {
+			if state == http.StateHijacked {
+				connections <- c
+			}
+		}
+	}
+	srv.Start()
 	addr, url := srv.Listener.Addr().String(), srv.URL
 	defer srv.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
 	defer cancel()
 	command := func(cache string) *exec.Cmd {
 		args := []string{"--server-url", url, "--worker-id", "cpu", "--device", "cpu", "--role", "cpu", "--cpu-workers", "1", "--offline", "--checkpoint-dir", cache, "--max-jobs", "1", "--no-auto-wave"}
-		if python {
+		if gui || live {
+			args = []string{"--gui-probe", url, cache}
+		} else if python {
 			args = append([]string{"-m", "familyforge.worker"}, args...)
 		} else {
 			args = append(args, "--no-seed-targets")
@@ -134,13 +162,34 @@ func testOfflineRestart(t *testing.T, bin string, python bool) {
 	if err != nil || !bytes.Contains(out, []byte("cache warmed")) {
 		t.Fatalf("warm %v %s", err, out)
 	}
-	srv.Close()
-	out, err = command(t.TempDir()).CombinedOutput()
-	if err == nil || !bytes.Contains(out, []byte("requires a warm")) {
-		t.Fatalf("cold %v %s", err, out)
+	if gui {
+		s.Lock()
+		s.WorkerTokens["gpu"].RevokedAt = "revoked"
+		s.Unlock()
+		out, err = command(dir).CombinedOutput()
+		if err == nil || !(bytes.Contains(out, []byte("401")) || bytes.Contains(out, []byte("403"))) {
+			t.Fatalf("warm cache bypassed token rejection: %v %s", err, out)
+		}
+		s.Lock()
+		s.WorkerTokens["gpu"].RevokedAt = ""
+		s.Unlock()
 	}
 	cmd := command(dir)
-	log := offlineLog{saved: make(chan struct{}, 1)}
+	if live {
+		cmd.Args[1] = "--gui-live"
+		select {
+		case <-connections: // The initial cache-warming process has already exited.
+		default:
+			t.Fatal("missing initial GUI connection")
+		}
+	} else {
+		srv.Close()
+		out, err = command(t.TempDir()).CombinedOutput()
+		if err == nil || !bytes.Contains(out, []byte("requires a warm")) {
+			t.Fatalf("cold %v %s", err, out)
+		}
+	}
+	log := offlineLog{saved: make(chan struct{}, 1), monitoring: make(chan struct{}, 1)}
 	cmd.Stdout = &log
 	cmd.Stderr = &log
 	if err = cmd.Start(); err != nil {
@@ -148,6 +197,21 @@ func testOfflineRestart(t *testing.T, bin string, python bool) {
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
+	if live {
+		select {
+		case err = <-done:
+			t.Fatalf("GUI startup: %v %s", err, log.b.String())
+		case <-log.monitoring:
+			srv.Close()
+			// Hijacked WebSockets survive httptest.Server.Close.
+			select {
+			case c := <-connections:
+				c.Close()
+			default:
+				t.Fatal("missing active GUI connection")
+			}
+		}
+	}
 	// Let a disconnected process persist work, then restore the same endpoint.
 	select {
 	case err = <-done:
@@ -164,6 +228,9 @@ func testOfflineRestart(t *testing.T, bin string, python bool) {
 	defer srv2.Close()
 	err = <-done
 	t.Log(log.b.String())
+	if gui && !strings.Contains(strings.Split(log.b.String(), "[offline] saved")[0], "[gui] starting searches") {
+		t.Fatal("GUI ran a cached search while paused")
+	}
 	if err != nil || !strings.Contains(log.b.String(), "[offline] saved") || !strings.Contains(log.b.String(), "[offline] synchronized") {
 		t.Fatalf("resume %v", err)
 	}

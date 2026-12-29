@@ -100,6 +100,10 @@ class OfflineCache {
         q.bind(1, baseline);
         q.row();
     }
+    bool has_search() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return !next().id.empty();
+    }
     bool warm() {
         std::lock_guard<std::mutex> lk(mu_);
         if (!next().id.empty())

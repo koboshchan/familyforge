@@ -293,6 +293,24 @@ void WorkerTelemetry::update_gpu_stats(int util_pct, double vram_gb) {
     gpu_vram_gb_ = vram_gb;
 }
 
+const char* worker_link_label(WorkerLink link) {
+    switch (link) {
+    case WorkerLink::CacheReady: return "Offline cache ready";
+    case WorkerLink::Offline: return "Offline - cached CPU work";
+    case WorkerLink::Waiting: return "Offline - waiting for network";
+    case WorkerLink::Syncing: return "Syncing saved work";
+    case WorkerLink::SyncError: return "Sync failed - retrying";
+    default: return "Online";
+    }
+}
+
+void WorkerTelemetry::initialize_session(const JsonValue& st, bool deferred_update) {
+    admin_ = st["role"].as_string() == "admin";
+    deferred_update_ = deferred_update;
+    set_link(st["offline_start"].as_bool() ? WorkerLink::Offline : WorkerLink::Online);
+    apply_server_stats(st);
+}
+
 void WorkerTelemetry::apply_server_stats(const JsonValue& st) {
     if (!st.is_object()) return;
     std::lock_guard<std::mutex> lk(mu_);
@@ -358,6 +376,7 @@ TelemetrySnapshot WorkerTelemetry::snapshot() const {
 
     std::lock_guard<std::mutex> lk(mu_);
     TelemetrySnapshot out;
+    out.link = link_.load();
     out.paused = paused_.load();
     out.uptime_sec = std::max(0.0, std::chrono::duration<double>(now - started_tp_).count());
     out.current_score = current_score_;
@@ -834,6 +853,7 @@ struct MainWindowCtx {
     int tick_counter = 0;
     std::wstring cached_gpu_str = L"Checking...";
     bool window_closed = false;
+    bool resume_after_update = false;
 };
 
 std::wstring format_int_commas(long long v) {
@@ -896,7 +916,10 @@ void refresh_main_window(MainWindowCtx& ctx) {
     set_progress_permille(ctx.hProgBar, ctx.cProgPermille, static_cast<int>(std::llround(pct * 10.0)));
 
     // 2. Current Target
-    if (snap.paused) {
+    if (snap.link == WorkerLink::Offline || snap.link == WorkerLink::Waiting ||
+        snap.link == WorkerLink::Syncing || snap.link == WorkerLink::SyncError) {
+        swprintf_s(buf, L"%s", utf8_to_wide(worker_link_label(snap.link)).c_str());
+    } else if (snap.paused) {
         if (snap.active_n > 0) {
             swprintf_s(buf, L"n = %d   (Paused)", snap.active_n);
         } else {
@@ -1042,7 +1065,10 @@ void refresh_main_window(MainWindowCtx& ctx) {
     // 5. Bottom Status & Start/Stop Button
     std::wstring up = format_hms(snap.uptime_sec);
     std::wstring st_line;
-    if (snap.paused) {
+    if (snap.link != WorkerLink::Online) {
+        st_line = (snap.paused ? L"Stopped  |  " : L"") + utf8_to_wide(worker_link_label(snap.link));
+        if (!snap.paused && snap.link == WorkerLink::CacheReady) st_line = L"Running  |  " + st_line;
+    } else if (snap.paused) {
         st_line = (snap.jobs_done == 0)
             ? L"Status: Ready (Stopped) — click Start Worker"
             : (L"Status: Stopped (Paused)  (Uptime " + up + L")");
@@ -1072,6 +1098,7 @@ LRESULT CALLBACK MainWorkerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_TIMER: {
             if (ctx && wp == IDT_UI_REFRESH) {
                 if (ctx->telemetry && ctx->telemetry->update_requested()) {
+                    ctx->resume_after_update = !ctx->telemetry->is_paused();
                     SendMessageW(hwnd, WM_CLOSE, 0, 0);
                     return 0;
                 }
@@ -1137,7 +1164,7 @@ LRESULT CALLBACK MainWorkerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 bool run_main_worker_window(
     HINSTANCE hInst,
     const UiFonts& F,
-    const Win32UiAppHooks& hooks,
+    Win32UiAppHooks& hooks,
     const std::string& token,
     const JsonValue& initial_stats) {
     auto telemetry = std::make_shared<WorkerTelemetry>();
@@ -1151,9 +1178,7 @@ bool run_main_worker_window(
     if (!hooks.autostart) {
         telemetry->set_paused(true);
     }
-    if (initial_stats.is_object()) {
-        telemetry->apply_server_stats(initial_stats);
-    }
+    telemetry->initialize_session(initial_stats, hooks.deferred_update);
 
     MainWindowCtx ctx;
     ctx.hooks = &hooks;
@@ -1293,14 +1318,26 @@ bool run_main_worker_window(
     }
 
     if (!is_logout && telemetry->update_requested() && hooks.on_update_required) {
-        hooks.on_update_required();
+        const bool current = hooks.on_update_required(ctx.resume_after_update);
+        if (current && hooks.deferred_update) {
+            hooks.deferred_update = false;
+            hooks.autostart = ctx.resume_after_update;
+            return true;
+        }
     }
     return is_logout;
 }
 
 }  // namespace
 
-int run_win32_worker_ui(const Win32UiAppHooks& hooks) {
+int run_win32_worker_ui(const Win32UiAppHooks& initial_hooks) {
+    auto hooks = initial_hooks;
+    hooks.verify_token = [&](const std::string& token, JsonValue* stats) -> std::string {
+        auto error = initial_hooks.verify_token(token, stats);
+        if (error.empty() && hooks.deferred_update && !(*stats)["offline_start"].as_bool())
+            return "Update check unavailable. Reconnect and reopen FamilyForge.";
+        return error;
+    };
     // Enforce single-instance per GUI profile directory so duplicate desktop workers cannot start accidentally,
     // while isolated test profiles (FAMILYFORGE_GUI_PROFILE) remain independent.
     std::wstring prof_dir = default_dpapi_token_path().parent_path().wstring();
@@ -1394,7 +1431,9 @@ int run_win32_worker_ui(const Win32UiAppHooks& hooks) {
             }
         }
 
+        const bool deferred = hooks.deferred_update;
         bool logged_out = run_main_worker_window(hInst, F, hooks, active_tok, init_stats);
+        if (deferred && !hooks.deferred_update) continue;  // Update check passed. Verify the same login again.
         SecureZeroMemory(active_tok.data(), active_tok.size());
         active_tok.clear();
         if (!logged_out) {

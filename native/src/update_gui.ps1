@@ -12,7 +12,16 @@ $installed = @()
 try {
     $parent = Get-Process -Id $GuiPid
     $dir = Split-Path -LiteralPath $parent.Path
-    $release = Invoke-RestMethod -Uri $base -Headers $headers -TimeoutSec 25
+    try {
+        $release = Invoke-RestMethod -Uri $base -Headers $headers -TimeoutSec 25
+    } catch [System.Net.WebException] {
+        # Code 3 permits only a cache-verified offline start. Never defer a failed
+        # certificate check, an HTTP rejection or a known mandatory update.
+        if ($_.Exception.Status.ToString() -in @('NameResolutionFailure','ProxyNameResolutionFailure','ConnectFailure','Timeout','ConnectionClosed','ReceiveFailure','SendFailure')) {
+            exit 3
+        }
+        throw
+    }
     if ($null -eq $release.assets) { throw 'Missing release asset list. Retry shortly.' }
     $asset = @($release.assets | Where-Object name -eq $zip)
     # Another platform may ship first. Only a Windows asset can gate Windows.

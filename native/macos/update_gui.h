@@ -7,5 +7,5 @@
 @property(nonatomic, strong) NSURL *downloadURL;
 @end
 
-void FFCheckForUpdate(void (^completion)(FFRelease *release, NSString *error));
+void FFCheckForUpdate(void (^completion)(FFRelease *release, NSString *error, BOOL unavailable));
 void FFInstallUpdate(FFRelease *release, BOOL autostart, void (^completion)(NSString *error));

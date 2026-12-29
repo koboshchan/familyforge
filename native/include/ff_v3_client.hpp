@@ -22,6 +22,8 @@
 
 namespace ff {
 
+class WorkerTelemetry;
+
 // Each mirror owns its current elite references. Hybrid clients share one WAL
 // database and pending batch per checkpoint directory.
 class LocalBlobCache {
@@ -122,10 +124,13 @@ public:
     void share_state(FamilyForgeV3Client& owner) { shared_ = &owner.mirror(); offline_ = owner.offline_; }
     void enable_offline(const std::filesystem::path& dir);
     bool warm() const;
+    bool recovering() const;
     void replay_offline();
 
     bool health();
     JsonValue get_worker_session();
+    void configure_gui_session(const std::filesystem::path& dir, const WorkerTelemetry& telemetry);
+    JsonValue get_gui_session(const std::filesystem::path& dir);
     JsonValue get_stats();
     bool is_admin_session() const { return is_admin_.load(); }
     void set_admin_session(bool v) { is_admin_.store(v); }
@@ -174,7 +179,7 @@ public:
         const std::function<void()>& after_enqueue = {});
 
     JsonValue sync_once(int wait_sec = 0);
-    void start_background_sync(int wait_sec = 10);
+    void start_background_sync(int wait_sec = 10, WorkerTelemetry* telemetry = nullptr);
     void stop_background_sync();
 
 private:
