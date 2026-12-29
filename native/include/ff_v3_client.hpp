@@ -5,6 +5,7 @@
 #include "ff_worker_socket.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
@@ -52,7 +53,12 @@ public:
         const JsonValue& closed_basins,
         int64_t server_seq,
         const std::string& baseline_sha = "",
-        const JsonValue* checked_inputs = nullptr);
+        const JsonValue* checked_inputs = nullptr,
+        const JsonValue* reply = nullptr);
+    std::string watch_query();
+    JsonValue watched_sizes() const;
+    void pending(int n, const std::string& hash, int change);
+    void invalidate(int n);
 
     int apply_sync_payload(const JsonValue& payload);
 
@@ -69,7 +75,10 @@ public:
 private:
     LocalBlobCache parents_;
     mutable std::mutex mu_;
-    int64_t seq_ = 0;
+    int64_t seq_ = 0, epoch_ = 0, generation_ = 0;
+    struct Watch { int64_t revision = -1, hint = -1; std::chrono::steady_clock::time_point touched; };
+    std::map<int, Watch> watch_;
+    std::map<std::pair<int, std::string>, int> pending_;
     std::string baseline_sha_;
     std::unordered_map<int, double> best_L_;
     std::unordered_map<int, std::vector<JsonValue>> elites_meta_;
@@ -77,6 +86,24 @@ private:
     int wins_count_ = 0;
 };
 
+// Optimistic suppression is scoped to the lifetime of a report.
+class PendingClosures {
+    LiveStateMirror& mirror_;
+    int n_;
+    std::vector<std::string> hashes_;
+public:
+    PendingClosures(LiveStateMirror& m, int n) : mirror_(m), n_(n) {}
+    void add(const std::string& hash) {
+        if (hash.empty()) return;
+        hashes_.push_back(hash);
+        mirror_.pending(n_, hash, 1);
+    }
+    ~PendingClosures() {
+        for (const auto& h : hashes_) mirror_.pending(n_, h, -1);
+    }
+};
+
+class OfflineCache;
 class FamilyForgeV3Client {
 public:
     FamilyForgeV3Client(
@@ -91,7 +118,11 @@ public:
     ~FamilyForgeV3Client();
 
     const std::string& worker_id() const { return worker_id_; }
-    LiveStateMirror& mirror() { return mirror_; }
+    LiveStateMirror& mirror() { return shared_ ? *shared_ : mirror_; }
+    void share_state(FamilyForgeV3Client& owner) { shared_ = &owner.mirror(); offline_ = owner.offline_; }
+    void enable_offline(const std::filesystem::path& dir);
+    bool warm() const;
+    void replay_offline();
 
     bool health();
     JsonValue get_worker_session();
@@ -156,6 +187,9 @@ private:
     int timeout_ms_;
 
     LiveStateMirror mirror_;
+    LiveStateMirror* shared_ = nullptr;
+    std::shared_ptr<OfflineCache> offline_;
+    std::string cache_key_;
     std::mutex sync_mu_;
     int64_t sync_epoch_ = 0;
 

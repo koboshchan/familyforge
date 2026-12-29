@@ -631,7 +631,6 @@ class HeterogeneousWorkerRunner:
                     continue
 
                 # Deduplicate survivors against live global closed_basins before uploading blobs!
-                known_closed = self.client.mirror.get_closed_basins(n)
                 seen_local: Set[str] = set()
                 survivors_to_send: List[Tuple[np.ndarray, Dict[str, Any]]] = []
                 local_dedup_skip = 0
@@ -642,8 +641,9 @@ class HeterogeneousWorkerRunner:
                         continue
                     arr = p_top[rank_i]
                     gh = layout_basin_hash_np(arr)
-                    if gh in seen_local or gh in known_closed:
-                        if gh in known_closed:
+                    closed = self.client.mirror.is_closed(n, gh)
+                    if gh in seen_local or closed:
+                        if closed:
                             local_dedup_skip += 1
                         continue
                     seen_local.add(gh)
@@ -785,6 +785,7 @@ class HeterogeneousWorkerRunner:
             L_main = float(job.get("main_L") or self.main_sides.get(n, math.ceil(math.sqrt(n))))
             t0 = time.perf_counter()
 
+            pending = []
             try:
                 with V3LeaseHeartbeater(
                     self.client, lease_id, n=n,
@@ -801,7 +802,11 @@ class HeterogeneousWorkerRunner:
                             if self._stop.is_set() or hb.canceled or hb.expired:
                                 break
                             in_hash = str(it.get("graph_hash") or "")
+                            if self.client.mirror.is_closed(n, in_hash):
+                                continue
                             raw_b = self.client.get_blob(str(it["blob_hash"]))
+                            if self.client.mirror.is_closed(n, in_hash):
+                                continue
                             p_cand = decode_f64_layout(raw_b, n)
                             L_ref = self.client.mirror.get_best_L(n, L_main)
 
@@ -840,8 +845,8 @@ class HeterogeneousWorkerRunner:
                                 "csv_text": cr.get("csv_text", "") if beats else "",
                             }
                             cands_out.append(cand_entry)
-                            self.client.mirror.mark_basin_closed(n, in_hash)
-                            self.client.mirror.mark_basin_closed(n, cand_entry["graph_hash"])
+                            self.client.mirror.add_pending(n, in_hash, pending)
+                            self.client.mirror.add_pending(n, cand_entry["graph_hash"], pending)
                             self.ckpt.save_elites(n, [p_best], [L_best])
 
                             if beats:
@@ -957,7 +962,7 @@ class HeterogeneousWorkerRunner:
                                 "csv_text": cr_dc.get("csv_text", "") if beats_dc else "",
                             }
                             fs_cands.append(entry_dc)
-                            self.client.mirror.mark_basin_closed(n, entry_dc["graph_hash"])
+                            self.client.mirror.add_pending(n, entry_dc["graph_hash"], pending)
                             self.ckpt.save_elites(n, [p_dc], [L_dc])
                             if beats_dc:
                                 if self.ckpt.record_certified_win(n, cr_dc, fam):
@@ -1001,10 +1006,13 @@ class HeterogeneousWorkerRunner:
                         self._untrack_lease(lease_id)
                         self._record_done(is_gpu=False, wins=fs_wins)
             except Exception as exc:
+                self.client.mirror.invalidate(n)
                 print(f"[cpu-{slot_id}] job error on n={n} ({stage}): {exc}", flush=True)
                 self.client.release_lease(lease_id)
                 self._untrack_lease(lease_id)
                 self._refund_job_slot()
+            finally:
+                self.client.mirror.clear_pending(pending)
 
     def run(self) -> Dict[str, Any]:
         prev_int = signal.getsignal(signal.SIGINT)
@@ -1098,6 +1106,7 @@ def run_v3_worker(
     max_jobs: int = 0,
     seed_targets_if_empty: bool = True,
     allow_auto_wave: bool = True,
+    offline: bool = False,
 ) -> Dict[str, Any]:
     """Programmatic entrypoint for Colab notebooks, CLI workers, and integration tests."""
     ckpt = CheckpointManager(checkpoint_dir, hf_repo_id=hf_repo_id, hf_token=hf_token)
@@ -1107,7 +1116,8 @@ def run_v3_worker(
         cpu_workers_arg=cpu_workers,
         enable_mps=enable_mps,
     )
-    wid = worker_id or f"{socket.gethostname()}-{plan['device_label'][:18]}-{int(time.time()) % 100000}"
+    suffix = "offline" if offline else str(int(time.time()) % 100000)
+    wid = worker_id or f"{socket.gethostname()}-{plan['device_label'][:18]}-{suffix}"
 
     primary_caps = plan["gpu_caps"] or plan["cpu_caps"] or {}
     client = FamilyForgeV3Client(
@@ -1118,14 +1128,30 @@ def run_v3_worker(
         device_type=plan["device_label"],
         capabilities=primary_caps,
     )
-    if not client.health():
+    if offline:
+        from .offline import OfflineCache
+        client.offline = OfflineCache(Path(checkpoint_dir), client.base_url, wid, auth_token)
+    try:
+        connected = client.health()
+    except RuntimeError as exc:
+        from urllib.error import HTTPError
+        if not offline or not isinstance(exc.__cause__, OSError) or isinstance(exc.__cause__, HTTPError):
+            raise
+        if not client.offline.warm():
+            raise RuntimeError("Offline mode requires a warm, unexpired cache. Run --offline while connected first.") from exc
+        client._recovering.set()
+        connected = False
+    if offline and connected:
+        client.sync_once()
+        client.offline.replay(client._request_raw)
+    if not connected and not offline:
         raise RuntimeError(f"FamilyForge v3 server health check failed: {server_url}")
 
-    if seed_targets_if_empty:
+    if connected and seed_targets_if_empty:
         _seed_server_targets_if_needed(client, merged_csv=merged_csv)
 
     print(
-        f"[v3-worker] Connected to {server_url} as {wid}\n"
+        f"[v3-worker] {'Connected to' if connected else 'Waiting for'} {server_url} as {wid}\n"
         f"            GPU roles={plan['gpu_roles']} ({plan['device_label']}) | "
         f"CPU roles={plan['cpu_roles']} ({plan['cpu_workers']} processes / {plan['total_cores']} cores)",
         flush=True,
@@ -1166,6 +1192,7 @@ def main() -> None:
     ap.add_argument("--cpu-close-budget", type=float, default=32.0)
     ap.add_argument("--max-jobs", type=int, default=0, help="0 = run continuously; >0 = stop after N jobs")
     ap.add_argument("--no-auto-wave", action="store_true", help="Disable UCB auto-wave job synthesis when queue is empty")
+    ap.add_argument("--offline", action="store_true", help="Warm standby CPU searches and run them during outages")
     args = ap.parse_args()
 
     if not args.auth_token.strip():
@@ -1190,6 +1217,7 @@ def main() -> None:
         cpu_close_budget_sec=args.cpu_close_budget,
         max_jobs=args.max_jobs,
         allow_auto_wave=not args.no_auto_wave,
+        offline=args.offline,
     )
     print("[v3-worker] Summary:", summary, flush=True)
 

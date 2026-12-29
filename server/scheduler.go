@@ -515,6 +515,14 @@ func (s *State) reclaimExpiredLocked(now time.Time) int {
 	}
 
 	for id, j := range s.V3Jobs {
+		if j != nil && j.Status == "offline" && (!now.Before(j.ExpiresAt) || j.Offline == nil || j.Offline.Baseline != s.BaselineSHA) {
+			j.Status = "completed"
+			j.CompletedAt = now
+			j.Offline = nil
+			recs = append(recs, walRecord{Op: "v3_job_upsert", V3Job: j})
+			continue
+		}
+
 		if j != nil && j.Status == "leased" && !j.ExpiresAt.IsZero() && now.After(j.ExpiresAt) {
 			s.V2.TotalRequeues++
 			reclaimed++
@@ -699,6 +707,7 @@ func (s *State) setBasinStatusLocked(br *BasinRecord, status string) {
 }
 
 func (s *State) upsertBasinLocked(n int, hash, status string, L float64, blobHash, family, workerID string, now time.Time) (*BasinRecord, bool) {
+	delete(s.closedSnapshots, n)
 	family = normalizeFamilyName(family)
 	if hash == "" {
 		hash = fmt.Sprintf("%s_%.9f", family, L)

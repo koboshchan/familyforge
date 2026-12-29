@@ -72,11 +72,13 @@ func serveWorkerCall(ctx context.Context, mux http.Handler, handshake *http.Requ
 	if xri := handshake.Header.Get("X-Real-IP"); xri != "" {
 		r.Header.Set("X-Real-IP", xri)
 	}
-	r.Header.Set("Accept-Encoding", "gzip")
+	if u.Path != "/api/v3/sync" || handshake.Header.Get("X-Worker-Gzip") == "1" {
+		r.Header.Set("Accept-Encoding", "gzip")
+	}
 	mux.ServeHTTP(out, r)
 	// Old clients only understand gzip on blob and baseline downloads.
 	if handshake.Header.Get("X-Worker-Gzip") == "1" && out.status == http.StatusOK &&
-		out.header.Get("Content-Type") == "application/json" && out.Len() >= 1024 {
+		out.header.Get("Content-Type") == "application/json" && out.header.Get("Content-Encoding") == "" && out.Len() >= 1024 {
 		if gz, err := GzipBytes(out.Bytes()); err == nil && len(gz) < out.Len() {
 			out.Buffer = *bytes.NewBuffer(gz)
 			out.header.Set("Content-Encoding", "gzip")

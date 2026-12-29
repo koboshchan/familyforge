@@ -144,6 +144,25 @@ Pass `--merged-csv /path/to/baseline.csv` if you have a local baseline table (`i
 
 ---
 
+## Worker sync and offline mode
+
+Updated native and Python workers automatically negotiate scoped sync with the coordinator. Best scores and baseline changes reach all workers. Detailed closure updates cover up to 32 recently used sizes and expire from the subscription after two minutes without a lease. Older installations keep the previous sync protocol.
+
+To enable offline work, use a named worker token in `FAMILYFORGE_TOKEN` and set `FAMILYFORGE_URL`. **Run with `--offline` while connected first.** Choose one of these commands and reuse the same worker ID, token, server URL and checkpoint directory on each start.
+
+```sh
+./native/build/familyforge_v3_native --role cpu --worker-id desk-1 --checkpoint-dir ./forge_ckpt --offline
+python -m familyforge.worker --role cpu --worker-id desk-1 --checkpoint-dir ./forge_ckpt --offline
+```
+
+1. Wait for `[offline] cache warmed`. This requires the updated coordinator and an eligible lease with a verified layout or seed pack. Old checkpoints alone are insufficient. A disconnected start with a cold cache fails.
+2. During an outage the worker runs CPU family searches from that parent. The coordinator issues up to eight standby assignments per worker, each valid for 24 hours and producing up to 64 seeds. After these run out the worker waits for connectivity. GPU stages and certification continue to require online leases.
+3. The worker saves each finished pack in a local SQLite file under the checkpoint directory. On reconnect it syncs with the coordinator and retries outstanding uploads. A successful upload creates one GPU job, even if the worker missed the first acknowledgement. Expired assignments, conflicting results and assignments from an obsolete baseline are retired. Normal in-flight leases still follow their usual expiration and requeue rules.
+
+Keep the checkpoint directory private and persistent. To stop offline computation, omit `--offline`. Restart with the flag while online to submit any saved packs. See the [sync design and measurements](docs/worker-sync-plan.md).
+
+---
+
 ## Short-lived CPU workers and queue timings
 
 The server requires build 17 or later for new leases. Native releases send the build number in the WebSocket handshake (`X-Worker-Build`) and each lease request (integer `build`). An older worker can finish active jobs and receives an empty lease with `update_required` and `minimum_build`. Relaunch an older GUI to check for updates, or replace the CLI package with the latest verified release. For a local build of an exact release commit, pass its published build number to CMake as `-DFF_WORKER_BUILD=N`. Unversioned builds default to 0.

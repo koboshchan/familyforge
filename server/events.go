@@ -8,12 +8,19 @@ import (
 
 // EventBus maintains a bounded ring buffer of monotonic SyncEvents and wakes long-poll / SSE listeners.
 type EventBus struct {
-	mu      sync.Mutex
-	seq     int64
-	ring    []SyncEvent
-	maxRing int
-	epoch   int64
-	changed chan struct{}
+	mu                   sync.Mutex
+	seq                  int64
+	ring                 []SyncEvent
+	maxRing              int
+	epoch                int64
+	changed              chan struct{}
+	generation, winTotal int64
+	subs                 map[*subscriber]bool
+	bySize               map[int]map[*subscriber]bool
+	batchWindow          time.Duration
+	flush                *time.Timer
+	dirty                map[int]bool
+	replies              map[replyKey][]byte
 }
 
 func NewEventBus(maxRing int) *EventBus {
@@ -21,9 +28,10 @@ func NewEventBus(maxRing int) *EventBus {
 		maxRing = EventRingSize
 	}
 	return &EventBus{
-		ring:    make([]SyncEvent, 0, maxRing),
-		maxRing: maxRing,
-		epoch:   time.Now().UnixMicro(),
+		ring:        make([]SyncEvent, 0, maxRing),
+		maxRing:     maxRing,
+		epoch:       time.Now().UnixMicro(),
+		batchWindow: 5 * time.Millisecond,
 	}
 }
 
@@ -61,6 +69,7 @@ func (eb *EventBus) Publish(now time.Time, kind string, n int, data map[string]a
 		eb.ring = eb.ring[:len(eb.ring)-drop]
 	}
 	eb.ring = append(eb.ring, ev)
+	eb.notifyLocked(ev)
 
 	if eb.changed != nil {
 		close(eb.changed)

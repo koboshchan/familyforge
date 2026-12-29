@@ -828,6 +828,7 @@ func (s *State) buildMux() *http.ServeMux {
 		m.HandleFunc("/api/v3/worker/session", s.handleV3WorkerSession)
 		m.HandleFunc("/api/v3/targets/seed", s.handleV3TargetsSeed)
 		m.HandleFunc("/api/v3/lease", s.handleV3Lease)
+		m.HandleFunc("/api/v3/offline-report", s.handleOfflineReport)
 		m.HandleFunc("/api/v3/heartbeat", s.handleV3Heartbeat)
 		m.HandleFunc("/api/v3/release", s.handleV3Release)
 		m.HandleFunc("/api/v3/candidates", s.handleV3Candidates)

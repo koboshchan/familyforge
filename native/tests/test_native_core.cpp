@@ -101,6 +101,33 @@ int main() {
                     rep26.L_literal.substr(0, 20).c_str());
     }
 
+    // A delayed lease must not undo a newer snapshot, best or reopen.
+    {
+        LiveStateMirror m(std::filesystem::temp_directory_path() / "ff_scoped_test");
+        m.apply_sync_payload(JsonValue::parse(
+            R"({"sync_version":2,"sync_epoch":10,"server_seq":1,"full_resync":true})"));
+        auto scoped = JsonValue::parse(R"({"sync_epoch":10,"replace_size":true})");
+        auto hashes = JsonValue::parse(R"(["done"])");
+        m.apply_lease_context(39, 7, {}, {}, hashes, 3, "base", nullptr, &scoped);
+        FF_CHECK(m.watch_query() == "39.3" && m.current_seq() == 1 && m.is_basin_closed(39, "done"));
+        m.apply_sync_payload(JsonValue::parse(
+            R"({"sync_version":2,"sync_epoch":10,"server_seq":4,"covered":[39],"reopened_basins":{"39":["done"]}})"));
+        m.apply_lease_context(39, 6, {}, {}, hashes, 3, "late", nullptr, &scoped);
+        FF_CHECK(!m.is_basin_closed(39, "done") && m.get_best_L(39, 10) == 7 && m.baseline_sha() == "base");
+        {
+            PendingClosures pending(m, 39);
+            pending.add("pending");
+            FF_CHECK(m.is_basin_closed(39, "pending"));
+        }
+        FF_CHECK(!m.is_basin_closed(39, "pending"));
+        m.apply_sync_payload(JsonValue::parse(
+            R"({"sync_version":2,"sync_epoch":11,"server_seq":0,"full_resync":true,"covered":[39],"replace":{"39":["fresh"]}})"));
+        m.apply_lease_context(39, 6, {}, {}, hashes, 100, "late", nullptr, &scoped);
+        FF_CHECK(m.is_basin_closed(39, "fresh") && !m.is_basin_closed(39, "done"));
+        m.invalidate(39);
+        FF_CHECK(m.watch_query() == "39.-1" && m.watched_sizes().arr_val.empty());
+    }
+
     // 6. Share both pending and committed parents until their last live reference.
     {
         auto dir = std::filesystem::temp_directory_path() / "ff_public_test_cache";

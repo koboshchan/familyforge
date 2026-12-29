@@ -9,12 +9,13 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import random
 import os
 from pathlib import Path
 import socket
 import threading
 import time
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from urllib import error as urlerror
 from urllib import parse as urlparse
 from urllib import request as urlrequest
@@ -61,6 +62,11 @@ class LiveStateMirror:
         self.elites_meta: Dict[int, List[Dict[str, Any]]] = {}
         self.closed_basins: Dict[int, Set[str]] = {}
         self.wins_count: int = 0
+        self.epoch = self.generation = 0
+        self.watch = {}
+        self.hints = {}
+        self.touched = {}
+        self.pending = {}
         self._parents: Dict[int, Dict[str, bytes]] = {}
 
     def _replace_elites(self, n: int, elites: List[Dict[str, Any]]) -> None:
@@ -88,8 +94,33 @@ class LiveStateMirror:
         neighbor_elites: Optional[List[Dict[str, Any]]],
         closed_basins: Optional[Iterable[str]],
         server_seq: int = 0,
+        reply=None,
     ) -> None:
         with self._lock:
+            scoped = reply and "sync_epoch" in reply
+            if scoped:
+                epoch, generation = reply["sync_epoch"], reply.get("generation", 0)
+                if self.epoch and (epoch, generation) != (self.epoch, self.generation):
+                    return
+                self.epoch, self.generation = epoch, generation
+                rev = self.watch.pop(n, -1)
+                self.watch[n] = rev
+                self.touched[n] = time.monotonic()
+                if len(self.watch) > 32:
+                    oldest = next(iter(self.watch))
+                    self.touched.pop(oldest, None)
+                    self.watch.pop(oldest)
+                    self.hints.pop(oldest, None)
+                    self.closed_basins.pop(oldest, None)
+                if server_seq < max(rev, self.hints.get(n, -1)):
+                    return
+                self.hints[n] = server_seq
+                if reply.get("replace_size"):
+                    self.closed_basins[n] = set()
+                    self.watch[n] = server_seq
+                elif reply.get("inputs_checked"):
+                    for item in reply["job"].get("input_items") or []:
+                        self.closed_basins.get(n, set()).discard(item.get("graph_hash"))
             if best_L and best_L > 0:
                 cur = self.best_L.get(n)
                 if cur is None or best_L < cur:
@@ -101,7 +132,7 @@ class LiveStateMirror:
                 if en > 0 and en not in self.elites_meta:
                     self.elites_meta[en] = [item]
             # A lease covers one size. Only sync advances the global cursor.
-            if closed_basins and server_seq >= self.seq:
+            if closed_basins and (scoped or server_seq >= self.seq):
                 self.closed_basins.setdefault(n, set()).update(closed_basins)
 
     def apply_sync_payload(self, payload: Dict[str, Any]) -> int:
@@ -109,10 +140,31 @@ class LiveStateMirror:
         with self._lock:
             full = payload.get("full_resync")
             compact = "sync_epoch" in payload
+            scoped = payload.get("sync_version") == 2
+            epoch, generation = payload.get("sync_epoch", 0), payload.get("generation", 0)
+            seq = payload.get("server_seq", 0)
+            if scoped and not full and ((epoch, generation) != (self.epoch, self.generation) or seq < self.seq):
+                return 0
             if full and compact:
+                self.epoch, self.generation = epoch, generation
+                self.watch = dict.fromkeys(self.watch, -1)
+                self.hints.clear()
                 self.best_L.clear()
                 self.closed_basins.clear()
-            if compact:
+            covered = set()
+            if scoped:
+                self.wins_count = payload.get("win_total", 0)
+                for n in payload.get("covered") or []:
+                    if n not in self.watch or self.watch[n] > seq:
+                        continue
+                    replace = (payload.get("replace") or {}).get(str(n))
+                    if replace is not None:
+                        self.closed_basins[n] = set(replace)
+                    elif self.watch[n] < 0:
+                        continue
+                    self.watch[n] = seq
+                    covered.add(n)
+            elif compact:
                 self.wins_count += int(payload.get("wins", 0))
             if full or compact:
                 for k, v in (payload.get("best_L") or {}).items():
@@ -127,8 +179,12 @@ class LiveStateMirror:
                     if pool:
                         self.elites_meta[int(k)] = list(pool)
                 for k, hashes in (payload.get("reopened_basins") or {}).items():
+                    if scoped and int(k) not in covered:
+                        continue
                     self.closed_basins.get(int(k), set()).difference_update(hashes)
                 for k, hashes in (payload.get("closed_basins") or {}).items():
+                    if scoped and int(k) not in covered:
+                        continue
                     if hashes:
                         self.closed_basins.setdefault(int(k), set()).update(hashes)
 
@@ -159,7 +215,7 @@ class LiveStateMirror:
                         self._replace_elites(n, cur_list[:12])
                     if data.get("closed") and data.get("graph_hash"):
                         self.closed_basins.setdefault(n, set()).add(str(data["graph_hash"]))
-                elif kind == "basin_reopened" and n > 0:
+                elif kind in ("basin_reopened", "basin_removed") and n > 0:
                     self.closed_basins.get(n, set()).discard(data.get("graph_hash"))
                 elif kind == "basin_closed" and n > 0:
                     gh = data.get("graph_hash")
@@ -194,9 +250,43 @@ class LiveStateMirror:
             if cur is None or val < cur:
                 self.best_L[n] = float(val)
 
+    def watched(self):
+        with self._lock:
+            cutoff = time.monotonic() - 120
+            for n in list(self.watch):
+                if self.touched.get(n, 0) < cutoff:
+                    self.watch.pop(n)
+                    self.closed_basins.pop(n, None)
+                    self.hints.pop(n, None)
+                    self.touched.pop(n, None)
+            return dict(self.watch)
+
+    def is_closed(self, n, graph):
+        with self._lock:
+            return graph in self.closed_basins.get(n, ()) or (n, graph) in self.pending
+
+    def add_pending(self, n, graph, tracked):
+        if graph:
+            with self._lock:
+                tracked.append((n, graph))
+                self.pending[n, graph] = self.pending.get((n, graph), 0) + 1
+
+    def clear_pending(self, tracked):
+        with self._lock:
+            for key in tracked:
+                self.pending[key] -= 1
+                if not self.pending[key]:
+                    del self.pending[key]
+
+    def invalidate(self, n):
+        with self._lock:
+            self.closed_basins.pop(n, None)
+            if n in self.watch:
+                self.watch[n] = -1
+
     def get_closed_basins(self, n: int) -> Set[str]:
         with self._lock:
-            return set(self.closed_basins.get(n, set()))
+            return set(self.closed_basins.get(n, ())) | {h for size, h in self.pending if size == n}
 
     def mark_basin_closed(self, n: int, graph_hash: str) -> None:
         if not graph_hash:
@@ -240,7 +330,8 @@ class FamilyForgeV3Client:
         self.max_retries = max_retries
         self.user_agent = user_agent
 
-        # Keep cache_dir for existing callers. Transfers never create files.
+        self.offline = None
+        self._recovering = threading.Event()
         self.mirror = LiveStateMirror()
         self._sync_lock = threading.Lock()
         self._sync_epoch = 0
@@ -272,7 +363,8 @@ class FamilyForgeV3Client:
         url = self.base_url + path
         req_timeout = timeout or self.timeout
         last_err: Optional[Exception] = None
-        for attempt in range(self.max_retries):
+        attempts = 1 if self.offline and path.startswith(("/api/v3/sync", "/health")) else self.max_retries
+        for attempt in range(attempts):
             req = urlrequest.Request(
                 url,
                 data=body,
@@ -291,13 +383,16 @@ class FamilyForgeV3Client:
                 last_err = exc
             except Exception as exc:
                 last_err = exc
-            if attempt + 1 < self.max_retries:
+            if attempt + 1 < attempts:
                 time.sleep(min(6.0, 0.8 * (1.6 ** attempt)))
-        raise RuntimeError(f"FamilyForge v3 request failed ({method} {path}): {last_err}")
+        raise RuntimeError(f"FamilyForge v3 request failed ({method} {path}): {last_err}") from last_err
 
     def _request_json(self, method: str, path: str, payload: Optional[dict] = None, timeout: Optional[float] = None) -> Any:
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
-        raw, _ = self._request_raw(method, path, body=body, content_type="application/json", timeout=timeout)
+        raw, headers = self._request_raw(method, path, body=body, content_type="application/json",
+                                         timeout=timeout, extra_headers={"Accept-Encoding": "gzip"})
+        if headers.get("content-encoding") == "gzip":
+            raw = gzip.decompress(raw)
         return json.loads(raw.decode("utf-8"))
 
     def health(self) -> bool:
@@ -331,10 +426,16 @@ class FamilyForgeV3Client:
         elite_limit: int = 8,
         allow_auto_wave: bool = True,
     ) -> Dict[str, Any]:
+        if self._recovering.is_set():
+            raise RuntimeError("waiting for offline synchronization")
         resp = self._request_json("POST", "/api/v3/lease", {
             "worker_id": self.worker_id,
             "device_type": self.device_type,
             "version": "v3-python-blob2",
+            "sync_version": 2,
+            "lean_context": True,
+            "watch": [n for n, rev in self.mirror.watched().items() if rev >= 0],
+            "offline": bool(self.offline and self.offline.needs_work()),
             "build": 17,
             "capabilities": capabilities or self.capabilities,
             "families": families or [],
@@ -352,7 +453,15 @@ class FamilyForgeV3Client:
                 neighbor_elites=resp.get("neighbor_elites"),
                 closed_basins=resp.get("closed_basins"),
                 server_seq=int(resp.get("server_seq") or 0),
+                reply=resp,
             )
+            if self.offline and resp.get("standby") and self.offline.needs_work():
+                plan = resp["standby"]
+                try:
+                    self.offline.install(plan, self.get_blob(plan["parent"]))
+                    print(f"[offline] cache warmed for n={plan['n']}", flush=True)
+                except Exception as exc:
+                    print(f"[offline] could not warm cache: {exc}", flush=True)
         return resp
 
     def heartbeat(self, lease_id: str, extend_sec: int = 600) -> Dict[str, Any]:
@@ -489,11 +598,14 @@ class FamilyForgeV3Client:
         with self._sync_lock:
             qs = urlparse.urlencode({
                 "since": self.mirror.seq, "wait": max(0, min(20, wait_sec)),
-                "compact": 1, "epoch": self._sync_epoch,
+                "compact": 1, "epoch": self._sync_epoch, "v": 2,
+                "watch": ",".join(f"{n}.{rev}" for n, rev in self.mirror.watched().items()),
             })
             payload = self._request_json("GET", f"/api/v3/sync?{qs}", timeout=max(self.timeout, wait_sec + 10.0))
             self.mirror.apply_sync_payload(payload)
             self._sync_epoch = int(payload.get("sync_epoch", 0))
+            if self.offline and payload.get("full_resync") and payload.get("sync_version") == 2:
+                self.offline.reconcile(payload.get("baseline_sha", ""))
             return payload
 
     def start_background_sync(self, wait_sec: int = 12) -> None:
@@ -502,16 +614,28 @@ class FamilyForgeV3Client:
         self._sync_stop.clear()
 
         def _loop() -> None:
-            # Immediate initial snapshot sync (since=0 -> full_resync)
-            try:
-                self.sync_once(wait_sec=0)
-            except Exception:
-                pass
+            refresh = True
             while not self._sync_stop.is_set():
                 try:
-                    self.sync_once(wait_sec=wait_sec)
-                except Exception:
-                    self._sync_stop.wait(3.0)
+                    self.sync_once(wait_sec=0 if refresh else wait_sec)
+                    refresh = False
+                except Exception as exc:
+                    refresh = True
+                    if self.offline:
+                        self._recovering.set()
+                    if self.offline and isinstance(exc.__cause__, (urlerror.URLError, OSError)) and not isinstance(exc.__cause__, urlerror.HTTPError):
+                        try:
+                            self.offline.compute()
+                        except Exception as err:
+                            print(f"[offline] {err}", flush=True)
+                    self._sync_stop.wait(random.uniform(1.8, 3.0))
+                    continue
+                if self.offline:
+                    try:
+                        self.offline.replay(self._request_raw)
+                    except Exception as exc:
+                        print(f"[offline] replay pending: {exc}", flush=True)
+                    self._recovering.clear()
 
         self._sync_thread = threading.Thread(target=_loop, name="ff-v3-sync", daemon=True)
         self._sync_thread.start()

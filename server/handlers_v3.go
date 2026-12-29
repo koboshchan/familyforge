@@ -177,6 +177,9 @@ func (s *State) handleV3TargetsSeed(w http.ResponseWriter, r *http.Request) {
 }
 
 type V3LeaseRequest struct {
+	SyncVersion   int                 `json:"sync_version,omitempty"`
+	Watch         []int               `json:"watch,omitempty"`
+	Offline       bool                `json:"offline,omitempty"`
 	LeanContext   bool                `json:"lean_context,omitempty"`
 	CPUBundle     bool                `json:"cpu_bundle,omitempty"`
 	GPUBundle     bool                `json:"gpu_bundle,omitempty"`
@@ -343,6 +346,10 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 	var req V3LeaseRequest
 	if err := readJSON(w, r, &req); err != nil {
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if len(req.Watch) > maxWatch {
+		http.Error(w, "too many watched sizes", 400)
 		return
 	}
 	if needsUpdate(r.Context(), req.Build) || req.Version == "v3-native" || req.Version == "v3" {
@@ -577,7 +584,19 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 		mainL = s.mainLForLocked(picked.N)
 	}
 	var closedBasins []string
-	if req.LeanContext && picked.Stage == StageCloseCertify {
+	scoped := p.Role == RoleWorker && req.SyncVersion == 2
+	replace := scoped && picked.Stage != StageCloseCertify
+	if scoped {
+		for _, n := range req.Watch {
+			if n == picked.N {
+				replace = false
+				break
+			}
+		}
+	}
+	if replace {
+		closedBasins = s.closedSnapshotLocked(picked.N)
+	} else if req.LeanContext && picked.Stage == StageCloseCertify {
 		// Close jobs only consult the hashes of their own inputs.
 		for _, item := range picked.InputItems {
 			br := s.Basins[picked.N][item.GraphHash]
@@ -585,14 +604,27 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 				closedBasins = append(closedBasins, item.GraphHash)
 			}
 		}
-	} else {
+	} else if !scoped {
 		closedBasins = s.collectClosedBasinsLocked(picked.N, 160)
 	}
+	var standby *offlinePlan
+	if req.Offline && scoped {
+		var extra []walRecord
+		standby, extra = s.standbyLocked(p, picked, mainL, exact, now)
+		if err := s.writeWalBatchLocked(true, extra...); err != nil {
+			standby = nil
+			for _, rec := range extra {
+				delete(s.V3Jobs, rec.V3Job.ID)
+			}
+			s.V3JobOrder = s.V3JobOrder[:len(s.V3JobOrder)-len(extra)]
+		}
+	}
 	jobOut := *picked
+	jobOut.Offline = nil
 	if len(picked.InputItems) > 0 {
 		jobOut.InputItems = append([]CandidateItem(nil), picked.InputItems...)
 	}
-	seq := s.Events.CurrentSeq()
+	seq, generation := s.Events.stamp(workerID, picked.N)
 	baseSHA := s.BaselineSHA
 	if p.Role == RoleWorker && len(baseSHA) > 8 {
 		baseSHA = baseSHA[:8]
@@ -617,7 +649,15 @@ func (s *State) handleV3Lease(w http.ResponseWriter, r *http.Request) {
 		"server_seq":      seq,
 		"baseline_sha":    baseSHA,
 	}
-	if req.LeanContext && jobOut.Stage == StageCloseCertify {
+	if standby != nil {
+		resp["standby"] = standby
+	}
+	if scoped {
+		resp["sync_epoch"] = s.Events.epoch
+		resp["generation"] = generation
+		resp["replace_size"] = replace
+	}
+	if req.LeanContext && jobOut.Stage == StageCloseCertify && !replace {
 		// Unlike a sampled list, this covers every input in the lease.
 		resp["inputs_checked"] = true
 	}
@@ -1164,10 +1204,11 @@ func (s *State) handleV3Report(w http.ResponseWriter, r *http.Request) {
 
 	s.appendWalBatchLocked(recs...)
 	bestL := s.BestL[req.N]
-	seq := s.Events.CurrentSeq()
+	seq, generation := s.Events.stamp("", 0)
 	s.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
+		"sync_epoch": s.Events.epoch, "generation": generation,
 		"lease_matched":       leaseMatched,
 		"accepted_elites":     acc,
 		"enqueued_downstream": downstream,
@@ -1343,6 +1384,10 @@ func (s *State) handleV3Sync(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if p.Role == RoleWorker && filterN == 0 && r.URL.Query().Get("compact") == "1" {
+		if r.URL.Query().Get("v") == "2" {
+			s.scopedSync(w, r, p, since, time.Duration(waitSec)*time.Second)
+			return
+		}
 		s.workerSync(w, r, since, time.Duration(waitSec)*time.Second)
 		return
 	}
