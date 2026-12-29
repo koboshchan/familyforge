@@ -812,11 +812,15 @@ func (s *State) ingestCandidatesLocked(
 	pool := s.V2.Elites[n]
 	elitesDirty := false
 
+	var closedInputs []string
 	// If this was a close_certify job, mark all input pre-close hashes as closed so they never re-queue.
 	if stage == StageCloseCertify {
 		for _, ih := range inputHashes {
 			if ih == "" {
 				continue
+			}
+			if prev := s.getBasinLocked(n, ih); prev == nil || !isClosedBasin(prev.Status) {
+				closedInputs = append(closedInputs, ih)
 			}
 			br, _ := s.upsertBasinLocked(n, ih, BasinClosed, 0, "", defaultFamily, workerID, now)
 			cpB := *br
@@ -900,6 +904,9 @@ func (s *State) ingestCandidatesLocked(
 			cutoff := s.stage1RefineCutoffLocked(n, mainL)
 			if c.BlobHash != "" && (c.L <= cutoff || (mainL <= 0 && len(s.V2.Elites[n]) < 3)) {
 				admittedStage1++
+				if isClosedBasin(br.Status) {
+					s.Events.Publish(now, "basin_reopened", n, map[string]any{"graph_hash": c.GraphHash})
+				}
 				s.setBasinStatusLocked(br, BasinRefining)
 				cpB2 := *br
 				walRecs = append(walRecs, walRecord{Op: "basin_upsert", N: n, Basin: &cpB2})
@@ -980,6 +987,9 @@ func (s *State) ingestCandidatesLocked(
 					pendingClose = s.queueCountsLocked("").pendingClose
 				}
 				if s.isCloseCandidateCompetitiveLocked(n, c.L, pendingClose) {
+					if isClosedBasin(br.Status) {
+						s.Events.Publish(now, "basin_reopened", n, map[string]any{"graph_hash": c.GraphHash})
+					}
 					s.setBasinStatusLocked(br, BasinClosing)
 					cpB3 := *br
 					walRecs = append(walRecs, walRecord{Op: "basin_upsert", N: n, Basin: &cpB3})
@@ -998,6 +1008,11 @@ func (s *State) ingestCandidatesLocked(
 		}
 
 		if isClosed {
+			for i, hash := range closedInputs {
+				if hash == c.GraphHash {
+					closedInputs[i] = ""
+				}
+			}
 			s.Events.Publish(now, "basin_closed", n, map[string]any{
 				"n":          n,
 				"graph_hash": c.GraphHash,
@@ -1078,6 +1093,13 @@ func (s *State) ingestCandidatesLocked(
 		}
 	}
 
+	// Solving can change the graph. Peers also need to stop submitting
+	// the original input when its hash differs from the output.
+	for _, hash := range closedInputs {
+		if hash != "" {
+			s.Events.Publish(now, "basin_closed", n, map[string]any{"graph_hash": hash})
+		}
+	}
 	dd := s.Dedup
 	walRecs = append(walRecs, walRecord{Op: "counters_set", Dedup: &dd})
 	return

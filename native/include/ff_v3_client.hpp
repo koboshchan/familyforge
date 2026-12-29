@@ -51,12 +51,14 @@ public:
         const JsonValue& neighbor_elites,
         const JsonValue& closed_basins,
         int64_t server_seq,
-        const std::string& baseline_sha = "");
+        const std::string& baseline_sha = "",
+        const JsonValue* checked_inputs = nullptr);
 
     int apply_sync_payload(const JsonValue& payload);
 
     double get_best_L(int n, double fallback) const;
     void update_best_L(int n, double val);
+    bool is_basin_closed(int n, const std::string& hash) const;
     std::unordered_set<std::string> get_closed_basins(int n) const;
     void mark_basin_closed(int n, const std::string& graph_hash);
     std::vector<JsonValue> get_elite_metas(int n, int radius = 2, size_t limit = 10) const;
@@ -154,6 +156,8 @@ private:
     int timeout_ms_;
 
     LiveStateMirror mirror_;
+    std::mutex sync_mu_;
+    int64_t sync_epoch_ = 0;
 
     std::atomic<bool> is_admin_{false};
 

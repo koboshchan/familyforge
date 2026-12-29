@@ -79,7 +79,14 @@ func TestClosedBasinReopenedByImprovement(t *testing.T) {
 	for _, stage := range []string{StageSqueezeBroad, StageSqueezeRefine} {
 		s.upsertBasinLocked(39, stage, BasinCertified, 7, hash, "", "", now)
 		candidates := []EliteCandidate{{GraphHash: stage, BlobHash: hash, L: 6.9}}
+		start := s.Events.CurrentSeq()
 		s.ingestCandidatesLocked(39, "", stage, "gpu", candidates, nil, now)
+		events, _, _ := s.Events.Since(start, 0)
+		var delta workerDelta
+		delta.fold(events)
+		if len(delta.Reopened[39]) != 1 || delta.Reopened[39][0] != stage {
+			t.Fatalf("missing reopen for %s: %+v", stage, delta)
+		}
 		if s.Dedup.ClosedBasins != 0 {
 			t.Fatalf("%s: expected reopened basin, got %+v", stage, s.Dedup)
 		}

@@ -221,7 +221,8 @@ void LiveStateMirror::apply_lease_context(
     const JsonValue& neighbor_elites,
     const JsonValue& closed_basins,
     int64_t server_seq,
-    const std::string& baseline_sha) {
+    const std::string& baseline_sha,
+    const JsonValue* checked_inputs) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!baseline_sha.empty()) {
         baseline_sha_ = baseline_sha;
@@ -245,6 +246,16 @@ void LiveStateMirror::apply_lease_context(
             }
         }
     }
+    // A lease covers only one size. Never advance the global cursor or
+    // overwrite newer closures from the sync stream with a late reply.
+    if (server_seq < seq_) return;
+    if (checked_inputs && checked_inputs->is_array()) {
+        auto it = closed_basins_.find(n);
+        if (it != closed_basins_.end()) {
+            for (const auto& item : checked_inputs->arr_val)
+                it->second.erase(item["graph_hash"].as_string());
+        }
+    }
     if (closed_basins.is_array()) {
         auto& set_n = closed_basins_[n];
         for (const auto& h : closed_basins.arr_val) {
@@ -253,17 +264,24 @@ void LiveStateMirror::apply_lease_context(
             }
         }
     }
-    if (server_seq > seq_) seq_ = server_seq;
 }
 
 int LiveStateMirror::apply_sync_payload(const JsonValue& payload) {
     int applied = 0;
     std::lock_guard<std::mutex> lk(mu_);
+    const bool full = payload["full_resync"].as_bool(false);
+    const bool compact = payload.contains("sync_epoch");
+    if (full && compact) {
+        best_L_.clear();
+        closed_basins_.clear();
+        baseline_sha_.clear();
+    }
+    if (compact) wins_count_ += payload["wins"].as_int(0);
     if (payload.contains("baseline_sha") && payload["baseline_sha"].is_string()) {
         std::string bsha = payload["baseline_sha"].as_string();
         if (!bsha.empty()) baseline_sha_ = bsha;
     }
-    if (payload["full_resync"].as_bool(false)) {
+    if (full || compact) {
         const auto& bl = payload["best_L"];
         if (bl.is_object()) {
             for (const auto& kv : bl.obj_val) {
@@ -277,8 +295,10 @@ int LiveStateMirror::apply_sync_payload(const JsonValue& payload) {
         }
         const auto& te = payload["top_elites"];
         // A worker resync may omit the admin-only elite list.
-        elites_meta_.clear();
-        parents_.clear();
+        if (full) {
+            elites_meta_.clear();
+            parents_.clear();
+        }
         if (te.is_object()) {
             for (const auto& kv : te.obj_val) {
                 int n = std::atoi(kv.first.c_str());
@@ -286,6 +306,14 @@ int LiveStateMirror::apply_sync_payload(const JsonValue& payload) {
                     elites_meta_[n] = kv.second.arr_val;
                     parents_.replace(n, elites_meta_[n]);
                 }
+            }
+        }
+        const auto& reopened = payload["reopened_basins"];
+        if (reopened.is_object()) {
+            for (const auto& kv : reopened.obj_val) {
+                auto it = closed_basins_.find(std::atoi(kv.first.c_str()));
+                if (it == closed_basins_.end() || !kv.second.is_array()) continue;
+                for (const auto& hash : kv.second.arr_val) it->second.erase(hash.as_string());
             }
         }
         const auto& cb = payload["closed_basins"];
@@ -347,6 +375,8 @@ int LiveStateMirror::apply_sync_payload(const JsonValue& payload) {
                 if (data["closed"].as_bool(false) && !gh.empty()) {
                     closed_basins_[n].insert(gh);
                 }
+            } else if (kind == "basin_reopened" && n > 0) {
+                closed_basins_[n].erase(data["graph_hash"].as_string());
             } else if (kind == "basin_closed" && n > 0) {
                 std::string gh = data["graph_hash"].as_string();
                 if (!gh.empty()) closed_basins_[n].insert(gh);
@@ -365,7 +395,7 @@ int LiveStateMirror::apply_sync_payload(const JsonValue& payload) {
     }
 
     int64_t sseq = payload["server_seq"].as_int64(0);
-    if (sseq > seq_) seq_ = sseq;
+    if (full || sseq > seq_) seq_ = sseq;
     return applied;
 }
 
@@ -385,6 +415,12 @@ void LiveStateMirror::update_best_L(int n, double val) {
     if (it == best_L_.end() || val < it->second) {
         best_L_[n] = val;
     }
+}
+
+bool LiveStateMirror::is_basin_closed(int n, const std::string& hash) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = closed_basins_.find(n);
+    return it != closed_basins_.end() && it->second.count(hash) != 0;
 }
 
 std::unordered_set<std::string> LiveStateMirror::get_closed_basins(int n) const {
@@ -570,6 +606,7 @@ std::future<WorkerReply> FamilyForgeV3Client::begin_lease(
     } else {
         req["gpu_bundle"] = true;
     }
+    req["lean_context"] = true;
     req["elite_radius"] = 2;
     req["elite_limit"] = 8;
     req["allow_auto_wave"] = allow_auto_wave;
@@ -594,7 +631,7 @@ JsonValue FamilyForgeV3Client::finish_lease(std::future<WorkerReply> pending, st
             resp["neighbor_elites"],
             resp["closed_basins"],
             resp["server_seq"].as_int64(0),
-            bsha);
+            bsha, resp["inputs_checked"].as_bool(false) ? &job["input_items"] : nullptr);
         if (resp.contains("parent_indices")) {
             // Parents are optional cache fills. Invalid or evicted entries are
             // fetched by hash when fetch_parent_arrays encounters a miss.
@@ -909,10 +946,13 @@ JsonValue FamilyForgeV3Client::report_job(
 }
 
 JsonValue FamilyForgeV3Client::sync_once(int wait_sec) {
+    std::lock_guard<std::mutex> lk(sync_mu_);
     int w = std::clamp(wait_sec, 0, 20);
-    std::string path = "/api/v3/sync?since=" + std::to_string(mirror_.current_seq()) + "&wait=" + std::to_string(w);
+    std::string path = "/api/v3/sync?since=" + std::to_string(mirror_.current_seq()) +
+                       "&wait=" + std::to_string(w) + "&compact=1&epoch=" + std::to_string(sync_epoch_);
     JsonValue payload = request_json("GET", path, nullptr, std::max(timeout_ms_, (w + 10) * 1000));
     mirror_.apply_sync_payload(payload);
+    sync_epoch_ = payload["sync_epoch"].as_int64(0);
     return payload;
 }
 

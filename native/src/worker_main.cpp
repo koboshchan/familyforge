@@ -712,7 +712,10 @@ private:
         int n = static_cast<int>(job["n"].as_int());
         std::string stage = job["stage"].as_string();
         double best_L_ctx = resp["best_L"].as_double(0.0);
-        if (best_L_ctx > 0.0) client_.mirror().update_best_L(n, best_L_ctx);
+        if (&gpu_client_ != &client_) {
+            client_.mirror().apply_lease_context(n, best_L_ctx, {}, {}, resp["closed_basins"],
+                                                 resp["server_seq"].as_int64(0));
+        }
         auto bank_ptr = shared_bank_.get();
         const MainBank& bank = *bank_ptr;
 
@@ -1029,7 +1032,6 @@ private:
                 }
 
                 double wall_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                auto known_closed = client_.mirror().get_closed_basins(n);
                 std::unordered_set<std::string> seen_local;
                 std::vector<std::pair<Layout, JsonValue>> survivors;
                 int local_dedup_skip = 0;
@@ -1042,8 +1044,9 @@ private:
                     if (!std::isfinite(Lv) || Lv > 1e100) continue;
                     if (stage == STAGE_SQUEEZE_BROAD && !survivors.empty() && Lv > s1_emit_cutoff) break;
                     std::string gh = layout_basin_hash(p_top[ri]);
-                    if (seen_local.count(gh) || known_closed.count(gh)) {
-                        if (known_closed.count(gh)) ++local_dedup_skip;
+                    const bool closed = client_.mirror().is_basin_closed(n, gh);
+                    if (seen_local.count(gh) || closed) {
+                        if (closed) ++local_dedup_skip;
                         continue;
                     }
                     seen_local.insert(gh);
@@ -1319,7 +1322,6 @@ private:
                     if (job.contains("input_items") && job["input_items"].is_array()) {
                         const auto& items = job["input_items"].arr_val;
                         n_inputs = static_cast<int>(items.size());
-                        const auto closed_set = client_.mirror().get_closed_basins(n);
                         const size_t stride = static_cast<size_t>(n) * 24;
                         if (!inputs.empty() && (n < 1 || n > 1000 || inputs.size() != items.size() * stride))
                             throw std::runtime_error("Invalid close input bundle size");
@@ -1346,7 +1348,7 @@ private:
                             while (idx < items.size()) {
                                 std::string ih = items[idx]["graph_hash"].as_string();
                                 std::string bh = items[idx]["blob_hash"].as_string();
-                                if (!bh.empty() && (ih.empty() || closed_set.find(ih) == closed_set.end())) {
+                                if (!bh.empty() && (ih.empty() || !client_.mirror().is_basin_closed(n, ih))) {
                                     prefetch_idx = idx;
                                     prefetch_fut = std::async(std::launch::async, download, bh);
                                     return;
@@ -1363,7 +1365,7 @@ private:
                                 (telemetry_ && (telemetry_->is_paused() || !telemetry_->is_cpu_slot_active(slot_id))) ||
                                 hb.is_canceled() || hb.is_expired()) break;
                             std::string in_hash = it["graph_hash"].as_string();
-                            if (!in_hash.empty() && closed_set.find(in_hash) != closed_set.end()) {
+                            if (!in_hash.empty() && client_.mirror().is_basin_closed(n, in_hash)) {
                                 continue;
                             }
 
