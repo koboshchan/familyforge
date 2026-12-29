@@ -176,6 +176,7 @@ type CandidateItem struct {
 }
 
 type V3Job struct {
+	Offline           *offlineOwner `json:"offline_owner,omitempty"`
 	session           *workerSession
 	ShortLease        bool            `json:"short_lease,omitempty"`
 	ID                string          `json:"id"`
@@ -274,12 +275,13 @@ type SyncEvent struct {
 }
 
 type State struct {
-	snapshotMu sync.Mutex   // serialize snapshot rotation and GC durable-root capture
-	gcMarkMu   sync.RWMutex // validation-to-reference transactions versus GC mark
-	gcRunMu    sync.Mutex
-	stopGC     chan struct{}
-	gcDone     chan struct{}
-	gcGrace    time.Duration
+	closedSnapshots map[int][]string
+	snapshotMu      sync.Mutex   // serialize snapshot rotation and GC durable-root capture
+	gcMarkMu        sync.RWMutex // validation-to-reference transactions versus GC mark
+	gcRunMu         sync.Mutex
+	stopGC          chan struct{}
+	gcDone          chan struct{}
+	gcGrace         time.Duration
 
 	sync.Mutex
 	Hall          map[int][]Entry

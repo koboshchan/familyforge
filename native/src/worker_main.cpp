@@ -152,6 +152,7 @@ struct WorkerArgs {
     bool batch_size_explicit = false;
     int lease_ttl_sec = 600;
     bool ephemeral = false;
+    bool offline = false;
     bool lease_ttl_explicit = false;
     double cpu_close_budget_sec = 32.0;
     bool cpu_close_budget_explicit = false;
@@ -482,14 +483,16 @@ public:
           plan_(plan),
           shared_bank_(shared_bank),
           args_(args),
-          telemetry_(telemetry) {}
+          telemetry_(telemetry) {
+        if (&gpu_client_ != &client_) gpu_client_.share_state(client_);
+    }
 
     void request_stop() {
         stop_.store(true);
     }
 
     JsonValue run() {
-        client_.start_background_sync(12);
+        client_.start_background_sync(12, telemetry_);
 
         std::vector<std::thread> threads;
         if (!plan_.gpu_roles.empty() && plan_.has_gpu) {
@@ -711,11 +714,6 @@ private:
         const JsonValue& job = resp["job"];
         int n = static_cast<int>(job["n"].as_int());
         std::string stage = job["stage"].as_string();
-        double best_L_ctx = resp["best_L"].as_double(0.0);
-        if (&gpu_client_ != &client_) {
-            client_.mirror().apply_lease_context(n, best_L_ctx, {}, {}, resp["closed_basins"],
-                                                 resp["server_seq"].as_int64(0));
-        }
         auto bank_ptr = shared_bank_.get();
         const MainBank& bank = *bank_ptr;
 
@@ -827,6 +825,10 @@ private:
                     continue;
                 }
 
+                if (queue.empty() && gpu_client_.recovering()) {
+                    sleep_interruptible(0.25);
+                    continue;
+                }
                 const auto start = tick();
                 std::optional<PrefetchedGpuJob> fetched;
                 try {
@@ -1240,6 +1242,10 @@ private:
         while (pending.valid() || !should_stop()) {
             if (!pending.valid()) {
                 if (telemetry_ && !telemetry_->wait_until_cpu_slot_active(slot_id, stop_)) break;
+                if (client_.recovering()) {
+                    sleep_interruptible(0.25);
+                    continue;
+                }
                 if (!try_claim_job_slot()) break;
             }
             auto lease_start = Clock::now();
@@ -1312,6 +1318,7 @@ private:
                     &client_, lease_id, n,
                     std::max(1.0, ttl / 4.0), ttl);
 
+                PendingClosures pending_closures(client_.mirror(), n);
                 if (stage == STAGE_CLOSE_CERTIFY) {
                     double download_ms = 0, solver_ms = 0, upload_ms = 0;
                     JsonValue cands_out = JsonValue::array();
@@ -1383,6 +1390,7 @@ private:
                                     start_prefetch(item_i + 1);
                                 p_cand = decode_f64_layout(fetched.first.data(), fetched.first.size(), n);
                             }
+                            if (!in_hash.empty() && client_.mirror().is_basin_closed(n, in_hash)) continue;
                             double L_ref = client_.mirror().get_best_L(n, L_main);
 
                             auto solve_start = Clock::now();
@@ -1431,8 +1439,8 @@ private:
                             entry["delta_mm"] = cr.certified ? cr.delta_mm : 0.0;
                             entry["csv_text"] = beats ? cr.csv_text : "";
 
-                            client_.mirror().mark_basin_closed(n, in_hash);
-                            client_.mirror().mark_basin_closed(n, gh_out);
+                            pending_closures.add(in_hash);
+                            pending_closures.add(gh_out);
                             ckpt_.save_elite(n, cl.p_best, cl.L_best);
 
                             if (beats) {
@@ -1600,7 +1608,7 @@ private:
                         entry["delta_mm"] = cr_dc.certified ? cr_dc.delta_mm : 0.0;
                         entry["csv_text"] = beats_dc ? cr_dc.csv_text : "";
 
-                        client_.mirror().mark_basin_closed(n, dc.graph_hash);
+                        pending_closures.add(dc.graph_hash);
                         ckpt_.save_elite(n, dc.p_best, dc.L_best);
                         if (beats_dc) {
                             if (ckpt_.record_certified_win(n, cr_dc.csv_text, cr_dc.L_double, cr_dc.delta_mm, fam)) {
@@ -1656,6 +1664,7 @@ private:
                     refund_job_slot();
                 }
             } catch (const std::exception& exc) {
+                client_.mirror().invalidate(n);
                 std::fprintf(stderr, "[cpu-%d] job error on n=%d (%s): %s\n",
                              slot_id, n, stage.c_str(), exc.what());
                 std::fflush(stderr);
@@ -1825,6 +1834,7 @@ void print_usage(const char* prog) {
         "  --batch-size <B>           Stage-1 GPU batch size override\n"
         "  --lease-ttl <sec>          Lease TTL in seconds (default: 600)\n"
         "  --cpu-close-budget <sec>   Per-candidate CPU close budget in seconds (default: 32.0)\n"
+        "  --offline                  Cache standby CPU searches and run them during outages\n"
         "  --ephemeral                Short renewable CPU leases (automatic for vm- host IDs)\n"
         "  --max-jobs <N>             Stop after N completed jobs (0 = run continuously)\n"
         "  --no-auto-wave             Disable server UCB auto-wave synthesis when queue is empty\n"
@@ -1884,7 +1894,7 @@ std::string resolve_stable_worker_id(const std::filesystem::path& ckpt_dir, cons
 #ifndef FF_RELEASE_BUILD
 #define FF_RELEASE_BUILD 0
 #endif
-static bool check_gui_update(bool autostart) {
+static bool check_gui_update(bool autostart, bool* deferred = nullptr) {
     const auto pid = std::to_wstring(GetCurrentProcessId());
     const auto event_name = L"Local\\FamilyForgeUpdate" + pid;
     HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, event_name.c_str());
@@ -1907,7 +1917,13 @@ static bool check_gui_update(bool autostart) {
         HANDLE handles[] = {ready, pi.hProcess};
         if (WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
             DWORD code = 1;
-            current = GetExitCodeProcess(pi.hProcess, &code) && code == 0;
+            if (GetExitCodeProcess(pi.hProcess, &code)) {
+                if (deferred) *deferred = code == 3;
+                current = code == 0 || (deferred && *deferred);
+                if (code == 3 && !deferred)
+                    MessageBoxW(nullptr, L"Update check unavailable. Reconnect and reopen FamilyForge.",
+                                L"FamilyForge", MB_ICONWARNING);
+            }
         }
         CloseHandle(pi.hProcess);
     } else {
@@ -1976,6 +1992,8 @@ int entry_main(int argc, char** argv) {
         } else if (a == "--batch-size") {
             args.batch_size = std::stoi(next_val());
             args.batch_size_explicit = true;
+        } else if (a == "--offline") {
+            args.offline = true;
         } else if (a == "--ephemeral") {
             args.ephemeral = true;
         } else if (a == "--lease-ttl") {
@@ -2009,12 +2027,13 @@ int entry_main(int argc, char** argv) {
         }
 
 #ifdef _WIN32
+        bool deferred_update = false;
         if (args.logout_saved_token) {
             dpapi_clear_token();
         }
 
         if (args.ui_mode) {
-            if (!check_gui_update(args.autostart)) return 2;
+            if (!check_gui_update(args.autostart, &deferred_update)) return 2;
             // Load persisted GUI settings first; explicit command-line args always override saved values.
             SavedUiSettings saved = load_ui_settings();
             if (!args.server_url_explicit) {
@@ -2124,6 +2143,7 @@ int entry_main(int argc, char** argv) {
             hooks.clear_saved_token = args.logout_saved_token;
 #else
             Win32UiAppHooks hooks;
+            hooks.deferred_update = deferred_update;
 #endif
             hooks.server_url = args.server_url;
             hooks.initial_token = args.logout_saved_token ? "" : args.auth_token;
@@ -2156,12 +2176,11 @@ int entry_main(int argc, char** argv) {
                     FamilyForgeV3Client probe(
                         server_url, tok, checkpoint_for(server_url),
                         args.worker_id, plan.device_label, primary_caps, 12000);
-                    JsonValue st = probe.get_worker_session();
-                    if (probe.is_admin_session()) {
-                        try { st = probe.get_stats(); } catch (...) {}
-                    }
+                    JsonValue st = probe.get_gui_session(checkpoint_for(server_url));
                     if (st_out) *st_out = std::move(st);
                     return "";
+                } catch (const WorkerUnavailable& exc) {
+                    return exc.what();
                 } catch (const std::exception& exc) {
                     std::string msg = exc.what();
                     if (msg.find("HTTP 401") != std::string::npos) {
@@ -2217,13 +2236,13 @@ int entry_main(int argc, char** argv) {
                 session_bank = std::make_shared<SharedMainBank>(load_initial_bank(session_args.checkpoint_dir));
 #endif
                 auto sess = std::make_shared<RunningUiSession>(session_args, tok, plan, session_bank, primary_caps, tel);
-                try {
-                    JsonValue s0 = sess->client.get_worker_session();
-                    if (sess->gpu_client_owner) {
-                        sess->gpu_client_owner->set_admin_session(sess->client.is_admin_session());
-                    }
-                    tel->apply_server_stats(s0);
-                } catch (...) {}
+                // Reuse the login probe. A second synchronous request would stall
+                // the dashboard for the full network timeout during an outage.
+                sess->client.configure_gui_session(session_args.checkpoint_dir, *tel);
+                if (sess->gpu_client_owner) {
+                    sess->gpu_client_owner->share_state(sess->client);
+                    sess->gpu_client_owner->set_admin_session(tel->admin_session());
+                }
                 if (sess->client.is_admin_session()) {
                     sync_baseline_from_server_if_needed(sess->client, *sess->sb_ptr, session_args.checkpoint_dir);
                     if (args.seed_targets_if_empty && !sess->sb_ptr->empty()) {
@@ -2240,6 +2259,7 @@ int entry_main(int argc, char** argv) {
                             if (sess->poll_stop.load() || t.quit_requested() || t.logout_requested()) return;
                             std::this_thread::sleep_for(std::chrono::milliseconds(100));
                         }
+                        if (sess->client.recovering()) continue;
                         try {
                             if (sess->client.is_admin_session()) {
                                 JsonValue st = sess->client.get_stats();
@@ -2270,7 +2290,7 @@ int entry_main(int argc, char** argv) {
             hooks.verify_token = [&](const std::string& tok, JsonValue* st) {
                 return verify_token(args.server_url, tok, st);
             };
-            hooks.on_update_required = []() { (void)check_gui_update(true); };
+            hooks.on_update_required = [](bool start) { return check_gui_update(start); };
             hooks.start_worker_session = [&](const std::string& tok, std::shared_ptr<WorkerTelemetry> tel) {
                 return start_worker_session(args.server_url, tok, std::move(tel));
             };
@@ -2298,11 +2318,27 @@ int entry_main(int argc, char** argv) {
             plan.device_label,
             primary_caps);
 
-        if (!client.health()) {
+        if (args.offline) client.enable_offline(args.checkpoint_dir);
+        bool connected = false;
+        try {
+            connected = client.health();
+        } catch (const WorkerUnavailable&) {
+            if (!args.offline) throw;
+            if (!client.warm()) throw std::runtime_error("Offline mode requires a warm, unexpired cache. Run --offline while connected first.");
+            std::fprintf(stderr, "[offline] starting with verified cached assignments\n");
+        }
+        if (!connected && !client.warm()) {
             throw std::runtime_error("FamilyForge v3 server health check failed: " + args.server_url);
         }
 
-        JsonValue sess_info = client.get_worker_session();
+        JsonValue sess_info = JsonValue::object();
+        if (connected) {
+            sess_info = client.get_worker_session();
+            if (args.offline) {
+                client.sync_once();
+                client.replay_offline();
+            }
+        }
         if (client.is_admin_session()) {
             sync_baseline_from_server_if_needed(client, shared_bank, args.checkpoint_dir);
             if (args.seed_targets_if_empty && !shared_bank.empty()) {
@@ -2329,9 +2365,9 @@ int entry_main(int argc, char** argv) {
 
         std::string sess_role = sess_info["role"].as_string();
         if (sess_role.empty()) sess_role = client.is_admin_session() ? "admin" : "worker";
-        std::printf("[v3-native] Connected to %s as %s (role=%s)\n"
+        std::printf("[v3-native] %s %s as %s (role=%s)\n"
                     "            GPU roles=%s (%s) | CPU roles=%s (%d threads / %d cores) | main_bank=%zu (score=%.9f)\n",
-                    args.server_url.c_str(),
+                    connected ? "Connected to" : "Waiting for", args.server_url.c_str(),
                     args.worker_id.c_str(),
                     sess_role.c_str(),
                     join_roles(plan.gpu_roles).c_str(),

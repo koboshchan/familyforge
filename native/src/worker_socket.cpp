@@ -20,7 +20,20 @@ using Clock = std::chrono::steady_clock;
 constexpr size_t max_message = 33 * 1024 * 1024;
 
 void check(CURLcode rc) {
-    if (rc != CURLE_OK) throw std::runtime_error(std::string("WebSocket: ") + curl_easy_strerror(rc));
+    if (rc == CURLE_OK) return;
+    auto msg = std::string("WebSocket: ") + curl_easy_strerror(rc);
+    switch (rc) {
+    case CURLE_COULDNT_RESOLVE_HOST:
+    case CURLE_COULDNT_RESOLVE_PROXY:
+    case CURLE_COULDNT_CONNECT:
+    case CURLE_OPERATION_TIMEDOUT:
+    case CURLE_SEND_ERROR:
+    case CURLE_RECV_ERROR:
+    case CURLE_GOT_NOTHING:
+        throw WorkerUnavailable(msg);
+    default:
+        throw std::runtime_error(msg);
+    }
 }
 
 struct CurlInit {
@@ -134,7 +147,7 @@ struct WorkerSocket::Impl {
         // Clear overall transfer timeout after HTTP 101 upgrade so multi-hour persistent WS I/O never expires Curl_timeleft_ms.
         check(curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, 0L));
         check(curl_easy_getinfo(c, CURLINFO_ACTIVESOCKET, &fd));
-        if (fd == CURL_SOCKET_BAD) throw std::runtime_error("WebSocket closed on upgrade");
+        if (fd == CURL_SOCKET_BAD) throw WorkerUnavailable("WebSocket closed on upgrade");
     }
 
     void receive() {
@@ -145,7 +158,7 @@ struct WorkerSocket::Impl {
             auto rc = curl_ws_recv(socket.get(), buf, sizeof(buf), &n, &frame);
             if (rc == CURLE_AGAIN) return;
             check(rc);
-            if (frame->flags & CURLWS_CLOSE) throw std::runtime_error("WebSocket closed");
+            if (frame->flags & CURLWS_CLOSE) throw WorkerUnavailable("WebSocket closed");
             if (frame->flags & (CURLWS_PONG | CURLWS_PING)) continue;
             if (!(frame->flags & CURLWS_BINARY) || message.size() + n > max_message)
                 throw std::runtime_error("Invalid WebSocket reply");
@@ -203,7 +216,7 @@ struct WorkerSocket::Impl {
         auto deadline = now + std::chrono::seconds(30);
         for (auto& item : waiting) deadline = std::min(deadline, item.second->deadline);
         for (auto& call : sending) deadline = std::min(deadline, call->deadline);
-        if (now >= deadline) throw std::runtime_error("WebSocket request timed out");
+        if (now >= deadline) throw WorkerUnavailable("WebSocket request timed out");
         if (socket) {
             receive();
             send();

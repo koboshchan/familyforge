@@ -4,9 +4,15 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <stdexcept>
 #include <vector>
 
 namespace ff {
+
+// Only connectivity failures can authorize work from a verified local cache.
+struct WorkerUnavailable : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 struct WorkerReply {
     int status;

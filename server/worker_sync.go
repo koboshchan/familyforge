@@ -54,7 +54,8 @@ func (s *State) workerSync(w http.ResponseWriter, r *http.Request, since int64, 
 	writeJSON(w, http.StatusOK, d)
 }
 
-func (d *workerDelta) fold(events []SyncEvent) {
+func (d *workerDelta) fold(events []SyncEvent) { d.foldFor(events, nil) }
+func (d *workerDelta) foldFor(events []SyncEvent, watch watchSet) {
 	type basin struct {
 		n    int
 		hash string
@@ -88,7 +89,15 @@ func (d *workerDelta) fold(events []SyncEvent) {
 			}
 			d.Best[n] = best
 		}
-		if !closed && ev.Kind != "basin_reopened" {
+		// The scoped feed uses explicit state transitions. An older elite
+		// can remain in the pool after a better candidate reopens its basin.
+		if watch != nil && (ev.Kind == "elite_improved" || ev.Kind == "win_certified") {
+			continue
+		}
+		if rev, ok := watch[n]; watch != nil && (!ok || ev.Seq <= rev) {
+			continue
+		}
+		if !closed && ev.Kind != "basin_reopened" && ev.Kind != "basin_removed" {
 			continue
 		}
 		hash, _ := ev.Data["graph_hash"].(string)

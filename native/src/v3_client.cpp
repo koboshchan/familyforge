@@ -1,9 +1,11 @@
 #include "ff_v3_client.hpp"
+#include "ff_win32_ui.hpp"
 #include "ff_gzip.hpp"
 #include "ff_sha256.hpp"
 #include <sqlite3.h>
 #include "upload_survivors.hpp"
 #include "report_recovery.hpp"
+#include "offline_cache.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -222,8 +224,30 @@ void LiveStateMirror::apply_lease_context(
     const JsonValue& closed_basins,
     int64_t server_seq,
     const std::string& baseline_sha,
-    const JsonValue* checked_inputs) {
+    const JsonValue* checked_inputs, const JsonValue* reply) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (reply && reply->contains("sync_epoch")) {
+        const auto epoch = (*reply)["sync_epoch"].as_int64();
+        const auto generation = (*reply)["generation"].as_int64();
+        if (epoch_ && (epoch != epoch_ || generation != generation_)) return;
+        if (!epoch_) { epoch_ = epoch; generation_ = generation; }
+        auto& w = watch_[n];
+        w.touched = std::chrono::steady_clock::now();
+        if (watch_.size() > 32) {
+            auto oldest = std::min_element(watch_.begin(), watch_.end(),
+                [n](const auto& a, const auto& b){
+                    return a.first != n && (b.first == n || a.second.touched < b.second.touched);
+                });
+            closed_basins_.erase(oldest->first);
+            watch_.erase(oldest);
+        }
+        if (server_seq < w.hint || server_seq < w.revision) return;
+        w.hint = server_seq;
+        if ((*reply)["replace_size"].as_bool()) {
+            closed_basins_.erase(n);
+            w.revision = server_seq;
+        }
+    }
     if (!baseline_sha.empty()) {
         baseline_sha_ = baseline_sha;
     }
@@ -248,7 +272,7 @@ void LiveStateMirror::apply_lease_context(
     }
     // A lease covers only one size. Never advance the global cursor or
     // overwrite newer closures from the sync stream with a late reply.
-    if (server_seq < seq_) return;
+    if (server_seq < seq_ && (!reply || !reply->contains("sync_epoch"))) return;
     if (checked_inputs && checked_inputs->is_array()) {
         auto it = closed_basins_.find(n);
         if (it != closed_basins_.end()) {
@@ -266,17 +290,78 @@ void LiveStateMirror::apply_lease_context(
     }
 }
 
+std::string LiveStateMirror::watch_query() {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto cutoff = std::chrono::steady_clock::now() - std::chrono::minutes(2);
+    for (auto it = watch_.begin(); it != watch_.end();) {
+        if (it->second.touched < cutoff) {
+            closed_basins_.erase(it->first);
+            it = watch_.erase(it);
+        } else ++it;
+    }
+    std::string result;
+    for (const auto& [n, w] : watch_) {
+        if (!result.empty()) result += ",";
+        result += std::to_string(n) + "." + std::to_string(w.revision);
+    }
+    return result;
+}
+
+JsonValue LiveStateMirror::watched_sizes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    JsonValue out = JsonValue::array();
+    for (const auto& [n,w] : watch_) if (w.revision >= 0) out.push_back(n);
+    return out;
+}
+
+void LiveStateMirror::pending(int n, const std::string& hash, int change) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto key = std::make_pair(n, hash);
+    if ((pending_[key] += change) <= 0) pending_.erase(key);
+}
+
+void LiveStateMirror::invalidate(int n) {
+    std::lock_guard<std::mutex> lk(mu_);
+    closed_basins_.erase(n);
+    auto it = watch_.find(n);
+    if (it != watch_.end()) it->second.revision = -1;
+}
+
 int LiveStateMirror::apply_sync_payload(const JsonValue& payload) {
     int applied = 0;
     std::lock_guard<std::mutex> lk(mu_);
     const bool full = payload["full_resync"].as_bool(false);
     const bool compact = payload.contains("sync_epoch");
+    const bool scoped = payload["sync_version"].as_int() == 2;
+    const auto seq = payload["server_seq"].as_int64();
+    const auto epoch = payload["sync_epoch"].as_int64();
+    const auto generation = payload["generation"].as_int64();
+    if (scoped && !full && (epoch != epoch_ || generation != generation_ || seq < seq_)) return 0;
     if (full && compact) {
+        for (auto& [n, w] : watch_) w.revision = w.hint = -1;
+        epoch_ = epoch;
+        generation_ = generation;
         best_L_.clear();
         closed_basins_.clear();
         baseline_sha_.clear();
     }
-    if (compact) wins_count_ += payload["wins"].as_int(0);
+    std::set<int> covered;
+    if (scoped) {
+        wins_count_ = payload["win_total"].as_int();
+        for (const auto& item : payload["covered"].arr_val) {
+            int n = item.as_int();
+            auto it = watch_.find(n);
+            if (it == watch_.end() || it->second.revision > seq) continue;
+            const auto& replace = payload["replace"][std::to_string(n)];
+            if (replace.is_array()) {
+                auto& dst = closed_basins_[n];
+                dst.clear();
+                for (const auto& h : replace.arr_val) if (h.is_string()) dst.insert(h.as_string());
+            } else if (it->second.revision < 0) continue;
+            it->second.revision = seq;
+            covered.insert(n);
+        }
+    } else if (compact) wins_count_ += payload["wins"].as_int(0);
     if (payload.contains("baseline_sha") && payload["baseline_sha"].is_string()) {
         std::string bsha = payload["baseline_sha"].as_string();
         if (!bsha.empty()) baseline_sha_ = bsha;
@@ -311,6 +396,7 @@ int LiveStateMirror::apply_sync_payload(const JsonValue& payload) {
         const auto& reopened = payload["reopened_basins"];
         if (reopened.is_object()) {
             for (const auto& kv : reopened.obj_val) {
+                if (scoped && !covered.count(std::atoi(kv.first.c_str()))) continue;
                 auto it = closed_basins_.find(std::atoi(kv.first.c_str()));
                 if (it == closed_basins_.end() || !kv.second.is_array()) continue;
                 for (const auto& hash : kv.second.arr_val) it->second.erase(hash.as_string());
@@ -320,6 +406,7 @@ int LiveStateMirror::apply_sync_payload(const JsonValue& payload) {
         if (cb.is_object()) {
             for (const auto& kv : cb.obj_val) {
                 int n = std::atoi(kv.first.c_str());
+                if (scoped && !covered.count(n)) continue;
                 if (n > 0 && kv.second.is_array()) {
                     auto& set_n = closed_basins_[n];
                     for (const auto& hv : kv.second.arr_val) {
@@ -420,13 +507,15 @@ void LiveStateMirror::update_best_L(int n, double val) {
 bool LiveStateMirror::is_basin_closed(int n, const std::string& hash) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = closed_basins_.find(n);
-    return it != closed_basins_.end() && it->second.count(hash) != 0;
+    return pending_.count({n, hash}) || (it != closed_basins_.end() && it->second.count(hash) != 0);
 }
 
 std::unordered_set<std::string> LiveStateMirror::get_closed_basins(int n) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = closed_basins_.find(n);
-    return (it != closed_basins_.end()) ? it->second : std::unordered_set<std::string>{};
+    auto result = it != closed_basins_.end() ? it->second : std::unordered_set<std::string>{};
+    for (const auto& kv : pending_) if (kv.first.first == n) result.insert(kv.first.second);
+    return result;
 }
 
 void LiveStateMirror::mark_basin_closed(int n, const std::string& graph_hash) {
@@ -482,12 +571,44 @@ FamilyForgeV3Client::FamilyForgeV3Client(
     std::string device_type,
     JsonValue capabilities,
     int timeout_ms)
-    : socket_(std::move(server_url), auth_token, worker_id),
+    : socket_(server_url, auth_token, worker_id),
       worker_id_(std::move(worker_id)),
       device_type_(std::move(device_type)),
       capabilities_(std::move(capabilities)),
       timeout_ms_(timeout_ms),
-      mirror_(cache_dir) {}
+      mirror_(cache_dir),
+      cache_key_(sha256_hex(server_url + "\n" + worker_id_ + "\n" + auth_token)) {}
+
+void FamilyForgeV3Client::enable_offline(const std::filesystem::path& dir) {
+    offline_ = std::make_shared<OfflineCache>(dir / ("standby-" + cache_key_ + ".sqlite3"));
+}
+
+bool FamilyForgeV3Client::warm() const {
+    return offline_ && offline_->warm();
+}
+
+bool FamilyForgeV3Client::recovering() const {
+    return offline_ && offline_->recovering.load();
+}
+
+void FamilyForgeV3Client::replay_offline() {
+    if (!offline_) return;
+    offline_->replay([this](const std::string& id, const std::string& hash, const auto& raw) {
+        if (sync_stop_.load()) return false;
+        const auto path = "/api/v3/offline-report?id=" + id + "&sha256=" + hash;
+        auto reply = socket_.request("POST", path, raw.data(), raw.size(), timeout_ms_);
+        if (reply.status == 410 || reply.status == 409) {
+            std::fprintf(stderr, "[offline] retired stale or conflicting assignment (HTTP %d)\n", reply.status);
+            return true;
+        }
+        if (reply.status != 200) throw std::runtime_error("HTTP " + std::to_string(reply.status) + " replaying offline work");
+        const auto ack = parse_reply(reply);
+        if (!ack["accepted"].as_bool() || ack["id"].as_string() != id || ack["sha256"].as_string() != hash)
+            throw std::runtime_error("Mismatched offline acknowledgement");
+        std::fprintf(stderr, "[offline] synchronized %s\n", id.c_str());
+        return true;
+    });
+}
 
 FamilyForgeV3Client::~FamilyForgeV3Client() {
     stop_background_sync();
@@ -519,7 +640,8 @@ JsonValue FamilyForgeV3Client::request_json(
         } catch (const std::exception& e) {
             std::string msg = e.what();
             // A dropped reply does not imply the server rejected a mutation; intentional local disconnect must not retry.
-            if (method == "POST" || msg.rfind("HTTP 4", 0) == 0 ||
+            if (path == "/api/v3/worker/session" || (offline_ && path.find("/api/v3/sync?") == 0) ||
+                method == "POST" || msg.rfind("HTTP 4", 0) == 0 ||
                 msg.find("WebSocket disconnected") != std::string::npos ||
                 msg.find("WebSocket stopped") != std::string::npos) {
                 throw;
@@ -538,6 +660,37 @@ bool FamilyForgeV3Client::health() {
     return resp.status == 200 && lower_trim(resp.body_text()) == "ok";
 }
 
+void FamilyForgeV3Client::configure_gui_session(const std::filesystem::path& dir, const WorkerTelemetry& telemetry) {
+    set_admin_session(telemetry.admin_session());
+    if (!telemetry.admin_session()) {
+        try {
+            enable_offline(dir);
+        } catch (const std::exception& e) {
+            if (telemetry.deferred_update() || telemetry.snapshot().link == WorkerLink::Offline) throw;
+            std::fprintf(stderr, "[gui] offline cache unavailable: %s\n", e.what());
+        }
+    }
+}
+
+JsonValue FamilyForgeV3Client::get_gui_session(const std::filesystem::path& dir) {
+    try {
+        JsonValue st = get_worker_session();
+        if (is_admin_session()) {
+            try { st = get_stats(); } catch (...) {}
+        }
+        st["role"] = is_admin_session() ? "admin" : "worker";
+        st["offline_start"] = false;
+        return st;
+    } catch (const WorkerUnavailable&) {
+        enable_offline(dir);
+        if (!warm()) throw WorkerUnavailable("Offline mode requires a warm cache. Connect first.");
+        auto st = JsonValue::object();
+        st["role"] = "worker";
+        st["offline_start"] = true;
+        return st;
+    }
+}
+
 JsonValue FamilyForgeV3Client::get_worker_session() {
     try {
         JsonValue sess = request_json("GET", "/api/v3/worker/session");
@@ -545,7 +698,7 @@ JsonValue FamilyForgeV3Client::get_worker_session() {
         is_admin_.store(role == "admin");
         if (sess.contains("baseline") && sess["baseline"].is_object()) {
             std::string bsha = sess["baseline"]["sha"].as_string();
-            if (!bsha.empty()) mirror_.set_baseline_sha(bsha);
+            if (!bsha.empty()) mirror().set_baseline_sha(bsha);
         }
         return sess;
     } catch (const std::exception& exc) {
@@ -564,7 +717,7 @@ JsonValue FamilyForgeV3Client::get_stats() {
     is_admin_.store(true);
     if (st.contains("baseline") && st["baseline"].is_object()) {
         std::string bsha = st["baseline"]["sha"].as_string();
-        if (!bsha.empty()) mirror_.set_baseline_sha(bsha);
+        if (!bsha.empty()) mirror().set_baseline_sha(bsha);
     }
     return st;
 }
@@ -589,6 +742,8 @@ std::future<WorkerReply> FamilyForgeV3Client::begin_lease(
     const std::vector<std::string>& families,
     int lease_ttl_sec,
     bool allow_auto_wave) {
+    if (recovering())
+        throw std::runtime_error("waiting for offline synchronization");
     JsonValue fams = JsonValue::array();
     for (const auto& f : families) fams.push_back(JsonValue(f));
 
@@ -607,6 +762,9 @@ std::future<WorkerReply> FamilyForgeV3Client::begin_lease(
         req["gpu_bundle"] = true;
     }
     req["lean_context"] = true;
+    req["sync_version"] = 2;
+    if (offline_ && offline_->needs_work()) req["offline"] = true;
+    req["watch"] = mirror().watched_sizes();
     req["elite_radius"] = 2;
     req["elite_limit"] = 8;
     req["allow_auto_wave"] = allow_auto_wave;
@@ -624,14 +782,27 @@ JsonValue FamilyForgeV3Client::finish_lease(std::future<WorkerReply> pending, st
     const auto& job = resp["job"];
     std::string bsha = resp.contains("baseline_sha") ? resp["baseline_sha"].as_string() : "";
     if (job.is_object()) {
-        mirror_.apply_lease_context(
+        mirror().apply_lease_context(
             job["n"].as_int(0),
             resp["best_L"].as_double(0.0),
             resp["elites"],
             resp["neighbor_elites"],
             resp["closed_basins"],
             resp["server_seq"].as_int64(0),
-            bsha, resp["inputs_checked"].as_bool(false) ? &job["input_items"] : nullptr);
+            bsha, resp["inputs_checked"].as_bool(false) ? &job["input_items"] : nullptr, &resp);
+        if (offline_ && resp.contains("standby") && offline_->needs_work()) {
+            try {
+                const auto& plan = resp["standby"];
+                const auto& hash = plan["parent"].as_string();
+                if (!inputs.empty() && sha256_hex(inputs) == hash)
+                    offline_->install(plan, inputs);
+                else
+                    offline_->install(plan, get_blob(hash));
+                std::fprintf(stderr, "[offline] cache warmed for n=%d\n", plan["n"].as_int());
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[offline] could not warm cache: %s\n", e.what());
+            }
+        }
         if (resp.contains("parent_indices")) {
             // Parents are optional cache fills. Invalid or evicted entries are
             // fetched by hash when fetch_parent_arrays encounters a miss.
@@ -645,14 +816,12 @@ JsonValue FamilyForgeV3Client::finish_lease(std::future<WorkerReply> pending, st
                 const int n = meta["n"].as_int();
                 if (n < 1 || n > 1000 || inputs.size() - pos < static_cast<size_t>(n) * 24) break;
                 const size_t end = pos + n * 24;
-                mirror_.parents().put(n, meta["blob_hash"].as_string(),
+                mirror().parents().put(n, meta["blob_hash"].as_string(),
                                       {inputs.begin() + pos, inputs.begin() + end});
                 pos = end;
             }
             inputs.clear();
         }
-    } else if (!bsha.empty()) {
-        mirror_.set_baseline_sha(bsha);
     }
     return resp;
 }
@@ -788,7 +957,7 @@ std::vector<Layout> FamilyForgeV3Client::fetch_parent_arrays(int n, const JsonVa
             for (const auto& e : lease_resp["neighbor_elites"].arr_val) metas.push_back(e);
         }
     }
-    for (const auto& e : mirror_.get_elite_metas(n, 2, max_parents)) {
+    for (const auto& e : mirror().get_elite_metas(n, 2, max_parents)) {
         metas.push_back(e);
     }
 
@@ -812,7 +981,7 @@ std::vector<Layout> FamilyForgeV3Client::fetch_parent_arrays(int n, const JsonVa
     std::vector<size_t> missing;
     for (size_t i = 0; i < wanted.size(); ++i) {
         const auto& parent = wanted[i];
-        if (auto raw = mirror_.parents().get(parent.en, parent.bh)) {
+        if (auto raw = mirror().parents().get(parent.en, parent.bh)) {
             try {
                 decoded[i] = decode_f64_layout(raw->data(), raw->size(), parent.en);
             } catch (const std::exception&) {}
@@ -828,7 +997,7 @@ std::vector<Layout> FamilyForgeV3Client::fetch_parent_arrays(int n, const JsonVa
                 const auto& parent = wanted[i];
                 auto raw = get_blob(parent.bh);
                 decoded[i] = decode_f64_layout(raw.data(), raw.size(), parent.en);
-                mirror_.parents().put(parent.en, parent.bh, raw);
+                mirror().parents().put(parent.en, parent.bh, raw);
             } catch (...) {}
         },
         8);
@@ -875,7 +1044,7 @@ bool FamilyForgeV3Client::fetch_baseline_merged_csv(
             if (ec) return false;
         }
         if (out_sha) {
-            *out_sha = mirror_.baseline_sha();
+            *out_sha = mirror().baseline_sha();
         }
         return true;
     } catch (...) {
@@ -948,27 +1117,71 @@ JsonValue FamilyForgeV3Client::report_job(
 JsonValue FamilyForgeV3Client::sync_once(int wait_sec) {
     std::lock_guard<std::mutex> lk(sync_mu_);
     int w = std::clamp(wait_sec, 0, 20);
-    std::string path = "/api/v3/sync?since=" + std::to_string(mirror_.current_seq()) +
-                       "&wait=" + std::to_string(w) + "&compact=1&epoch=" + std::to_string(sync_epoch_);
+    std::string path = "/api/v3/sync?since=" + std::to_string(mirror().current_seq()) +
+                       "&wait=" + std::to_string(w) + "&compact=1&v=2&epoch=" + std::to_string(sync_epoch_) +
+                       "&watch=" + mirror().watch_query();
     JsonValue payload = request_json("GET", path, nullptr, std::max(timeout_ms_, (w + 10) * 1000));
-    mirror_.apply_sync_payload(payload);
+    mirror().apply_sync_payload(payload);
     sync_epoch_ = payload["sync_epoch"].as_int64(0);
+    if (offline_ && payload["full_resync"].as_bool() && payload["sync_version"].as_int() == 2)
+        offline_->reconcile(payload["baseline_sha"].as_string());
     return payload;
 }
 
-void FamilyForgeV3Client::start_background_sync(int wait_sec) {
+void FamilyForgeV3Client::start_background_sync(int wait_sec, WorkerTelemetry* telemetry) {
     std::lock_guard<std::mutex> lk(sync_lifecycle_mu_);
     if (sync_thread_.joinable()) return;
     sync_stop_.store(false);
-    sync_thread_ = std::thread([this, wait_sec]() {
-        try { sync_once(0); } catch (...) {}
+    // Block both GUI lease sockets until the initial sync and replay attempt.
+    if (telemetry && offline_) offline_->recovering.store(true);
+    sync_thread_ = std::thread([this, wait_sec, telemetry]() {
+        bool refresh = true;
+        auto next_cache_check = std::chrono::steady_clock::now();
+        std::mt19937 rng(std::random_device{}());
         while (!sync_stop_.load()) {
             try {
-                sync_once(wait_sec);
-            } catch (...) {
+                auto reply = sync_once(refresh ? 0 : wait_sec);
+                // A busy event stream should not read SQLite for every delta.
+                auto now = std::chrono::steady_clock::now();
+                if (!refresh && !reply["full_resync"].as_bool() && now < next_cache_check) continue;
+                next_cache_check = now + std::chrono::seconds(3);
+                refresh = false;
+            } catch (const std::exception& e) {
+                if (sync_stop_.load()) break;
+                refresh = true;
+                if (offline_) offline_->recovering.store(true);
+                // A rejected login or an invalid payload is not an outage.
+                if (offline_ && dynamic_cast<const WorkerUnavailable*>(&e)) {
+                    try {
+                        if (telemetry) telemetry->set_link(offline_->has_search() ? WorkerLink::Offline : WorkerLink::Waiting);
+                        if (!telemetry || telemetry->can_search_offline()) offline_->compute();
+                        if (telemetry && !offline_->has_search()) telemetry->set_link(WorkerLink::Waiting);
+                    } catch (const std::exception& err) {
+                        if (telemetry) telemetry->set_link(WorkerLink::SyncError);
+                        std::fprintf(stderr, "[offline] %s\n", err.what());
+                    }
+                } else if (telemetry) {
+                    telemetry->set_link(WorkerLink::SyncError);
+                }
                 std::unique_lock<std::mutex> clk(sync_cv_mu_);
-                sync_cv_.wait_for(clk, std::chrono::seconds(3), [this]() { return sync_stop_.load(); });
+                sync_cv_.wait_for(clk, std::chrono::milliseconds(1800 + rng() % 1200), [this]() { return sync_stop_.load(); });
+                continue;
             }
+            if (telemetry && recovering()) telemetry->set_link(WorkerLink::Syncing);
+            try {
+                replay_offline();
+                if (telemetry) telemetry->set_link(offline_ && offline_->has_search() ?
+                    WorkerLink::CacheReady : WorkerLink::Online);
+            } catch (const std::exception& err) {
+                if (telemetry) telemetry->set_link(WorkerLink::SyncError);
+                std::fprintf(stderr, "[offline] replay pending: %s\n", err.what());
+            }
+            if (telemetry && telemetry->deferred_update()) {
+                // Resume the normal release check before taking any online leases.
+                telemetry->request_update();
+                break;
+            }
+            if (offline_) offline_->recovering.store(false);
         }
     });
 }

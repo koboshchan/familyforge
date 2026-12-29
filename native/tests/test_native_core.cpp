@@ -44,7 +44,69 @@ ff::Layout make_tilted_fixture(int n, double spacing = 1.03, double tilt = 0.08)
 }
 }  // namespace
 
-int main() {
+// Invoked by the coordinator's loopback outage test. Exercise the same login,
+// pause, cache and reconnect code as both GUIs without accessing saved tokens.
+static int gui_probe(const std::string& url, const std::filesystem::path& dir, bool live) {
+    using namespace ff;
+    using namespace std::chrono_literals;
+    WorkerTelemetry tel;
+    auto caps = JsonValue::parse(R"({"roles":["family_search"],"backend":"cpu","cpu_cores":1})");
+    FamilyForgeV3Client client(url, "offline", dir, "cpu", "cpu", caps);
+    try {
+        auto info = client.get_gui_session(dir);
+        const bool offline = info["offline_start"].as_bool();
+        tel.initialize_session(info, offline);
+        client.configure_gui_session(dir, tel);
+        if (live) {
+            FF_CHECK(!offline && client.warm());
+            client.start_background_sync(1, &tel);
+            bool monitoring = false, lost = false;
+            for (int i = 0; i < 450; ++i) {
+                auto link = tel.snapshot().link;
+                if (!monitoring && link == WorkerLink::CacheReady) {
+                    std::fprintf(stderr, "[gui] monitoring\n");
+                    monitoring = true;
+                }
+                if (link == WorkerLink::Offline) lost = true;
+                if (lost && link == WorkerLink::CacheReady && !client.recovering()) break;
+                std::this_thread::sleep_for(100ms);
+            }
+            client.stop_background_sync();
+            FF_CHECK(monitoring && lost && !tel.update_requested() && !client.recovering());
+            return 0;
+        }
+        if (!offline) {
+            client.sync_once();
+            std::vector<uint8_t> inputs;
+            client.finish_lease(client.begin_lease(caps, {}, 600, false), inputs);
+            FF_CHECK(client.warm());
+            return 0;
+        }
+        tel.set_paused(true);
+        FF_CHECK(tel.snapshot().link == WorkerLink::Offline && !tel.can_search_offline());
+        client.start_background_sync(1, &tel);
+        std::this_thread::sleep_for(3500ms);
+        std::fprintf(stderr, "[gui] starting searches\n");
+        tel.set_paused(false);
+        for (int i = 0; i < 450 && !tel.update_requested(); ++i) std::this_thread::sleep_for(100ms);
+        client.stop_background_sync();
+        FF_CHECK(tel.update_requested() && tel.snapshot().link == WorkerLink::CacheReady);
+        try {
+            client.begin_lease(caps, {}, 600, false);
+            FF_CHECK(false);
+        } catch (const std::runtime_error& e) {
+            FF_CHECK(std::string(e.what()).find("waiting for offline") != std::string::npos);
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s\n", e.what());
+        return 1;
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc == 4 && std::string(argv[1]) == "--gui-probe") return gui_probe(argv[2], argv[3], false);
+    if (argc == 4 && std::string(argv[1]) == "--gui-live") return gui_probe(argv[2], argv[3], true);
     using namespace ff;
 
     // 1. SHA-256 test vectors
@@ -99,6 +161,33 @@ int main() {
         FF_CHECK(r_bad.reason != "ok" && r_bad.L.empty());
         std::printf("[test_native_core] Integrated C++ official checker (MPFR+GMP) verified: L26=%s\n",
                     rep26.L_literal.substr(0, 20).c_str());
+    }
+
+    // A delayed lease must not undo a newer snapshot, best or reopen.
+    {
+        LiveStateMirror m(std::filesystem::temp_directory_path() / "ff_scoped_test");
+        m.apply_sync_payload(JsonValue::parse(
+            R"({"sync_version":2,"sync_epoch":10,"server_seq":1,"full_resync":true})"));
+        auto scoped = JsonValue::parse(R"({"sync_epoch":10,"replace_size":true})");
+        auto hashes = JsonValue::parse(R"(["done"])");
+        m.apply_lease_context(39, 7, {}, {}, hashes, 3, "base", nullptr, &scoped);
+        FF_CHECK(m.watch_query() == "39.3" && m.current_seq() == 1 && m.is_basin_closed(39, "done"));
+        m.apply_sync_payload(JsonValue::parse(
+            R"({"sync_version":2,"sync_epoch":10,"server_seq":4,"covered":[39],"reopened_basins":{"39":["done"]}})"));
+        m.apply_lease_context(39, 6, {}, {}, hashes, 3, "late", nullptr, &scoped);
+        FF_CHECK(!m.is_basin_closed(39, "done") && m.get_best_L(39, 10) == 7 && m.baseline_sha() == "base");
+        {
+            PendingClosures pending(m, 39);
+            pending.add("pending");
+            FF_CHECK(m.is_basin_closed(39, "pending"));
+        }
+        FF_CHECK(!m.is_basin_closed(39, "pending"));
+        m.apply_sync_payload(JsonValue::parse(
+            R"({"sync_version":2,"sync_epoch":11,"server_seq":0,"full_resync":true,"covered":[39],"replace":{"39":["fresh"]}})"));
+        m.apply_lease_context(39, 6, {}, {}, hashes, 100, "late", nullptr, &scoped);
+        FF_CHECK(m.is_basin_closed(39, "fresh") && !m.is_basin_closed(39, "done"));
+        m.invalidate(39);
+        FF_CHECK(m.watch_query() == "39.-1" && m.watched_sizes().arr_val.empty());
     }
 
     // 6. Share both pending and committed parents until their last live reference.

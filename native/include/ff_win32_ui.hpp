@@ -26,7 +26,12 @@ struct RecentTargetEntry {
     double server_best_L = 0.0;
 };
 
+enum class WorkerLink { Online, CacheReady, Offline, Waiting, Syncing, SyncError };
+
+const char* worker_link_label(WorkerLink link);
+
 struct TelemetrySnapshot {
+    WorkerLink link = WorkerLink::Online;
     bool paused = false;
     double uptime_sec = 0.0;
 
@@ -93,11 +98,20 @@ public:
     void on_job_aborted(int n, const std::string& stage);
     void update_gpu_stats(int util_pct, double vram_gb);
 
+    void initialize_session(const JsonValue& st, bool deferred_update);
+    void set_link(WorkerLink link) { link_.store(link); }
+    bool admin_session() const { return admin_; }
+    bool deferred_update() const { return deferred_update_; }
+    bool can_search_offline() const {
+        return !is_paused() && !quit_requested() && !logout_requested() && !update_requested();
+    }
     void apply_server_stats(const JsonValue& st);
 
     TelemetrySnapshot snapshot() const;
 
 private:
+    std::atomic<WorkerLink> link_{WorkerLink::Online};
+    bool admin_ = false, deferred_update_ = false;
     std::atomic<bool> paused_{false};
     std::atomic<bool> quit_requested_{false};
     std::atomic<bool> logout_requested_{false};
@@ -167,7 +181,8 @@ bool save_ui_settings(const SavedUiSettings& cfg, const std::filesystem::path& c
 // The callback runs the worker loop on a background thread until `telemetry.quit_requested()`
 // or `telemetry.logout_requested()` triggers stop.
 struct Win32UiAppHooks {
-    std::function<void()> on_update_required;
+    bool deferred_update = false;
+    std::function<bool(bool)> on_update_required;
     std::string server_url;
     std::string initial_token;  // non-empty if --auth-token or env token was supplied
     bool autostart = false;     // if true, begins running immediately; otherwise waits for Start click

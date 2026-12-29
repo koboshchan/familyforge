@@ -188,6 +188,7 @@ NSStackView *metric(NSString *title, NSView *value) {
     NSString *_server;
     NSTimer *_timer;
     BOOL _busyUpdating;
+    BOOL _deferredUpdate;
     BOOL _endingSession;
     BOOL _terminating;
 
@@ -296,9 +297,10 @@ NSStackView *metric(NSString *title, NSView *value) {
 - (void)checkForUpdate:(id)sender {
     (void)sender;
     [self showUpdatePage:@"Checking for updates…" message:@"Contacting GitHub Releases." buttons:@[]];
-    FFCheckForUpdate(^(FFRelease *release, NSString *error) {
+    FFCheckForUpdate(^(FFRelease *release, NSString *error, BOOL unavailable) {
         if (self->_terminating) return;
-        if (error && FF_RELEASE_BUILD > 0) {
+        self->_deferredUpdate = unavailable && FF_RELEASE_BUILD > 0;
+        if (error && FF_RELEASE_BUILD > 0 && !self->_deferredUpdate) {
             auto retry = [self button:@"Retry" action:@selector(checkForUpdate:)];
             retry.keyEquivalent = @"\r";
             [self showUpdatePage:@"Update check required" message:error
@@ -432,6 +434,8 @@ NSStackView *metric(NSString *title, NSView *value) {
     dispatch_async(_workerQueue, ^{
         ff::JsonValue stats;
         std::string error = self->_hooks.verify_token(text(server), text(token), &stats);
+        if (error.empty() && self->_deferredUpdate && !stats["offline_start"].as_bool())
+            error = "Update check unavailable. Reconnect and reopen FamilyForge.";
         OSStatus keychainStatus = errSecSuccess;
         if (error.empty() && !saved) keychainStatus = saveToken(server, token);
         if (saved && error.find("(401 Unauthorized)") != std::string::npos) deleteToken(server);
@@ -459,7 +463,7 @@ NSStackView *metric(NSString *title, NSView *value) {
     auto telemetry = std::make_shared<ff::WorkerTelemetry>();
     telemetry->configure_hardware(_hooks.cpu_threads, _hooks.max_cpu_threads, _hooks.role_label,
                                   _hooks.has_gpu, _hooks.gpu_device_id, _hooks.initial_main_score);
-    telemetry->apply_server_stats(stats);
+    telemetry->initialize_session(stats, _deferredUpdate);
     telemetry->set_paused(!_hooks.autostart);
     _telemetry = telemetry;
     [self showDashboard];
@@ -574,6 +578,12 @@ NSStackView *metric(NSString *title, NSView *value) {
     (void)timer;
     if (!_telemetry || _endingSession) return;
     if (_telemetry->update_requested()) {
+        if (_deferredUpdate) {
+            _hooks.autostart = !_telemetry->is_paused();
+            _hooks.server_url = text(_server);
+            _hooks.clear_saved_token = false;
+        }
+        _telemetry->request_quit();
         _endingSession = YES;
         _startStop.enabled = NO;
         [self drainSession];
@@ -587,7 +597,10 @@ NSStackView *metric(NSString *title, NSView *value) {
     _progress.doubleValue = std::clamp(pct, 0.0, 100.0);
     _progressText.stringValue = [NSString stringWithFormat:@"%@ / %@ evaluated (%.1f%%)",
                                  count(s.evaluated_targets), count(s.total_targets), pct];
-    if (s.active_n > 0) {
+    if (s.link == ff::WorkerLink::Offline || s.link == ff::WorkerLink::Waiting ||
+        s.link == ff::WorkerLink::Syncing || s.link == ff::WorkerLink::SyncError) {
+        _target.stringValue = string(ff::worker_link_label(s.link));
+    } else if (s.active_n > 0) {
         _target.stringValue = [NSString stringWithFormat:@"n = %d   ·   %@", s.active_n,
                                s.paused ? @"Paused" : stageName(s.active_stage)];
     } else {
@@ -624,8 +637,9 @@ NSStackView *metric(NSString *title, NSView *value) {
         _rows = next;
         [_table reloadData];
     }
-    _status.stringValue = [NSString stringWithFormat:@"%@   ·   Uptime %@", s.paused ? @"Stopped" : @"Running",
-                           uptime(s.uptime_sec)];
+    NSString *state = s.paused ? @"Stopped" : @"Running";
+    _status.stringValue = [NSString stringWithFormat:@"%@   ·   %@   ·   Uptime %@", state,
+                           string(ff::worker_link_label(s.link)), uptime(s.uptime_sec)];
     _startStop.title = s.paused ? @"Start" : @"Stop";
 }
 

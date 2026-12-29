@@ -238,12 +238,27 @@ func (s *State) pruneBasinsForNLocked(n, maxPerN int) int {
 		}
 		return list[i].UpdatedAt.After(list[j].UpdatedAt)
 	})
+	var removed []string
 	kept := make(map[string]*BasinRecord, maxPerN)
 	for i, br := range list {
 		if i < maxPerN {
 			kept[br.GraphHash] = br
 		} else if isClosedBasin(br.Status) {
+			removed = append(removed, br.GraphHash)
 			s.Dedup.ClosedBasins--
+		}
+	}
+	if len(removed) > 0 {
+		delete(s.closedSnapshots, n)
+		if s.Events != nil {
+			now := time.Now()
+			if len(removed) > 64 {
+				s.Events.Publish(now, "basins_invalidated", n, nil)
+			} else {
+				for _, h := range removed {
+					s.Events.Publish(now, "basin_removed", n, map[string]any{"graph_hash": h})
+				}
+			}
 		}
 	}
 	// Account for evictions here instead of recounting every target under the lock.
@@ -645,13 +660,19 @@ func (s *State) appendWalLocked(rec walRecord) {
 }
 
 func (s *State) appendWalBatchLocked(recs ...walRecord) {
+	_ = s.writeWalBatchLocked(false, recs...)
+}
+
+// Offline receipts authorize deletion of the worker's only durable copy.
+// Wait for the log write before returning an acknowledgement.
+func (s *State) writeWalBatchLocked(durable bool, recs ...walRecord) error {
 	if len(s.waiters) > 0 {
 		for _, rec := range recs {
 			s.wakeCloseLocked(rec.V3Job)
 		}
 	}
 	if s.DataDir == "" || len(recs) == 0 {
-		return
+		return nil
 	}
 	var buf bytes.Buffer
 	for i := range recs {
@@ -660,6 +681,9 @@ func (s *State) appendWalBatchLocked(recs ...walRecord) {
 		s.walOps++
 		b, err := json.Marshal(recs[i])
 		if err != nil {
+			if durable {
+				return err
+			}
 			continue
 		}
 		buf.Write(b)
@@ -667,10 +691,16 @@ func (s *State) appendWalBatchLocked(recs ...walRecord) {
 	}
 	f, err := os.OpenFile(s.walPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
-		return
+		return err
 	}
-	_, _ = f.Write(buf.Bytes())
-	_ = f.Close()
+	_, err = f.Write(buf.Bytes())
+	if durable && err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	return err
 }
 
 func (s *State) applyWalRecordLocked(rec *walRecord) {
