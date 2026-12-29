@@ -69,6 +69,22 @@ std::atomic<bool> g_signal_stop{false};
 }
 
 #ifdef _WIN32
+// A normal Windows sleep can round a short GPU pacing gap up to a full
+// scheduler tick. Use a timer local to the GPU thread, leaving the system
+// timer resolution and the configured gap unchanged.
+void wait_gpu_gap(double milliseconds) {
+#ifdef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+    static thread_local std::unique_ptr<void, decltype(&CloseHandle)> timer(
+        CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                               TIMER_MODIFY_STATE | SYNCHRONIZE), &CloseHandle);
+    LARGE_INTEGER due;
+    due.QuadPart = -static_cast<LONGLONG>(std::ceil(milliseconds * 10000.0));
+    if (timer && SetWaitableTimer(timer.get(), &due, 0, nullptr, nullptr, FALSE) &&
+        WaitForSingleObject(timer.get(), INFINITE) == WAIT_OBJECT_0) return;
+#endif
+    std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(milliseconds));
+}
+
 BOOL WINAPI on_win_ctrl(DWORD ctrl_type) {
     if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT ||
         ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
@@ -1095,9 +1111,7 @@ private:
                 const auto submit = tick();
                 reports.wait_for_slot();
 #ifdef _WIN32
-                // Adaptive residual WDDM breathing gap after the CUDA burst (`done`):
-                // short bursts (<=60ms) already yield 3-5ms during IPC + post-processing, avoiding
-                // 15.6ms Windows timer-quantum sleeps while honoring explicit FAMILYFORGE_GPU_PACE_MS.
+                // IPC and post-processing already account for part of the WDDM pacing gap.
                 {
                     static const int env_pace = []() {
                         std::string env_p = get_env_str("FAMILYFORGE_GPU_PACE_MS", "-1");
@@ -1111,8 +1125,7 @@ private:
                     if (pace_ms > 0.0 && done > 0.0) {
                         double elapsed_gap_ms = (tick() - done) * 1000.0;
                         if (elapsed_gap_ms < pace_ms) {
-                            std::this_thread::sleep_for(
-                                std::chrono::duration<double, std::milli>(pace_ms - elapsed_gap_ms));
+                            wait_gpu_gap(pace_ms - elapsed_gap_ms);
                         }
                     }
                 }

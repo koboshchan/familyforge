@@ -17,6 +17,7 @@ namespace ff {
 namespace {
 
 constexpr int BLOCK_THREADS = 256;
+constexpr int STAGE1_CHUNK = 20;
 constexpr int MAX_N_SHARED = 1024;
 constexpr int MAX_PER_THREAD = 4;   // 256 * 4 = 1024 >= max n (1000)
 constexpr int MAX_K_NBR = 32;
@@ -159,9 +160,11 @@ __device__ __forceinline__ void block_reduce_sum2(T v0, T v1, T sh[2][16], T& ou
     out1 = sh[1][NUM_WARPS];
 }
 
-template <typename T>
-__device__ __forceinline__ void block_reduce_minmax(T vmin, T vmax, T sh[2][16], T& out_min, T& out_max) {
-    constexpr int NUM_WARPS = BLOCK_THREADS / 32;
+template <int MaxThreads = BLOCK_THREADS, typename T, int N>
+__device__ __forceinline__ void block_reduce_minmax(T vmin, T vmax, T sh[2][N], T& out_min, T& out_max) {
+    constexpr int NUM_WARPS = MaxThreads / 32;
+    static_assert(N > NUM_WARPS && NUM_WARPS <= 32);
+    static_assert((NUM_WARPS & (NUM_WARPS - 1)) == 0);
     const int tid = threadIdx.x;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -176,8 +179,11 @@ __device__ __forceinline__ void block_reduce_minmax(T vmin, T vmax, T sh[2][16],
     }
     __syncthreads();
     if (tid < 32) {
-        T wmin = (tid < NUM_WARPS) ? sh[0][tid] : sh[0][0];
-        T wmax = (tid < NUM_WARPS) ? sh[1][tid] : sh[1][0];
+        // Smaller stage-one blocks still reduce a full tree. Replicate warp
+        // zero for inactive leaves so they cannot affect either extremum.
+        const int warp = tid < int(blockDim.x) / 32 ? tid : 0;
+        T wmin = sh[0][warp];
+        T wmax = sh[1][warp];
         #pragma unroll
         for (int off = NUM_WARPS / 2; off > 0; off >>= 1) {
             T omin = __shfl_down_sync(0xffffffffu, wmin, off);
@@ -591,7 +597,8 @@ __global__ void k_init_stage1_f32(
 // Kernel 4: Fused Multi-Step Shared-Memory Stage-1 SAT + Wall Penalty Adam
 // Executes `t_start .. t_end` (20 steps) inside ONE kernel launch!
 // ---------------------------------------------------------------------------
-__global__ void k_stage1_sat_adam_fused_f32(
+// One square per thread keeps all nine state variables in registers.
+__global__ __launch_bounds__(MAX_N_SHARED) void k_stage1_sat_adam_fused_f32(
     float* __restrict__ d_p,            // [B, n, 3]
     float* __restrict__ d_m1,           // [B, n, 3]
     float* __restrict__ d_v2,           // [B, n, 3]
@@ -611,11 +618,11 @@ __global__ void k_stage1_sat_adam_fused_f32(
     float* sh_y = sh_x + n;
     float* sh_c = sh_y + n;
     float* sh_s = sh_c + n;
-    __shared__ float sh_red[2][16];
+    __shared__ float sh_red[2][MAX_N_SHARED / 32 + 1];
 
     const int b = blockIdx.x;
     if (b >= B) return;
-    const int tid = threadIdx.x;
+    const int i = threadIdx.x;
 
     const float L_s = d_L_start[b];
     const float L_t = d_L_tgt[b];
@@ -624,28 +631,27 @@ __global__ void k_stage1_sat_adam_fused_f32(
     float* v2_base = d_v2 + static_cast<size_t>(b) * n * 3;
     const int16_t* nbr_base = d_nbr + static_cast<size_t>(b) * K * n;
 
-    float rx[MAX_PER_THREAD], ry[MAX_PER_THREAD], ra[MAX_PER_THREAD];
-    float m1x[MAX_PER_THREAD], m1y[MAX_PER_THREAD], m1a[MAX_PER_THREAD];
-    float v2x[MAX_PER_THREAD], v2y[MAX_PER_THREAD], v2a[MAX_PER_THREAD];
+    int count = 0;
+    float rx, ry, ra;
+    float m1x, m1y, m1a;
+    float v2x, v2y, v2a;
 
-    int s = 0;
-    for (int i = tid; i < n; i += BLOCK_THREADS, ++s) {
-        rx[s] = p_base[3 * i + 0];
-        ry[s] = p_base[3 * i + 1];
-        ra[s] = p_base[3 * i + 2];
-        m1x[s] = m1_base[3 * i + 0];
-        m1y[s] = m1_base[3 * i + 1];
-        m1a[s] = m1_base[3 * i + 2];
-        v2x[s] = v2_base[3 * i + 0];
-        v2y[s] = v2_base[3 * i + 1];
-        v2a[s] = v2_base[3 * i + 2];
+    if (i < n) {
+        while (count < K && nbr_base[count * n + i] >= 0) ++count;
+        rx = p_base[3 * i + 0];
+        ry = p_base[3 * i + 1];
+        ra = p_base[3 * i + 2];
+        m1x = t_start == 1 ? 0.0f : m1_base[3 * i + 0];
+        m1y = t_start == 1 ? 0.0f : m1_base[3 * i + 1];
+        m1a = t_start == 1 ? 0.0f : m1_base[3 * i + 2];
+        v2x = t_start == 1 ? 0.0f : v2_base[3 * i + 0];
+        v2y = t_start == 1 ? 0.0f : v2_base[3 * i + 1];
+        v2a = t_start == 1 ? 0.0f : v2_base[3 * i + 2];
 
-        sh_x[i] = rx[s];
-        sh_y[i] = ry[s];
-        sincosf(ra[s], &sh_s[i], &sh_c[i]);
+        sh_x[i] = rx;
+        sh_y[i] = ry;
+        sincosf(ra, &sh_s[i], &sh_c[i]);
     }
-    __syncthreads();
-
     constexpr float beta1 = 0.88f;
     constexpr float beta2 = 0.99f;
     constexpr float one_m_b1 = 1.0f - beta1;
@@ -660,7 +666,12 @@ __global__ void k_stage1_sat_adam_fused_f32(
     const float aniso_sign = ((b & 3) == 2) ? 1.0f : (((b & 3) == 3) ? -1.0f : 0.0f);
     const float denom_steps = static_cast<float>((total_steps > 1) ? (total_steps - 1) : 1);
 
-    for (int t = t_start; t <= t_end; ++t) {
+    // Each lane of the first warp prepares one step for the entire block.
+    struct Step { float half_Lx, half_Ly, inv_bc2, step_xy, step_ang; };
+    static_assert(STAGE1_CHUNK <= 32);
+    __shared__ Step schedule[STAGE1_CHUNK];
+    if (i <= t_end - t_start) {
+        const int t = t_start + i;
         float L_cur = (t <= ramp_steps)
             ? (L_s + (L_t - L_s) * (static_cast<float>(t) / static_cast<float>(ramp_steps)))
             : L_t;
@@ -684,10 +695,14 @@ __global__ void k_stage1_sat_adam_fused_f32(
         }
         float step_xy = (cos_mult / bc1) * lr_xy * lr_mult;
         float step_ang = (cos_mult / bc1) * lr_ang * lr_mult;
+        schedule[i] = {half_Lx, half_Ly, inv_bc2, step_xy, step_ang};
+    }
+    __syncthreads();
 
-        s = 0;
-        for (int i = tid; i < n; i += BLOCK_THREADS, ++s) {
-            float xi = rx[s], yi = ry[s];
+    for (int t = t_start; t <= t_end; ++t) {
+        if (i < n) {
+            const auto [half_Lx, half_Ly, inv_bc2, step_xy, step_ang] = schedule[t - t_start];
+            float xi = rx, yi = ry;
             float ci = sh_c[i], si = sh_s[i];
 
             float c2w = ci * ci + eps2_wall;
@@ -704,12 +719,23 @@ __global__ void k_stage1_sat_adam_fused_f32(
             float gy = ((yi > 0.0f) ? 1.0f : ((yi < 0.0f) ? -1.0f : 0.0f)) * wy;
             float ga = (wx + wy) * dh_da;
 
-            for (int k = 0; k < K; ++k) {
-                int j = nbr_base[static_cast<size_t>(k) * n + i];
-                if (j < 0) break;
+            // Compact the nearby pairs before SAT so lanes process their
+            // first contact together. Low bits preserve the original sum order.
+            static_assert(MAX_K_NBR <= 32);
+            unsigned nearby = 0;
+            #pragma unroll 4
+            for (int k = 0; k < count; ++k) {
+                int j = nbr_base[k * n + i];
                 float dx = xi - sh_x[j];
                 float dy = yi - sh_y[j];
-                if (dx * dx + dy * dy > 2.001f) continue;
+                if (dx * dx + dy * dy <= 2.001f) nearby |= 1u << k;
+            }
+            while (nearby) {
+                int k = __ffs(nearby) - 1;
+                nearby &= nearby - 1;
+                int j = nbr_base[k * n + i];
+                float dx = xi - sh_x[j];
+                float dy = yi - sh_y[j];
                 float cj = sh_c[j];
                 float sj = sh_s[j];
 
@@ -760,68 +786,69 @@ __global__ void k_stage1_sat_adam_fused_f32(
             gy = fminf(10.0f, fmaxf(-10.0f, gy));
             ga = fminf(10.0f, fmaxf(-10.0f, ga));
 
-            m1x[s] = beta1 * m1x[s] + one_m_b1 * gx;
-            m1y[s] = beta1 * m1y[s] + one_m_b1 * gy;
-            m1a[s] = beta1 * m1a[s] + one_m_b1 * ga;
+            // Keep the same rounded momentum products as the multi-square kernel.
+            m1x = __fmaf_rn(one_m_b1, gx, beta1 * m1x);
+            m1y = __fmaf_rn(one_m_b1, gy, beta1 * m1y);
+            m1a = __fmaf_rn(one_m_b1, ga, beta1 * m1a);
 
-            v2x[s] = beta2 * v2x[s] + one_m_b2 * gx * gx;
-            v2y[s] = beta2 * v2y[s] + one_m_b2 * gy * gy;
-            v2a[s] = beta2 * v2a[s] + one_m_b2 * ga * ga;
+            v2x = __fmaf_rn(one_m_b2 * gx, gx, beta2 * v2x);
+            v2y = __fmaf_rn(one_m_b2 * gy, gy, beta2 * v2y);
+            v2a = __fmaf_rn(one_m_b2 * ga, ga, beta2 * v2a);
 
-            rx[s] -= step_xy * (m1x[s] / (sqrtf(v2x[s] * inv_bc2) + adam_eps));
-            ry[s] -= step_xy * (m1y[s] / (sqrtf(v2y[s] * inv_bc2) + adam_eps));
-            ra[s] -= step_ang * (m1a[s] / (sqrtf(v2a[s] * inv_bc2) + adam_eps));
+            rx -= step_xy * (m1x / (sqrtf(v2x * inv_bc2) + adam_eps));
+            ry -= step_xy * (m1y / (sqrtf(v2y * inv_bc2) + adam_eps));
+            ra -= step_ang * (m1a / (sqrtf(v2a * inv_bc2) + adam_eps));
         }
-        __syncthreads();
-
+        // Write the next poses to the other bank while peers finish reading.
+        sh_x = sh_s1 + ((t - t_start + 1) & 1) * (4 * n);
+        sh_y = sh_x + n;
+        sh_c = sh_y + n;
+        sh_s = sh_c + n;
         if ((t & 63) == 0 || t == total_steps) {
             float min_x = 1e30f, max_x = -1e30f, min_y = 1e30f, max_y = -1e30f;
-            s = 0;
-            for (int i = tid; i < n; i += BLOCK_THREADS, ++s) {
+            if (i < n) {
                 float sn, cs;
-                sincosf(ra[s], &sn, &cs);
+                sincosf(ra, &sn, &cs);
                 sh_c[i] = cs;
                 sh_s[i] = sn;
                 float h = 0.5f * (fabsf(cs) + fabsf(sn));
-                min_x = fminf(min_x, rx[s] - h);
-                max_x = fmaxf(max_x, rx[s] + h);
-                min_y = fminf(min_y, ry[s] - h);
-                max_y = fmaxf(max_y, ry[s] + h);
+                min_x = fminf(min_x, rx - h);
+                max_x = fmaxf(max_x, rx + h);
+                min_y = fminf(min_y, ry - h);
+                max_y = fmaxf(max_y, ry + h);
             }
             float gx_min, gx_max, gy_min, gy_max;
-            block_reduce_minmax(min_x, max_x, sh_red, gx_min, gx_max);
-            block_reduce_minmax(min_y, max_y, sh_red, gy_min, gy_max);
+            block_reduce_minmax<MAX_N_SHARED>(min_x, max_x, sh_red, gx_min, gx_max);
+            block_reduce_minmax<MAX_N_SHARED>(min_y, max_y, sh_red, gy_min, gy_max);
             float cx = 0.5f * (gx_min + gx_max);
             float cy = 0.5f * (gy_min + gy_max);
-            s = 0;
-            for (int i = tid; i < n; i += BLOCK_THREADS, ++s) {
-                rx[s] -= cx;
-                ry[s] -= cy;
-                sh_x[i] = rx[s];
-                sh_y[i] = ry[s];
+            if (i < n) {
+                rx -= cx;
+                ry -= cy;
+                sh_x[i] = rx;
+                sh_y[i] = ry;
             }
         } else {
-            s = 0;
-            for (int i = tid; i < n; i += BLOCK_THREADS, ++s) {
-                sh_x[i] = rx[s];
-                sh_y[i] = ry[s];
-                sincosf(ra[s], &sh_s[i], &sh_c[i]);
+            if (i < n) {
+                sh_x[i] = rx;
+                sh_y[i] = ry;
+                sincosf(ra, &sh_s[i], &sh_c[i]);
             }
         }
         __syncthreads();
     }
 
-    s = 0;
-    for (int i = tid; i < n; i += BLOCK_THREADS, ++s) {
-        p_base[3 * i + 0] = rx[s];
-        p_base[3 * i + 1] = ry[s];
-        p_base[3 * i + 2] = ra[s];
-        m1_base[3 * i + 0] = m1x[s];
-        m1_base[3 * i + 1] = m1y[s];
-        m1_base[3 * i + 2] = m1a[s];
-        v2_base[3 * i + 0] = v2x[s];
-        v2_base[3 * i + 1] = v2y[s];
-        v2_base[3 * i + 2] = v2a[s];
+    if (i < n) {
+        p_base[3 * i + 0] = rx;
+        p_base[3 * i + 1] = ry;
+        p_base[3 * i + 2] = ra;
+        if (t_end == total_steps) return;
+        m1_base[3 * i + 0] = m1x;
+        m1_base[3 * i + 1] = m1y;
+        m1_base[3 * i + 2] = m1a;
+        v2_base[3 * i + 0] = v2x;
+        v2_base[3 * i + 1] = v2y;
+        v2_base[3 * i + 2] = v2a;
     }
 }
 
@@ -2077,7 +2104,6 @@ Stage1CudaOutput relax_stage1_only_cuda(
     const int K = std::min(MAX_K_NBR, std::min(profile.k_neighbors, std::max(0, n - 1)));
     const int steps = std::max(1, profile.stage1_steps);
     const int ramp_steps = std::max(1, static_cast<int>(0.45 * steps));
-    constexpr int rebuild_every = 20;
 
     auto& pool = scratch_pool();
     std::vector<float> h_seeds(static_cast<size_t>(K_seeds) * n * 3);
@@ -2116,18 +2142,16 @@ Stage1CudaOutput relax_stage1_only_cuda(
     k_init_stage1_f32<<<B, BLOCK_THREADS>>>(
         d_p, B, n, static_cast<float>(L_ref), L_lb, d_del, static_cast<int>(h_deltas.size()), d_Ls, d_Lt);
 
-    FF_CUDA_CHECK(cudaMemsetAsync(d_m1, 0, static_cast<size_t>(B) * n * 3 * sizeof(float)));
-    FF_CUDA_CHECK(cudaMemsetAsync(d_v2, 0, static_cast<size_t>(B) * n * 3 * sizeof(float)));
-
     const size_t sh_verlet = static_cast<size_t>(2 * n) * sizeof(float);
     const size_t sh_s1 = static_cast<size_t>(4 * n) * sizeof(float);
 
-    for (int t_start = 1; t_start <= steps; t_start += rebuild_every) {
-        int t_end = std::min(steps, t_start + rebuild_every - 1);
+    const int threads = 32 * ((n + 31) / 32);
+    for (int t_start = 1; t_start <= steps; t_start += STAGE1_CHUNK) {
+        int t_end = std::min(steps, t_start + STAGE1_CHUNK - 1);
         if (K > 0) {
             k_build_verlet_neighbors<float><<<B, BLOCK_THREADS, sh_verlet>>>(d_p, 3 * n, B, n, K, 2.55f, d_nbr);
         }
-        k_stage1_sat_adam_fused_f32<<<B, BLOCK_THREADS, sh_s1>>>(
+        k_stage1_sat_adam_fused_f32<<<B, threads, 2 * sh_s1>>>(
             d_p, d_m1, d_v2, d_nbr, d_Ls, d_Lt, B, n, K, t_start, t_end, steps, ramp_steps);
     }
 

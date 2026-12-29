@@ -8,6 +8,12 @@
 #include <random>
 #include <unordered_map>
 
+#if defined(__AVX2__)
+#include <cstring>
+#include <immintrin.h>
+#include <type_traits>
+#endif
+
 namespace ff {
 namespace {
 
@@ -629,6 +635,12 @@ std::pair<Layout, double> prescreen_adam_single(
         for (int i = 0; i < n; ++i) {
             c[i] = std::cos(p[i].a);
             s[i] = std::sin(p[i].a);
+            // Even with the smooth absolute value, a half extent is at most
+            // sqrt(2 + 4 * eps2) / 2. Interior poses have no wall gradient.
+            if (std::max(std::abs(p[i].x), std::abs(p[i].y)) + 0.708 < half_L) {
+                grad[i] = {};
+                continue;
+            }
             double sc = std::sqrt(c[i] * c[i] + eps2);
             double ss = std::sqrt(s[i] * s[i] + eps2);
             double h = 0.5 * (sc + ss);
@@ -649,9 +661,6 @@ std::pair<Layout, double> prescreen_adam_single(
             double dy = p[i].y - p[j].y;
             double co = c[i] * c[j] + s[i] * s[j];
             double so = s[i] * c[j] - c[i] * s[j];
-            double sco = std::sqrt(co * co + eps2);
-            double sso = std::sqrt(so * so + eps2);
-            double r = 0.5 * (1.0 + sco + sso);
 
             double u = dx * c[i] + dy * s[i];
             double v = -dx * s[i] + dy * c[i];
@@ -659,6 +668,11 @@ std::pair<Layout, double> prescreen_adam_single(
             double z = -dx * s[j] + dy * c[j];
             double au = std::abs(u), av = std::abs(v), aw = std::abs(w), az = std::abs(z);
             double m = std::max(std::max(au, av), std::max(aw, az));
+            // sqrt(x*x + eps2) <= abs(x) + 1e-6 for this smoothing.
+            if (m > 0.5 * (1.000003 + std::abs(co) + std::abs(so))) return;
+            double sco = std::sqrt(co * co + eps2);
+            double sso = std::sqrt(so * so + eps2);
+            double r = 0.5 * (1.0 + sco + sso);
             double ov = r - m;
             if (ov <= 0.0) return;
 
@@ -688,7 +702,41 @@ std::pair<Layout, double> prescreen_adam_single(
         double bc1 = 1.0 - b1_pow;
         double bc2 = 1.0 - b2_pow;
 
-        for (int i = 0; i < n; ++i) {
+        const double step_xy = cos_m * lr_xy / bc1;
+        const double step_ang = cos_m * lr_ang / bc1;
+        int i = 0;
+#if defined(__AVX2__)
+        // Four x,y,angle triples are exactly three AVX vectors. Use memcpy
+        // to load and store the triples without aliasing across Pose objects.
+        static_assert(std::is_trivially_copyable_v<Pose> && sizeof(Pose) == 3 * sizeof(double));
+        const __m256d scale[3] = {
+            _mm256_setr_pd(step_xy, step_xy, step_ang, step_xy),
+            _mm256_setr_pd(step_xy, step_ang, step_xy, step_xy),
+            _mm256_setr_pd(step_ang, step_xy, step_xy, step_ang)
+        };
+        for (; i + 3 < n; i += 4) {
+            __m256d g[3], m[3], v[3], q[3];
+            std::memcpy(g, &grad[i], sizeof(g));
+            std::memcpy(m, &m1[i], sizeof(m));
+            std::memcpy(v, &v2[i], sizeof(v));
+            std::memcpy(q, &p[i], sizeof(q));
+            for (int lane = 0; lane < 3; ++lane) {
+                const auto clipped = _mm256_max_pd(_mm256_set1_pd(-10.0),
+                    _mm256_min_pd(_mm256_set1_pd(10.0), g[lane]));
+                m[lane] = _mm256_add_pd(_mm256_mul_pd(_mm256_set1_pd(beta1), m[lane]),
+                                        _mm256_mul_pd(_mm256_set1_pd(1.0 - beta1), clipped));
+                v[lane] = _mm256_add_pd(_mm256_mul_pd(_mm256_set1_pd(beta2), v[lane]),
+                    _mm256_mul_pd(_mm256_mul_pd(_mm256_set1_pd(1.0 - beta2), clipped), clipped));
+                const auto corrected = _mm256_div_pd(v[lane], _mm256_set1_pd(bc2));
+                const auto denom = _mm256_add_pd(_mm256_sqrt_pd(corrected), _mm256_set1_pd(eps_a));
+                q[lane] = _mm256_sub_pd(q[lane], _mm256_mul_pd(scale[lane], _mm256_div_pd(m[lane], denom)));
+            }
+            std::memcpy(&m1[i], m, sizeof(m));
+            std::memcpy(&v2[i], v, sizeof(v));
+            std::memcpy(&p[i], q, sizeof(q));
+        }
+#endif
+        for (; i < n; ++i) {
             double gx = std::clamp(grad[i].x, -10.0, 10.0);
             double gy = std::clamp(grad[i].y, -10.0, 10.0);
             double ga = std::clamp(grad[i].a, -10.0, 10.0);
@@ -701,9 +749,9 @@ std::pair<Layout, double> prescreen_adam_single(
             v2[i].y = beta2 * v2[i].y + (1.0 - beta2) * gy * gy;
             v2[i].a = beta2 * v2[i].a + (1.0 - beta2) * ga * ga;
 
-            p[i].x -= (cos_m * lr_xy / bc1) * (m1[i].x / (std::sqrt(v2[i].x / bc2) + eps_a));
-            p[i].y -= (cos_m * lr_xy / bc1) * (m1[i].y / (std::sqrt(v2[i].y / bc2) + eps_a));
-            p[i].a -= (cos_m * lr_ang / bc1) * (m1[i].a / (std::sqrt(v2[i].a / bc2) + eps_a));
+            p[i].x -= step_xy * (m1[i].x / (std::sqrt(v2[i].x / bc2) + eps_a));
+            p[i].y -= step_xy * (m1[i].y / (std::sqrt(v2[i].y / bc2) + eps_a));
+            p[i].a -= step_ang * (m1[i].a / (std::sqrt(v2[i].a / bc2) + eps_a));
         }
     }
 
