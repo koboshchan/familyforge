@@ -22,10 +22,16 @@ struct WitnessBox {
 
 constexpr double crop_endpoint_eps = 1e-13;
 
-WitnessBox witness_box_2d(const Layout& q, const std::vector<double>& h, double T) {
+struct OriginBounds {
+    double xmin, xmax, ymin, ymax;
+};
+
+WitnessBox witness_box_2d(const Layout& q, const std::vector<double>& h, double T,
+                          const OriginBounds* bounds = nullptr) {
     const int n = static_cast<int>(q.size());
     std::vector<double> xl, xh, yl, yh;
     xl.reserve(n); xh.reserve(n); yl.reserve(n); yh.reserve(n);
+    int covered = 0;
 
     for (int i = 0; i < n; ++i) {
         double x0 = q[i].x + h[i] - T;
@@ -33,14 +39,33 @@ WitnessBox witness_box_2d(const Layout& q, const std::vector<double>& h, double 
         double y0 = q[i].y + h[i] - T;
         double y1 = q[i].y - h[i];
         if (x0 <= x1 + crop_endpoint_eps && y0 <= y1 + crop_endpoint_eps) {
+            x1 = std::max(x0, x1);
+            y1 = std::max(y0, y1);
+            if (bounds) {
+                // Only boundary rectangles can change the count within this region.
+                if (x1 < bounds->xmin || x0 > bounds->xmax ||
+                    y1 < bounds->ymin || y0 > bounds->ymax) continue;
+                if (x0 <= bounds->xmin && x1 >= bounds->xmax &&
+                    y0 <= bounds->ymin && y1 >= bounds->ymax) {
+                    ++covered;
+                    continue;
+                }
+                x0 = std::max(x0, bounds->xmin);
+                x1 = std::min(x1, bounds->xmax);
+                y0 = std::max(y0, bounds->ymin);
+                y1 = std::min(y1, bounds->ymax);
+            }
             xl.push_back(x0);
-            xh.push_back(std::max(x0, x1));
+            xh.push_back(x1);
             yl.push_back(y0);
-            yh.push_back(std::max(y0, y1));
+            yh.push_back(y1);
         }
     }
     const int m = static_cast<int>(xl.size());
-    if (m == 0) return {};
+    if (m == 0) {
+        if (bounds && covered) return {true, covered, bounds->xmin, bounds->ymin};
+        return {};
+    }
 
     std::vector<double> ys;
     ys.reserve(2 * m);
@@ -112,6 +137,7 @@ WitnessBox witness_box_2d(const Layout& q, const std::vector<double>& h, double 
             res.best_oy = ys[argmax_leaf()];
         }
     }
+    res.best_cnt += covered;
     return res;
 }
 
@@ -707,6 +733,7 @@ std::optional<std::pair<Layout, double>> compact_k_subset(const Layout& q, int k
     };
     const double ox = origin_limit(&Pose::x);
     const double oy = origin_limit(&Pose::y);
+    std::optional<std::pair<double, double>> far_edges;
     auto fits = [&](double side) {
         int outside = 0, inside = 0;
         for (int i = 0; i < n; ++i) {
@@ -719,8 +746,20 @@ std::optional<std::pair<Layout, double>> compact_k_subset(const Layout& q, int k
                 if (++inside >= k) return true;
             }
         }
-        // The independently bounded axes need not give a joint witness.
-        return witness_box_2d(q_box, h, side).best_cnt >= k;
+        // The opposite edge must reach at least the kth smallest right/top
+        // edge. Compute those two order statistics only on the first sweep.
+        if (!far_edges) {
+            auto far_limit = [&](double Pose::*axis) {
+                for (int i = 0; i < n; ++i) edges[i] = q_box[i].*axis + h[i];
+                std::nth_element(edges.begin(), edges.begin() + (k - 1), edges.end());
+                return edges[k - 1];
+            };
+            far_edges = std::pair{far_limit(&Pose::x), far_limit(&Pose::y)};
+        }
+        const OriginBounds bounds{far_edges->first - side, ox + crop_endpoint_eps,
+                                  far_edges->second - side, oy + crop_endpoint_eps};
+        if (bounds.xmin > bounds.xmax || bounds.ymin > bounds.ymax) return false;
+        return witness_box_2d(q_box, h, side, &bounds).best_cnt >= k;
     };
 
     for (int it = 0; it < bisection_iters; ++it) {

@@ -10,12 +10,15 @@
 #include "ff_v3_client.hpp"
 #include "ff_win32_ui.hpp"
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <limits>
+#include <random>
 #include <string>
 
 #define FF_CHECK(cond) \
@@ -148,6 +151,30 @@ int main() {
     auto comp2 = compact_k_subset(split, 2);
     FF_CHECK(comp2 && comp2->first.size() == 2 && std::abs(comp2->second - 2.0) < 1e-8);
 
+    // Check the bounded sweep against all subsets, including tied crop edges.
+    std::mt19937 crop_rng(42);
+    for (int trial = 0; trial < 32; ++trial) {
+        Layout layout;
+        for (int i = 0; i < 8; ++i) {
+            auto offset = [&]() { return 0.125 * (crop_rng() % 3); };
+            layout.push_back({1.5 * (i % 3) + offset(), 1.5 * (i / 3) + offset(),
+                              trial % 2 ? 0.05 * (crop_rng() % 4) : 0.0});
+        }
+        std::array<double, 9> best;
+        best.fill(std::numeric_limits<double>::infinity());
+        for (int mask = 1; mask < 256; ++mask) {
+            Layout subset;
+            for (int i = 0; i < 8; ++i)
+                if (mask & (1 << i)) subset.push_back(layout[i]);
+            best[subset.size()] = std::min(best[subset.size()], bounding_extent(subset));
+        }
+        for (int k = 2; k < 8; ++k) {
+            auto crop = compact_k_subset(layout, k, 40);
+            FF_CHECK(crop && static_cast<int>(crop->first.size()) == k);
+            FF_CHECK(std::abs(crop->second - best[k]) < 1e-8);
+        }
+    }
+
     // Interleave indices across grid cells and compare every pair to brute force.
     SpatialGrid2D grid;
     Layout points = {{0, 0, 0}, {1.6, 0, 0}, {0.6, 0, 0}, {1.7, 0, 0}, {0.9, 0, 0}};
@@ -168,6 +195,9 @@ int main() {
     std::vector<double> vv = {1.0, 1.0, 2.0, 1.0}, b = {4.0, 6.0}, c = {-2.0, -3.0}, lb = {0.0, 0.0}, ub = {3.0, 3.0};
     auto lp = solve_sparse_box_lp_ipm(2, 2, rp, ci, vv, b, c, lb, ub);
     FF_CHECK(lp.success && std::abs(lp.obj - (-11.0)) < 1e-6);
+    ub[1] = std::numeric_limits<double>::infinity();
+    auto mixed = solve_sparse_box_lp_ipm(2, 2, rp, ci, vv, b, c, lb, ub);
+    FF_CHECK(mixed.success && std::abs(mixed.obj + 12.0) < 1e-6);
 
     auto cl26 = hybrid_close_candidate_cpp(p26, L26_init, 0.020, 14, 6, 80, 4.0);
     FF_CHECK(cl26.L_best < L26_init - 1e-3);

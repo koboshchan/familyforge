@@ -382,6 +382,30 @@ class NormalCholesky {
         }
     }
 
+    // Each square contributes x, y and angle, so three-column panels
+    // dominate the small updates. Keep the same left-to-right accumulation
+    // as three fma_sub_1col calls, including the AVX scalar remainder.
+    static inline double dot3(double a, double b, double c, double x, double y, double z,
+                              int i, int len) {
+        double v = a * x;
+#if defined(__AVX2__) || defined(__AVX512F__)
+#if defined(__AVX2__)
+        constexpr int lanes = 4;
+#else
+        constexpr int lanes = 8;
+#endif
+        if (i < len - len % lanes) {
+            return std::fma(c, z, std::fma(b, y, v));
+        }
+#else
+        (void)i;
+        (void)len;
+#endif
+        v += b * y;
+        v += c * z;
+        return v;
+    }
+
     // Apply rank-wS outer product from LS[:, 0..wS) directly into contiguous LT columns
     // when rowsS[p0..hS) matches rowsT[t0..hT) 1-for-1 (zero indirect scatter!).
     static inline void update_direct_contiguous(
@@ -1114,6 +1138,16 @@ public:
                         for (; u < p1; ++u) {
                             const int a = u - p0;
                             const int len = mS - a;
+                            if (wS == 3) {
+                                const double* x = LS + u;
+                                const double* y = x + hS;
+                                const double* z = y + hS;
+                                double* dst = LT + static_cast<size_t>(rowsS[u] - cT) * hT;
+                                const int* rel = rel_ptr + a;
+                                for (int i = 0; i < len; ++i)
+                                    dst[rel[i]] -= dot3(x[0], y[0], z[0], x[i], y[i], z[i], i, len);
+                                continue;
+                            }
                             double* __restrict acc = buf_ptr;
                             std::memset(acc, 0, static_cast<size_t>(len) * sizeof(double));
                             int q = 0;
@@ -1226,6 +1260,14 @@ public:
                     const double v0 = w_ptr[c0];
                     const double* __restrict c_off = LS + w;
                     for (int p = 0; p < r; ++p) w_ptr[off_rows[p]] -= c_off[p] * v0;
+                } else if (w == 3) {
+                    const double* a = LS + w;
+                    const double* b = a + h;
+                    const double* c = b + h;
+                    for (int p = 0; p < r; ++p) {
+                        w_ptr[off_rows[p]] -= dot3(w_ptr[c0], w_ptr[c0 + 1], w_ptr[c0 + 2],
+                                                   a[p], b[p], c[p], p, r);
+                    }
                 } else {
                     const double v_first = w_ptr[c0];
                     const double* __restrict c_first = LS + w;
